@@ -201,14 +201,15 @@ async fn one_solution_opens_one_account_even_when_spent_at_once() {
                 let tokens = r.into_inner().tokens.unwrap();
                 f.users.push(tokens.user_id.parse().unwrap());
             }
-            Err(e) => refused.push(e.code()),
+            // The message too: a refusal with the wrong code says which store failed.
+            Err(e) => refused.push((e.code(), e.message().to_string())),
         }
     }
     f.cleanup().await;
-    assert_eq!(opened, 1, "refused: {refused:?}");
+    assert_eq!(opened, 1, "refused: {refused:#?}");
     assert!(
-        refused.iter().all(|c| *c == Code::InvalidArgument),
-        "{refused:?}"
+        refused.iter().all(|(c, _)| *c == Code::InvalidArgument),
+        "{refused:#?}"
     );
 }
 
