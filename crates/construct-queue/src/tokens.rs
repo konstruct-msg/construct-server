@@ -357,27 +357,18 @@ impl<'a> TokenManager<'a> {
             .await?)
     }
 
-    /// Store approved join result with tokens, 2-minute TTL.
-    /// Value format: "{access_token}:{refresh_token}:{user_id}:{exp_timestamp}"
-    pub(crate) async fn store_join_approved(
-        &mut self,
-        pending_device_id: &str,
-        value: &str,
-    ) -> Result<()> {
+    /// Marks a join request approved for 2 minutes. Only the mark: the joined device signs in
+    /// with its own key, so nothing here may be collected by whoever knows the id.
+    pub(crate) async fn store_join_approved(&mut self, pending_device_id: &str) -> Result<()> {
         let key = format!("join_approved:{}", pending_device_id);
-        let _: () = self.client.set_ex(&key, value, 2 * 60).await?;
+        let _: () = self.client.set_ex(&key, 1, 2 * 60).await?;
         Ok(())
     }
 
-    /// Get approved join result by pending_device_id.
-    /// Returns: "{access_token}:{refresh_token}:{user_id}:{exp_timestamp}" or None.
-    pub(crate) async fn get_join_approved(
-        &mut self,
-        pending_device_id: &str,
-    ) -> Result<Option<String>> {
+    /// Whether a join request was approved in the last 2 minutes.
+    pub(crate) async fn is_join_approved(&mut self, pending_device_id: &str) -> Result<bool> {
         let key = format!("join_approved:{}", pending_device_id);
-        let value: Option<String> = self.client.get(&key).await?;
-        Ok(value)
+        Ok(self.client.exists(&key).await?)
     }
 }
 

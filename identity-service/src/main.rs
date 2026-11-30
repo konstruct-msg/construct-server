@@ -1163,36 +1163,12 @@ impl AuthService for IdentityGrpcService {
                 }
             })?;
 
-        let (access_token, _, exp_timestamp) = self
-            .context
-            .auth_manager
-            .create_token_for_device(&user_id, Some(&req.pending_device_id))
-            .map_err(|e| Status::internal(format!("Failed to create access token: {e}")))?;
-
-        let (refresh_token, refresh_jti, _) = self
-            .context
-            .auth_manager
-            .create_refresh_token_for_device(&user_id, Some(&req.pending_device_id))
-            .map_err(|e| Status::internal(format!("Failed to create refresh token: {e}")))?;
-
-        let refresh_ttl =
-            self.context.config.refresh_token_ttl_days * construct_config::SECONDS_PER_DAY;
+        // Only "approved" is kept: the new device signs in with its own key (`AuthenticateDevice`),
+        // and the status is asked by id, which the QR and the bundle directory show to anyone.
         {
             let mut queue = self.context.queue.lock().await;
             queue
-                .store_refresh_token(&refresh_jti, &user_id.to_string(), refresh_ttl)
-                .await
-                .map_err(|e| Status::internal(format!("Failed to store refresh token: {e}")))?;
-        }
-
-        let approved_value = format!(
-            "{}:{}:{}:{}",
-            access_token, refresh_token, user_id, exp_timestamp
-        );
-        {
-            let mut queue = self.context.queue.lock().await;
-            queue
-                .store_join_approved(&req.pending_device_id, &approved_value)
+                .store_join_approved(&req.pending_device_id)
                 .await
                 .map_err(|e| Status::internal(format!("Failed to store approval: {e}")))?;
         }
@@ -2108,31 +2084,19 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             return Err(Status::invalid_argument("pending_device_id is required"));
         }
 
-        let approved_value = {
+        let approved = {
             let mut queue = self.context.queue.lock().await;
             queue
-                .get_join_approved(&req.pending_device_id)
+                .is_join_approved(&req.pending_device_id)
                 .await
                 .map_err(|e| Status::internal(format!("Redis error: {e}")))?
         };
-
-        if let Some(value) = approved_value {
-            let parts: Vec<&str> = value.splitn(4, ':').collect();
-            if parts.len() == 4 {
-                let exp_timestamp: i64 = parts[3]
-                    .parse()
-                    .map_err(|_| Status::internal("invalid exp in approved data"))?;
-                return Ok(Response::new(proto::CheckJoinRequestStatusResponse {
-                    status: proto::check_join_request_status_response::Status::Approved as i32,
-                    tokens: Some(proto::AuthTokensResponse {
-                        user_id: parts[2].to_string(),
-                        access_token: parts[0].to_string(),
-                        refresh_token: parts[1].to_string(),
-                        expires_at: exp_timestamp,
-                        veil_bridge_cert: self.veil_bridge_cert.clone(),
-                    }),
-                }));
-            }
+        // No tokens: the joined device signs in with its own key.
+        if approved {
+            return Ok(Response::new(proto::CheckJoinRequestStatusResponse {
+                status: proto::check_join_request_status_response::Status::Approved as i32,
+                tokens: None,
+            }));
         }
 
         let join_request_exists = {

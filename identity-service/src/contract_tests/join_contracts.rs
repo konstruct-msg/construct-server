@@ -116,3 +116,53 @@ async fn an_approver_is_given_no_tokens_and_the_joined_device_signs_in_with_its_
     assert_eq!(claims.sub, user.to_string());
     assert_eq!(claims.device_id.as_deref(), Some(pending.as_str()));
 }
+
+async fn join_status(f: &Fixture, pending: &str) -> proto::CheckJoinRequestStatusResponse {
+    use proto::device_link_service_server::DeviceLinkService;
+    let req = proto::CheckJoinRequestStatusRequest {
+        pending_device_id: pending.to_string(),
+    };
+    f.service
+        .check_join_request_status(Request::new(req))
+        .await
+        .unwrap()
+        .into_inner()
+}
+
+async fn refresh_tokens_of(f: &Fixture, user: Uuid) -> i64 {
+    redis::cmd("SCARD")
+        .arg(format!("user_tokens:{user}"))
+        .query_async(&mut redis_of(f).await)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Redis and migrated PostgreSQL"]
+async fn the_join_status_says_approved_and_hands_out_no_tokens() {
+    use proto::check_join_request_status_response::Status as JoinStatus;
+    let mut f = Fixture::new().await;
+    let user = f.user().await;
+    let (device, _, _) = f.device(user).await;
+    let (pending, _, _) = f.offered().await;
+
+    let waiting = join_status(&f, &pending).await;
+    let before = refresh_tokens_of(&f, user).await;
+    f.approve(user, &device, &pending).await;
+    let after = refresh_tokens_of(&f, user).await;
+    // Anyone who knows the id may ask: it is in the QR and in the bundle directory.
+    let first = join_status(&f, &pending).await;
+    let again = join_status(&f, &pending).await;
+    f.cleanup().await;
+    let approved = JoinStatus::Approved as i32;
+    assert_eq!(waiting.status, JoinStatus::Pending as i32);
+    assert_eq!((first.status, again.status), (approved, approved));
+    assert!(
+        first.tokens.is_none() && again.tokens.is_none(),
+        "the status hands out tokens"
+    );
+    assert_eq!(
+        before, after,
+        "the approval minted a refresh token nobody may collect"
+    );
+}
