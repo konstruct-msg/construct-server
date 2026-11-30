@@ -9,7 +9,6 @@
 
 mod constants;
 mod database;
-mod deeplinks;
 mod federation;
 mod logging;
 mod media;
@@ -25,7 +24,6 @@ pub use constants::{
     SECONDS_PER_HOUR, SECONDS_PER_MINUTE,
 };
 pub use database::DbConfig;
-pub use deeplinks::DeepLinksConfig;
 pub use federation::{ApnsConfig, ApnsEnvironment, ApnsEnvironments, FederationConfig, MtlsConfig};
 pub use logging::LoggingConfig;
 pub use media::MediaConfig;
@@ -112,25 +110,10 @@ pub struct Config {
     pub apns: ApnsConfig,
     pub federation: FederationConfig,
     pub db: DbConfig,
-    pub deeplinks: DeepLinksConfig,
     pub redis_key_prefixes: RedisKeyPrefixes,
     pub media: MediaConfig,
 
     pub messaging: MessagingConfig,
-
-    // Legacy aliases (for backward compatibility)
-    // TODO: Remove after updating all usages to config.federation.*
-    /// Instance domain (e.g., "eu.konstruct.cc")
-    pub instance_domain: String,
-
-    /// Base federation domain (e.g., "konstruct.cc")
-    pub federation_base_domain: String,
-
-    /// Whether federation is enabled
-    pub federation_enabled: bool,
-
-    /// Deep link base URL (e.g., "https://konstruct.cc")
-    pub deep_link_base_url: String,
 
     // ── construct-veil (VEIL transport obfuscation) ────────────────────────────
     /// Enable VEIL (obfs4) listener in addition to the plain listener.
@@ -194,11 +177,6 @@ impl Config {
         }
     }
 
-    /// Get full federation ID for a user UUID
-    pub fn federation_id(&self, user_uuid: &uuid::Uuid) -> String {
-        format!("{}@{}", user_uuid, self.instance_domain)
-    }
-
     /// Load configuration from environment variables.
     ///
     /// Requires every consumed secret [`SecretNeeds::ALL`] names.
@@ -227,15 +205,9 @@ impl Config {
         let apns = ApnsConfig::from_env()?;
         let federation = FederationConfig::from_env()?;
         let db = DbConfig::from_env();
-        let deeplinks = DeepLinksConfig::from_env();
         let redis_key_prefixes = RedisKeyPrefixes::from_env();
         let media = MediaConfig::from_env();
         let messaging = MessagingConfig::from_env();
-
-        // Legacy federation aliases
-        let instance_domain = federation.instance_domain.clone();
-        let federation_base_domain = federation.base_domain.clone();
-        let federation_enabled = federation.enabled;
 
         Ok(Self {
             database_url: required_env("DATABASE_URL", needs.database_url)?,
@@ -312,18 +284,10 @@ impl Config {
             apns,
             federation,
             db,
-            deeplinks,
             redis_key_prefixes,
             media,
 
             messaging,
-
-            // Legacy aliases
-            instance_domain,
-            federation_base_domain,
-            federation_enabled,
-            deep_link_base_url: std::env::var("DEEP_LINK_BASE_URL")
-                .unwrap_or_else(|_| "https://konstruct.cc".to_string()),
 
             // VEIL transport
             veil_enabled: std::env::var("VEIL_ENABLED")
@@ -424,24 +388,6 @@ fn required_env(name: &str, required: bool) -> Result<String> {
         Ok(v) if !v.trim().is_empty() => Ok(v),
         _ if required => anyhow::bail!("{name} is required but unset/empty"),
         _ => Ok(String::new()),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-
-    #[test]
-    fn test_federation_id() {
-        let user_uuid = uuid::Uuid::parse_str("12345678-1234-5678-1234-567812345678").unwrap();
-
-        // Простой тест без полной конфигурации
-        let instance_domain = "ams.konstruct.cc";
-        let federation_id = format!("{}@{}", user_uuid, instance_domain);
-
-        assert_eq!(
-            federation_id,
-            "12345678-1234-5678-1234-567812345678@ams.konstruct.cc"
-        );
     }
 }
 

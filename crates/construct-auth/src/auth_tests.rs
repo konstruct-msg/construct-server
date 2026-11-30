@@ -17,8 +17,8 @@
 mod auth_tests {
     use crate::AuthManager;
     use construct_config::{
-        ApnsConfig, ApnsEnvironment, Config, DbConfig, DeepLinksConfig, FederationConfig,
-        LoggingConfig, MediaConfig, MtlsConfig, RedisKeyPrefixes, SecurityConfig,
+        ApnsConfig, ApnsEnvironment, Config, DbConfig, FederationConfig, LoggingConfig,
+        MediaConfig, MtlsConfig, RedisKeyPrefixes, SecurityConfig,
     };
     use rand::RngCore;
     use uuid::Uuid;
@@ -130,11 +130,6 @@ mod auth_tests {
                 acquire_timeout_secs: 5,
                 idle_timeout_secs: 60,
             },
-            deeplinks: DeepLinksConfig {
-                apple_team_id: String::new(),
-                android_package_name: String::new(),
-                android_cert_fingerprint: String::new(),
-            },
             redis_key_prefixes: RedisKeyPrefixes {
                 user: "user:".to_string(),
             },
@@ -148,10 +143,6 @@ mod auth_tests {
 
             messaging: construct_config::MessagingConfig::default(),
 
-            instance_domain: "test.local".to_string(),
-            federation_base_domain: "test.local".to_string(),
-            federation_enabled: false,
-            deep_link_base_url: String::new(),
             veil_enabled: false,
             veil_port: 9443,
             veil_server_key: None,

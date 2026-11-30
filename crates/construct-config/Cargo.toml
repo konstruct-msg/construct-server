@@ -9,9 +9,11 @@ edition.workspace = true
 anyhow = "1.0"
 dotenvy = "0.15"
 tracing = "0.1"
-uuid = { version = "1.0", features = ["v4"] }
 base64 = "0.22"
 hex = "0.4"
 
 [features]
 default = []
+
+[dev-dependencies]
+uuid = { version = "1.0", features = ["v4"] }
