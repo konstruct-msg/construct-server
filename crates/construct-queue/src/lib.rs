@@ -282,19 +282,15 @@ impl MessageQueue {
             .await
     }
 
-    pub async fn store_join_approved(
-        &mut self,
-        pending_device_id: &str,
-        value: &str,
-    ) -> Result<()> {
+    pub async fn store_join_approved(&mut self, pending_device_id: &str) -> Result<()> {
         tokens::TokenManager::new(&mut self.client)
-            .store_join_approved(pending_device_id, value)
+            .store_join_approved(pending_device_id)
             .await
     }
 
-    pub async fn get_join_approved(&mut self, pending_device_id: &str) -> Result<Option<String>> {
+    pub async fn is_join_approved(&mut self, pending_device_id: &str) -> Result<bool> {
         tokens::TokenManager::new(&mut self.client)
-            .get_join_approved(pending_device_id)
+            .is_join_approved(pending_device_id)
             .await
     }
 
