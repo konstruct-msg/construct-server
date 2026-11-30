@@ -85,19 +85,10 @@ pub(super) fn config() -> Config {
             acquire_timeout_secs: 30,
             idle_timeout_secs: 600,
         },
-        deeplinks: construct_config::DeepLinksConfig {
-            apple_team_id: "".to_string(),
-            android_package_name: "".to_string(),
-            android_cert_fingerprint: "".to_string(),
-        },
         redis_key_prefixes: construct_config::RedisKeyPrefixes {
             user: "user:".to_string(),
         },
         // Legacy aliases
-        instance_domain: "test.local".to_string(),
-        federation_base_domain: "test.local".to_string(),
-        federation_enabled: false,
-        deep_link_base_url: "".to_string(),
         paseto_private_key: None,
         paseto_public_key: None,
         paseto_public_key_previous: Vec::new(),

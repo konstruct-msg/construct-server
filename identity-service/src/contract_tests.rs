@@ -676,6 +676,10 @@ async fn confirm_link_is_single_use_returns_bound_tokens_and_preserves_key_proof
         .unwrap()
         .unwrap();
     assert_eq!(stored.user_id, Some(user));
+    assert_eq!(
+        stored.server_hostname, f.service.context.config.federation.instance_domain,
+        "the linked device names this server"
+    );
     f.cleanup().await;
 }
 
@@ -1866,11 +1870,11 @@ async fn well_known_publishes_the_key_of_the_signer_the_service_holds() {
         assert_eq!(doc["federation"]["tls"], json!(held.is_some()));
         assert_eq!(
             doc["server"]["domain"],
-            json!(context.config.instance_domain)
+            json!(context.config.federation.instance_domain)
         );
         assert_eq!(
             doc["federation"]["enabled"],
-            json!(context.config.federation_enabled)
+            json!(context.config.federation.enabled)
         );
         assert_eq!(
             doc["limits"]["rate_limit_messages_per_hour"],

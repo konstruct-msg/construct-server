@@ -142,7 +142,7 @@ async fn a_refused_recovery_leaves_the_account_as_it_was() {
         .is_device_revoked(&removed_earlier)
         .await
         .unwrap();
-    let domain = f.service.context.config.instance_domain.clone();
+    let domain = f.service.context.config.federation.instance_domain.clone();
     f.cleanup().await;
 
     assert_eq!(

@@ -164,8 +164,8 @@ pub fn device_refusal_status(refusal: construct_error::DeviceRefusal) -> Status 
 pub(crate) mod tests {
     use super::*;
     use construct_config::{
-        ApnsConfig, ApnsEnvironment, Config, DbConfig, DeepLinksConfig, FederationConfig,
-        LoggingConfig, MediaConfig, MtlsConfig, RedisKeyPrefixes, SecurityConfig,
+        ApnsConfig, ApnsEnvironment, Config, DbConfig, FederationConfig, LoggingConfig,
+        MediaConfig, MtlsConfig, RedisKeyPrefixes, SecurityConfig,
     };
 
     fn make_ed25519_keypair() -> (String, String) {
@@ -262,11 +262,6 @@ pub(crate) mod tests {
                 acquire_timeout_secs: 5,
                 idle_timeout_secs: 60,
             },
-            deeplinks: DeepLinksConfig {
-                apple_team_id: String::new(),
-                android_package_name: String::new(),
-                android_cert_fingerprint: String::new(),
-            },
             redis_key_prefixes: RedisKeyPrefixes {
                 user: "user:".to_string(),
             },
@@ -280,10 +275,6 @@ pub(crate) mod tests {
 
             messaging: construct_config::MessagingConfig::default(),
 
-            instance_domain: "test.local".to_string(),
-            federation_base_domain: "test.local".to_string(),
-            federation_enabled: false,
-            deep_link_base_url: String::new(),
             veil_enabled: false,
             veil_port: 9443,
             veil_server_key: None,

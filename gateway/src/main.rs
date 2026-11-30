@@ -206,7 +206,7 @@ async fn main() -> Result<()> {
     }
 
     let state = GatewayState {
-        instance_domain: config.instance_domain.clone(),
+        instance_domain: config.federation.instance_domain.clone(),
         veil_relay_addresses: config.veil_relay_addresses.clone(),
         bundle_verification_key,
         token_encryption_key,
