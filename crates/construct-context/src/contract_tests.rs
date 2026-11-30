@@ -24,8 +24,8 @@
 use crate::{AppContext, AppContextBuilder};
 use construct_auth::AuthManager;
 use construct_config::{
-    ApnsConfig, ApnsEnvironment, Config, DbConfig, DeepLinksConfig, FederationConfig,
-    LoggingConfig, MediaConfig, MessagingConfig, MtlsConfig, RedisKeyPrefixes, SecurityConfig,
+    ApnsConfig, ApnsEnvironment, Config, DbConfig, FederationConfig, LoggingConfig, MediaConfig,
+    MessagingConfig, MtlsConfig, RedisKeyPrefixes, SecurityConfig,
 };
 use construct_db::DbPool;
 use construct_queue::MessageQueue;
@@ -131,11 +131,6 @@ fn test_config() -> Config {
             acquire_timeout_secs: 5,
             idle_timeout_secs: 60,
         },
-        deeplinks: DeepLinksConfig {
-            apple_team_id: String::new(),
-            android_package_name: String::new(),
-            android_cert_fingerprint: String::new(),
-        },
         redis_key_prefixes: RedisKeyPrefixes {
             user: "user:".to_string(),
         },
@@ -147,10 +142,6 @@ fn test_config() -> Config {
             rate_limit_per_hour: 100,
         },
         messaging: MessagingConfig::default(),
-        instance_domain: "test.local".to_string(),
-        federation_base_domain: "test.local".to_string(),
-        federation_enabled: false,
-        deep_link_base_url: String::new(),
         veil_enabled: false,
         veil_port: 9443,
         veil_server_key: None,

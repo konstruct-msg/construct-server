@@ -108,8 +108,18 @@ async fn an_approver_is_given_no_tokens_and_the_joined_device_signs_in_with_its_
         .as_ref()
         .ok()
         .map(|t| f.service.context.auth_manager.verify_token(&t.access_token));
+    let hostname = construct_db::get_device_by_id(f.service.context.db_pool.as_ref(), &pending)
+        .await
+        .unwrap()
+        .map(|d| d.server_hostname);
+    let domain = f.service.context.config.federation.instance_domain.clone();
     f.cleanup().await;
     assert!(early.is_err(), "not a device of any account yet");
+    assert_eq!(
+        hostname,
+        Some(domain),
+        "the joined device names this server"
+    );
     assert!(answer.tokens.is_none());
     assert_eq!(foreign.unwrap_err().code(), Code::Unauthenticated);
     let claims = claims.expect("the joined device signs in").unwrap();

@@ -278,9 +278,11 @@ async fn registration_stores_the_device_and_hands_out_tokens_bound_to_it() {
     request.pow_solution = Some(solve(&again, 0));
     let duplicate = f.registers(request).await;
     let accounts = f.accounts_with(&device).await;
+    let domain = f.service.context.config.federation.instance_domain.clone();
     f.cleanup().await;
 
     assert_eq!(row.user_id, Some(user));
+    assert_eq!(row.server_hostname, domain, "the device names this server");
     assert!(row.is_active);
     assert_eq!(row.verifying_key, keys.verifying_key);
     assert_eq!(row.identity_public, keys.identity_public);

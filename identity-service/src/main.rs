@@ -825,7 +825,7 @@ impl AuthService for IdentityGrpcService {
             user_id,
             construct_db::CreateDeviceData {
                 device_id: device_id.clone(),
-                server_hostname: self.context.config.instance_domain.clone(),
+                server_hostname: self.context.config.federation.instance_domain.clone(),
                 verifying_key: public_keys.verifying_key,
                 identity_public: public_keys.identity_public,
                 signed_prekey_public: public_keys.signed_prekey_public,
@@ -1123,7 +1123,7 @@ impl AuthService for IdentityGrpcService {
         let signed_prekey_public = join_data.signed_prekey_public;
         let signed_prekey_signature = join_data.signed_prekey_signature;
 
-        let hostname = self.context.config.instance_domain.clone();
+        let hostname = self.context.config.federation.instance_domain.clone();
         let crypto_suite = if req.crypto_suite.is_empty() {
             "Curve25519+Ed25519".to_string()
         } else {
@@ -1929,7 +1929,7 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
 
         let device_data = construct_db::CreateDeviceData {
             device_id: req.device_id.clone(),
-            server_hostname: self.context.config.instance_domain.clone(),
+            server_hostname: self.context.config.federation.instance_domain.clone(),
             verifying_key: public_keys.verifying_key,
             identity_public: public_keys.identity_public,
             signed_prekey_public: public_keys.signed_prekey_public,
@@ -3238,7 +3238,7 @@ async fn well_known_construct_server(
             .map(|pk| b64::URL_SAFE_NO_PAD.encode(pk.as_ref()))
     });
 
-    let domain = &context.config.instance_domain;
+    let domain = &context.config.federation.instance_domain;
     let tls_enabled = public_key.is_some();
 
     let discovery_info = json!({
@@ -3259,7 +3259,7 @@ async fn well_known_construct_server(
             "notification.NotificationService", "invite.InviteService", "media.MediaService"
         ],
         "federation": {
-            "enabled": context.config.federation_enabled,
+            "enabled": context.config.federation.enabled,
             "protocol_version": "1.0",
             "public_key": public_key,
             "s2s_endpoint": format!("{}:443", domain),
