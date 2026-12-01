@@ -551,8 +551,8 @@ pub static MSG_DELIVERY_ROUTING_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 
 /// Authentication failures (token validation, device not found, etc.).
 /// Label `reason`: "invalid_token" | "expired" | "device_not_found" | "permission_denied"
+///   | "refresh_token_consumed" | "refresh_token_revoked" | "redis_unavailable"
 ///   | "device_signature" | "device_timestamp" (outside the ±5 min window: a device clock)
-///   | "refresh_retired" (any `RefreshToken` call since 2026-12-01: it grants nothing)
 pub static AUTH_FAILURES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         opts!(

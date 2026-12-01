@@ -347,8 +347,8 @@ pub async fn authenticate_device_core(
     // 1. Validate timestamp (±5 minutes window)
     let now = chrono::Utc::now().timestamp();
     if now.abs_diff(timestamp) > 300 {
-        // Counted: renewing access by signature depends on the device clock, which a refresh
-        // token did not (decisions/access-renews-by-device-signature.md, "Цена").
+        // Counted: renewing access by signature depends on the device clock
+        // (decisions/access-renews-by-device-signature.md, "Цена"). Measured before that ships.
         construct_metrics::AUTH_FAILURES_TOTAL
             .with_label_values(&["device_timestamp"])
             .inc();
