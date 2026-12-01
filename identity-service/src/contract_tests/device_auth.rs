@@ -721,10 +721,18 @@ async fn signing_in_takes_the_devices_own_key_inside_five_minutes() {
         f.sign_in(&device, &key, t - 295).await,
         f.sign_in(&device, &key, t + 295).await,
     ];
+    let clock = || {
+        construct_server_shared::metrics::AUTH_FAILURES_TOTAL
+            .with_label_values(&["device_timestamp"])
+            .get()
+    };
+    let clock_before = clock();
     let outside = [
         f.sign_in(&device, &key, t - 310).await,
         f.sign_in(&device, &key, t + 310).await,
     ];
+    // A device clock is what renewing access by signature depends on: counted, by its own name.
+    let clock_refusals = clock() - clock_before;
     // A valid signature of another device, and one over another moment.
     let foreign = f.sign_in(&device, &other_key, t).await;
     let moved = f
@@ -771,6 +779,7 @@ async fn signing_in_takes_the_devices_own_key_inside_five_minutes() {
         assert_eq!(c.device_id.as_deref(), Some(&device[..]));
     }
     assert_eq!(owners, vec![Some(registered.user_id.clone()); 2]);
+    assert_eq!(clock_refusals, 2);
     for refused in outside {
         assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
     }
