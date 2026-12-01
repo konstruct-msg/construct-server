@@ -147,7 +147,7 @@ impl Fixture {
             .service
             .context
             .auth_manager
-            .verify_token(token)
+            .verify_access(token)
             .unwrap();
         self.keys.push(format!("invalidated_token:{}", claims.jti));
         self.service
@@ -233,7 +233,7 @@ async fn a_timestamp_that_overflows_the_window_is_refused() {
 
 #[tokio::test]
 #[ignore = "requires Redis and migrated PostgreSQL"]
-async fn registration_stores_the_device_and_hands_out_tokens_bound_to_it() {
+async fn registration_stores_the_device_and_hands_out_an_access_token_bound_to_it() {
     let mut f = Fixture::new().await;
     let challenge = f.challenge(1).await;
     let (_, mut request) = registration(solve(&challenge, 1));
@@ -255,18 +255,10 @@ async fn registration_stores_the_device_and_hands_out_tokens_bound_to_it() {
         .unwrap()
         .primary_device_id;
     let auth = f.service.context.auth_manager.clone();
-    let access = auth.verify_token(&tokens.access_token).unwrap();
-    let refresh = auth.verify_token(&tokens.refresh_token).unwrap();
+    let access = auth.verify_access(&tokens.access_token).unwrap();
     let mut redis = redis_of(&f).await;
-    let owner: Option<String> = get(&mut redis, &format!("refresh_token:{}", refresh.jti)).await;
-    let indexed: bool = redis::cmd("SISMEMBER")
+    let refresh_sessions: i64 = redis::cmd("SCARD")
         .arg(format!("user_tokens:{user}"))
-        .arg(&refresh.jti)
-        .query_async(&mut redis)
-        .await
-        .unwrap();
-    let ttl: i64 = redis::cmd("TTL")
-        .arg(format!("refresh_token:{}", refresh.jti))
         .query_async(&mut redis)
         .await
         .unwrap();
@@ -292,20 +284,15 @@ async fn registration_stores_the_device_and_hands_out_tokens_bound_to_it() {
     );
     assert_eq!(row.crypto_suites, serde_json::json!(["a\",\"b"]));
     assert_eq!(primary.as_deref(), Some(&device[..]));
-    for claims in [&access, &refresh] {
-        assert_eq!(claims.sub, user.to_string());
-        assert_eq!(claims.device_id.as_deref(), Some(&device[..]));
-    }
+    assert_eq!(access.sub, user.to_string());
+    assert_eq!(access.device_id.as_deref(), Some(&device[..]));
     assert!(
         (tokens.expires_at - access.exp).abs() <= 2,
         "expiry on the wire is the token's"
     );
-    assert_eq!(owner, Some(user.to_string()));
-    assert!(
-        indexed,
-        "sign-out everywhere finds tokens through this index"
-    );
-    assert!((90 * 86_400 - 60..=90 * 86_400).contains(&ttl), "{ttl}");
+    // Access is renewed by signing in with the device key; there is no second token.
+    assert_eq!(tokens.refresh_token, "");
+    assert_eq!(refresh_sessions, 0, "a refresh token was stored");
     assert_eq!(challenge_left, None, "a spent challenge is gone");
     assert_eq!(replay.unwrap_err().code(), Code::InvalidArgument);
     assert_eq!(duplicate.unwrap_err().code(), Code::AlreadyExists);
@@ -755,15 +742,12 @@ async fn signing_in_takes_the_devices_own_key_inside_five_minutes() {
         }))
         .await;
     let auth = f.service.context.auth_manager.clone();
-    let mut redis = redis_of(&f).await;
-    let mut owners = Vec::new();
+    let mut refresh_tokens = Vec::new();
     let mut claims = Vec::new();
     for tokens in inside {
         let tokens = tokens.unwrap();
-        let refresh = auth.verify_token(&tokens.refresh_token).unwrap();
-        owners.push(get(&mut redis, &format!("refresh_token:{}", refresh.jti)).await);
-        claims.push(auth.verify_token(&tokens.access_token).unwrap());
-        claims.push(refresh);
+        refresh_tokens.push(tokens.refresh_token);
+        claims.push(auth.verify_access(&tokens.access_token).unwrap());
     }
     let unknown = f.sign_in(&device_id(&[3; 32]), &key, t).await;
     sqlx::query("UPDATE devices SET is_active = FALSE WHERE device_id = $1")
@@ -778,7 +762,11 @@ async fn signing_in_takes_the_devices_own_key_inside_five_minutes() {
         assert_eq!(c.sub, registered.user_id);
         assert_eq!(c.device_id.as_deref(), Some(&device[..]));
     }
-    assert_eq!(owners, vec![Some(registered.user_id.clone()); 2]);
+    assert_eq!(
+        refresh_tokens,
+        ["", ""],
+        "signing in hands out no refresh token"
+    );
     assert_eq!(clock_refusals, 2);
     for refused in outside {
         assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
@@ -841,74 +829,44 @@ async fn a_stranger_s_failures_do_not_touch_the_owner_s_sign_in() {
     assert!(owner.is_ok(), "{owner:?}");
 }
 
+/// `RefreshToken` grants nothing: an active device is told to sign in, and does so with its key.
+/// The removed device's answer is in `a_removed_device_still_learns_it_was_removed`.
 #[tokio::test]
 #[ignore = "requires Redis and migrated PostgreSQL"]
-async fn a_refresh_token_is_spent_once_and_an_access_token_never_refreshes() {
+async fn refresh_grants_nothing_and_the_device_renews_its_access_with_its_key() {
     let mut f = Fixture::new().await;
-    let (tokens, device, _) = f.registered().await;
+    let (tokens, device, key) = f.registered().await;
     let by_access = f.refresh(&tokens.access_token).await;
-    let first = f.refresh(&tokens.refresh_token).await.unwrap();
-    let second = f.refresh(&tokens.refresh_token).await;
-    let chained = f.refresh(first.refresh_token.as_deref().unwrap()).await;
+    let garbage = f.refresh("v4.public.AAAA").await;
+    let renewed = f.sign_in(&device, &key, now()).await.unwrap();
     let claims = f
         .service
         .context
         .auth_manager
-        .verify_token(&first.access_token)
+        .verify_access(&renewed.access_token)
         .unwrap();
-    let garbage = f.refresh("v4.public.AAAA").await;
     f.cleanup().await;
-    assert_eq!(by_access.unwrap_err().code(), Code::Unauthenticated);
-    assert_eq!(second.unwrap_err().code(), Code::Unauthenticated);
-    assert!(chained.is_ok());
+    let refused = |r: Result<proto::RefreshTokenResponse, Status>| {
+        let status = r.unwrap_err();
+        let erase = status.metadata().get("construct-device-refusal").is_some();
+        (status.code(), erase)
+    };
+    assert_eq!(refused(by_access), (Code::Unauthenticated, false));
+    assert_eq!(refused(garbage), (Code::Unauthenticated, false));
     assert_eq!(claims.sub, tokens.user_id);
     assert_eq!(claims.device_id, Some(device));
-    assert_eq!(garbage.unwrap_err().code(), Code::Unauthenticated);
 }
 
-/// The index names the account a refresh token was stored for; a token that claims another
-/// must not be renewed on it.
 #[tokio::test]
 #[ignore = "requires Redis and migrated PostgreSQL"]
-async fn a_refresh_token_stored_for_another_account_is_refused() {
+async fn signing_out_everywhere_ends_this_access_token_and_no_other_account_s() {
     let mut f = Fixture::new().await;
     let (tokens, _, _) = f.registered().await;
-    let jti = f
-        .service
-        .context
-        .auth_manager
-        .verify_token(&tokens.refresh_token)
-        .unwrap()
-        .jti;
-    let mut redis = redis_of(&f).await;
-    let _: () = redis::cmd("SET")
-        .arg(format!("refresh_token:{jti}"))
-        .arg(Uuid::new_v4().to_string())
-        .arg("EX")
-        .arg(60)
-        .query_async(&mut redis)
-        .await
-        .unwrap();
-    let refused = f.refresh(&tokens.refresh_token).await;
-    f.cleanup().await;
-    assert_eq!(refused.unwrap_err().code(), Code::Unauthenticated);
-}
-
-#[tokio::test]
-#[ignore = "requires Redis and migrated PostgreSQL"]
-async fn signing_out_everywhere_ends_every_refresh_token_and_this_access_token() {
-    let mut f = Fixture::new().await;
-    let (tokens, device, key) = f.registered().await;
-    let again = f.sign_in(&device, &key, now()).await.unwrap();
     let (stranger, _, _) = f.registered().await;
     f.logout(&tokens.access_token, true).await;
     let access = f.accepts(&tokens.access_token).await;
-    let first = f.refresh(&tokens.refresh_token).await;
-    let second = f.refresh(&again.refresh_token).await;
-    let bystander = f.refresh(&stranger.refresh_token).await;
+    let bystander = f.accepts(&stranger.access_token).await;
     f.cleanup().await;
     assert!(!access);
-    assert_eq!(first.unwrap_err().code(), Code::Unauthenticated);
-    assert_eq!(second.unwrap_err().code(), Code::Unauthenticated);
-    assert!(bystander.is_ok(), "another account is not signed out");
+    assert!(bystander, "another account is not signed out");
 }

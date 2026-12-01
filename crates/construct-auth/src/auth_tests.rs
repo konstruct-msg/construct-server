@@ -62,7 +62,6 @@ mod auth_tests {
             dedup_safety_margin_hours: 2,
             access_token_ttl_hours: ttl_hours,
             session_ttl_days: 30,
-            refresh_token_ttl_days: 7,
             token_issuer: issuer.to_string(),
 
             delivery_queue_prefix: "delivery:".to_string(),
@@ -208,7 +207,7 @@ mod auth_tests {
 
         // Old-key token still verifies during the overlap window.
         let claims = overlap_auth
-            .verify_token(&old_token)
+            .verify_access(&old_token)
             .expect("old-key token verifies during overlap");
         assert_eq!(claims.sub, user_id.to_string());
 
@@ -217,7 +216,7 @@ mod auth_tests {
             .create_token(&user_id)
             .expect("sign with new key");
         assert!(
-            overlap_auth.verify_token(&new_token).is_ok(),
+            overlap_auth.verify_access(&new_token).is_ok(),
             "new-key token verifies"
         );
 
@@ -225,7 +224,7 @@ mod auth_tests {
         let closed_cfg = make_config(Some(&new_priv), Some(&new_pub), "construct-test", 1);
         let closed_auth = AuthManager::new(&closed_cfg).expect("post-overlap AuthManager");
         assert!(
-            closed_auth.verify_token(&old_token).is_err(),
+            closed_auth.verify_access(&old_token).is_err(),
             "old-key token must be rejected after the previous key is dropped"
         );
     }
@@ -260,28 +259,11 @@ mod auth_tests {
         assert!(!jti.is_empty());
         assert!(exp > chrono::Utc::now().timestamp());
 
-        let claims = auth.verify_token(&token).expect("verify_token failed");
+        let claims = auth.verify_access(&token).expect("verify_access failed");
         assert_eq!(claims.sub, user_id.to_string());
         assert_eq!(claims.jti, jti);
         assert_eq!(claims.iss, "construct-test");
         assert_eq!(claims.exp, exp);
-    }
-
-    #[test]
-    fn test_paseto_create_and_verify_refresh_token_round_trip() {
-        let (auth, _, _) = make_paseto_full();
-        let user_id = Uuid::new_v4();
-
-        let (token, jti, exp) = auth
-            .create_refresh_token(&user_id)
-            .expect("create_refresh_token failed");
-
-        let min_exp = chrono::Utc::now().timestamp() + 6 * 24 * 3600;
-        assert!(exp > min_exp, "refresh token exp must be ~7 days out");
-
-        let claims = auth.verify_token(&token).expect("verify failed");
-        assert_eq!(claims.sub, user_id.to_string());
-        assert_eq!(claims.jti, jti);
     }
 
     #[test]
@@ -312,8 +294,44 @@ mod auth_tests {
 
         let user_id = Uuid::new_v4();
         let (token, _, _) = auth_signer.create_token(&user_id).unwrap();
-        let result = auth_wrong.verify_token(&token);
+        let result = auth_wrong.verify_access(&token);
         assert!(result.is_err(), "PASETO with wrong issuer must not verify");
+    }
+
+    /// A token signed before kinds existed — an access or a refresh token, the server cannot tell
+    /// which — opens nothing. `RefreshToken` may still read the device it names.
+    #[test]
+    fn a_token_without_a_kind_grants_nothing() {
+        let (auth, _, _) = make_paseto_full();
+        let now = chrono::Utc::now().timestamp();
+        let claims = crate::Claims {
+            sub: Uuid::new_v4().to_string(),
+            jti: Uuid::new_v4().to_string(),
+            exp: now + 90 * 24 * 3600,
+            iat: now,
+            iss: "construct-test".to_string(),
+            device_id: Some("device-without-kind".to_string()),
+            kind: None,
+        };
+        let token = auth.sign_paseto(&claims).unwrap();
+        assert!(
+            auth.verify_access(&token).is_err(),
+            "a kindless token opened access"
+        );
+        let read = auth.verify_signed_of_any_kind(&token).unwrap();
+        assert_eq!(read.device_id.as_deref(), Some("device-without-kind"));
+    }
+
+    #[test]
+    fn an_access_token_names_its_kind_in_what_is_signed() {
+        let (auth, _, _) = make_paseto_full();
+        let (token, _, _) = auth
+            .create_token_for_device(&Uuid::new_v4(), Some("device"))
+            .unwrap();
+        let claims = auth.verify_signed_of_any_kind(&token).unwrap();
+        assert_eq!(claims.kind, Some(crate::TokenKind::Access));
+        let wire = serde_json::to_value(&claims).unwrap();
+        assert_eq!(wire["kind"], "access");
     }
 
     #[test]
@@ -346,6 +364,7 @@ mod auth_tests {
             iat: past - 3600,
             iss: "construct-test".to_string(),
             device_id: None,
+            kind: Some(crate::TokenKind::Access),
         };
         let message = serde_json::to_vec(&claims).unwrap();
         let mut nonce = [0u8; 32];
@@ -366,7 +385,7 @@ mod auth_tests {
         let pub_pem_str = String::from_utf8(pub_pem.as_bytes().to_vec()).unwrap();
         let config = make_config(None, Some(&pub_pem_str), "construct-test", 1);
         let auth = AuthManager::new(&config).unwrap();
-        let result = auth.verify_token(&token);
+        let result = auth.verify_access(&token);
         assert!(result.is_err(), "expired PASETO must not verify");
     }
 
@@ -376,7 +395,6 @@ mod auth_tests {
         let auth = make_paseto_verify_only(&pub_pem);
         let user_id = Uuid::new_v4();
         assert!(auth.create_token(&user_id).is_err());
-        assert!(auth.create_refresh_token(&user_id).is_err());
     }
 
     #[test]
@@ -392,7 +410,7 @@ mod auth_tests {
         let user_id = Uuid::new_v4();
         let (token, _, _) = auth_full.create_token(&user_id).unwrap();
         let claims = auth_vo
-            .verify_token(&token)
+            .verify_access(&token)
             .expect("verify-only manager must accept token from full manager with same key");
         assert_eq!(claims.sub, user_id.to_string());
     }
@@ -400,14 +418,14 @@ mod auth_tests {
     #[test]
     fn test_paseto_garbage_token_fails() {
         let (auth, _, _) = make_paseto_full();
-        assert!(auth.verify_token("v4.public.garbage").is_err());
-        assert!(auth.verify_token("v4.public.").is_err());
+        assert!(auth.verify_access("v4.public.garbage").is_err());
+        assert!(auth.verify_access("v4.public.").is_err());
     }
 
     #[test]
     fn test_paseto_empty_token_fails() {
         let (auth, _, _) = make_paseto_full();
-        assert!(auth.verify_token("").is_err());
+        assert!(auth.verify_access("").is_err());
     }
 
     // ── Legacy RS256 JWT is rejected (removed in 0.20.0) ──────────────────────
@@ -418,7 +436,7 @@ mod auth_tests {
         // so it must be refused outright.
         let (auth, _, _) = make_paseto_full();
         let jwt = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ4In0.c2ln";
-        let err = auth.verify_token(jwt).expect_err("JWT must be rejected");
+        let err = auth.verify_access(jwt).expect_err("JWT must be rejected");
         assert!(err.to_string().contains("Unsupported token format"));
     }
 
@@ -436,11 +454,11 @@ mod auth_tests {
 
         let (token, _, _) = auth_a.create_token(&Uuid::new_v4()).unwrap();
         assert!(
-            auth_a.verify_token(&token).is_ok(),
+            auth_a.verify_access(&token).is_ok(),
             "must verify with own key"
         );
         assert!(
-            auth_b.verify_token(&token).is_err(),
+            auth_b.verify_access(&token).is_err(),
             "must NOT verify with a different (unrelated) key"
         );
     }
@@ -455,20 +473,8 @@ mod auth_tests {
         let (token, _, _) = auth
             .create_token_for_device(&user_id, Some(device_id))
             .unwrap();
-        let claims = auth.verify_token(&token).unwrap();
+        let claims = auth.verify_access(&token).unwrap();
         assert_eq!(claims.sub, user_id.to_string());
-        assert_eq!(claims.device_id, Some(device_id.to_string()));
-    }
-
-    #[test]
-    fn test_paseto_create_refresh_token_with_device_id() {
-        let (auth, _, _) = make_paseto_full();
-        let user_id = Uuid::new_v4();
-        let device_id = "test-device-xyz789";
-        let (token, _, _) = auth
-            .create_refresh_token_for_device(&user_id, Some(device_id))
-            .unwrap();
-        let claims = auth.verify_token(&token).unwrap();
         assert_eq!(claims.device_id, Some(device_id.to_string()));
     }
 
@@ -480,7 +486,7 @@ mod auth_tests {
         let (token, jti, exp) = auth
             .create_token_for_device(&user_id, Some(device_id))
             .unwrap();
-        let claims = auth.verify_token(&token).unwrap();
+        let claims = auth.verify_access(&token).unwrap();
         assert_eq!(claims.sub, user_id.to_string());
         assert_eq!(claims.jti, jti);
         assert_eq!(claims.device_id, Some(device_id.to_string()));
@@ -495,7 +501,7 @@ mod auth_tests {
         let (token, _, _) = auth
             .create_token_for_device(&user_id, Some(device_id))
             .unwrap();
-        let claims = auth.verify_token(&token).unwrap();
+        let claims = auth.verify_access(&token).unwrap();
         let result = auth.verify_device_id(device_id, &claims);
         assert!(result.is_ok());
         assert_eq!(result.unwrap(), device_id);
@@ -508,7 +514,7 @@ mod auth_tests {
         let (token, _, _) = auth
             .create_token_for_device(&user_id, Some("device-123"))
             .unwrap();
-        let claims = auth.verify_token(&token).unwrap();
+        let claims = auth.verify_access(&token).unwrap();
         let result = auth.verify_device_id("device-456", &claims);
         assert!(result.is_err());
         assert!(result.unwrap_err().to_string().contains("does not match"));
@@ -519,7 +525,7 @@ mod auth_tests {
         let (auth, _, _) = make_paseto_full();
         let user_id = Uuid::new_v4();
         let (token, _, _) = auth.create_token(&user_id).unwrap();
-        let claims = auth.verify_token(&token).unwrap();
+        let claims = auth.verify_access(&token).unwrap();
         let result = auth.verify_device_id("device-123", &claims);
         assert!(result.is_err());
         assert!(

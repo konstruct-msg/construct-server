@@ -597,7 +597,7 @@ impl AuthService for IdentityGrpcService {
         request: Request<proto::VerifyTokenRequest>,
     ) -> Result<Response<proto::VerifyTokenResponse>, Status> {
         let token = request.into_inner().access_token;
-        let claims = match self.context.auth_manager.verify_token(&token) {
+        let claims = match self.context.auth_manager.verify_access(&token) {
             Ok(c) => c,
             Err(_) => {
                 return Ok(Response::new(proto::VerifyTokenResponse {
@@ -648,7 +648,7 @@ impl AuthService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&req.access_token)
+            .verify_access(&req.access_token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -699,7 +699,7 @@ impl AuthService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -740,7 +740,7 @@ impl AuthService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -857,20 +857,6 @@ impl AuthService for IdentityGrpcService {
             .create_token_for_device(&user_id, Some(&device_id))
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        let (refresh_token, refresh_jti, _) = app_context
-            .auth_manager
-            .create_refresh_token_for_device(&user_id, Some(&device_id))
-            .map_err(|e| Status::internal(e.to_string()))?;
-
-        let ttl = app_context.config.refresh_token_ttl_days * construct_config::SECONDS_PER_DAY;
-        app_context
-            .queue
-            .lock()
-            .await
-            .store_refresh_token(&refresh_jti, &user_id.to_string(), ttl)
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-
         // Recovery exists for the stolen phone: its token must stop reading the mailbox now. Last,
         // because a marker outlives a rollback and a device that kept its row would be out of
         // messaging until the recovery is repeated.
@@ -892,7 +878,8 @@ impl AuthService for IdentityGrpcService {
             tokens: Some(proto::AuthTokensResponse {
                 user_id: user_id.to_string(),
                 access_token,
-                refresh_token,
+                // None issued: access is renewed by `AuthenticateDevice`.
+                refresh_token: String::new(),
                 expires_at: exp_timestamp,
                 veil_bridge_cert: self.veil_bridge_cert.clone(),
             }),
@@ -922,7 +909,7 @@ impl AuthService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -1365,7 +1352,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -1410,7 +1397,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -1501,7 +1488,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -1577,7 +1564,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -1615,7 +1602,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -1667,7 +1654,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
 
         let device_id = claims
@@ -1713,7 +1700,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
 
         use base64::Engine;
@@ -1749,7 +1736,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let req = request.into_inner();
         if req.link_token.is_empty() {
@@ -1807,7 +1794,7 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         let claims = self
             .context
             .auth_manager
-            .verify_token(&token)
+            .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
         let signer = claims
             .device_id
@@ -1931,22 +1918,6 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             .create_token_for_device(&user_id, Some(&req.device_id))
             .map_err(|e| Status::internal(format!("Failed to create access token: {e}")))?;
 
-        let (refresh_token, refresh_jti, _) = self
-            .context
-            .auth_manager
-            .create_refresh_token_for_device(&user_id, Some(&req.device_id))
-            .map_err(|e| Status::internal(format!("Failed to create refresh token: {e}")))?;
-
-        let refresh_ttl =
-            self.context.config.refresh_token_ttl_days * construct_config::SECONDS_PER_DAY;
-        {
-            let mut queue = self.context.queue.lock().await;
-            queue
-                .store_refresh_token(&refresh_jti, &user_id_str, refresh_ttl)
-                .await
-                .map_err(|e| Status::internal(format!("Failed to store refresh token: {e}")))?;
-        }
-
         // For the issuing device to read (GetDeviceLinkResult): which device used its token and
         // the proof of keys, which it checks against the secret in its own QR before vouching for
         // the device. The server cannot check the proof — it never sees the secret. A failure to
@@ -1972,7 +1943,8 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             tokens: Some(proto::AuthTokensResponse {
                 user_id: user_id_str,
                 access_token,
-                refresh_token,
+                // None issued: access is renewed by `AuthenticateDevice`.
+                refresh_token: String::new(),
                 expires_at: exp_timestamp,
                 veil_bridge_cert: self.veil_bridge_cert.clone(),
             }),

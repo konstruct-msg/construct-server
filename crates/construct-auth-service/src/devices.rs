@@ -313,27 +313,6 @@ pub async fn register_device_core(
             AppError::Unknown(e)
         })?;
 
-    let (refresh_token, refresh_jti, _) = app_context
-        .auth_manager
-        .create_refresh_token_for_device(&user.id, Some(&device_id))
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to create refresh token");
-            AppError::Unknown(e)
-        })?;
-
-    {
-        let mut queue = app_context.queue.lock().await;
-        let refresh_ttl_seconds =
-            app_context.config.refresh_token_ttl_days * construct_config::SECONDS_PER_DAY;
-
-        if let Err(e) = queue
-            .store_refresh_token(&refresh_jti, &user.id.to_string(), refresh_ttl_seconds)
-            .await
-        {
-            tracing::error!(error = %e, "Failed to store refresh token");
-        }
-    }
-
     let now = chrono::Utc::now().timestamp();
     let expires_in = (exp_timestamp - now) as u64;
 
@@ -343,7 +322,8 @@ pub async fn register_device_core(
         Json(RegisterDeviceResponse {
             user_id: user.id.to_string(),
             access_token,
-            refresh_token,
+            // None issued: access is renewed by `AuthenticateDevice`.
+            refresh_token: String::new(),
             expires_in,
         }),
     ))
@@ -367,8 +347,8 @@ pub async fn authenticate_device_core(
     // 1. Validate timestamp (±5 minutes window)
     let now = chrono::Utc::now().timestamp();
     if now.abs_diff(timestamp) > 300 {
-        // Counted: renewing access by signature depends on the device clock
-        // (decisions/access-renews-by-device-signature.md, "Цена"). Measured before that ships.
+        // Counted: renewing access by signature depends on the device clock, which a refresh
+        // token did not (decisions/access-renews-by-device-signature.md, "Цена").
         construct_metrics::AUTH_FAILURES_TOTAL
             .with_label_values(&["device_timestamp"])
             .inc();
@@ -440,27 +420,6 @@ pub async fn authenticate_device_core(
             AppError::Unknown(e)
         })?;
 
-    let (refresh_token, refresh_jti, _) = app_context
-        .auth_manager
-        .create_refresh_token_for_device(&user_id, Some(&device.device_id))
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to create refresh token");
-            AppError::Unknown(e)
-        })?;
-
-    {
-        let mut queue = app_context.queue.lock().await;
-        let refresh_ttl_seconds =
-            app_context.config.refresh_token_ttl_days * construct_config::SECONDS_PER_DAY;
-
-        if let Err(e) = queue
-            .store_refresh_token(&refresh_jti, &user_id.to_string(), refresh_ttl_seconds)
-            .await
-        {
-            tracing::error!(error = %e, "Failed to store refresh token");
-        }
-    }
-
     let expires_in = (exp_timestamp - now) as u64;
 
     tracing::info!(
@@ -475,7 +434,8 @@ pub async fn authenticate_device_core(
         Json(RegisterDeviceResponse {
             user_id: user_id.to_string(),
             access_token,
-            refresh_token,
+            // None issued: access is renewed by `AuthenticateDevice`.
+            refresh_token: String::new(),
             expires_in,
         }),
     ))

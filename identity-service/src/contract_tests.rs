@@ -648,7 +648,7 @@ async fn confirm_link_is_single_use_returns_bound_tokens_and_preserves_key_proof
         .service
         .context
         .auth_manager
-        .verify_token(&tokens.access_token)
+        .verify_access(&tokens.access_token)
         .unwrap();
     assert_eq!(claims.sub, user.to_string());
     assert_eq!(claims.device_id.as_deref(), Some(device.as_str()));
@@ -1379,15 +1379,11 @@ async fn marker_ttl(f: &Fixture, device: &str) -> i64 {
         .unwrap()
 }
 
-/// The longest-lived thing signed for a device: what a marker has to outlive.
+/// The longest-lived thing signed for a device that grants access: what a marker has to outlive.
+/// Only access tokens are issued since 2026-12-01.
 fn longest_token_expiry(f: &Fixture, user: Uuid, device: &str) -> i64 {
     let auth = &f.service.context.auth_manager;
-    let access = auth.create_token_for_device(&user, Some(device)).unwrap().2;
-    let refresh = auth
-        .create_refresh_token_for_device(&user, Some(device))
-        .unwrap()
-        .2;
-    access.max(refresh)
+    auth.create_token_for_device(&user, Some(device)).unwrap().2
 }
 
 /// Messaging knows a removed device by the marker alone, so nothing signed for the device,
@@ -1506,14 +1502,10 @@ async fn a_revoked_devices_token_can_no_longer_act_on_the_account() {
 #[ignore = "requires Redis and migrated PostgreSQL"]
 async fn a_removed_device_still_learns_it_was_removed() {
     let mut f = Fixture::new().await;
-    let (user, _, _, stolen, stolen_token) = account_with_a_revoked_device(&mut f).await;
-    let refresh = f
-        .service
-        .context
-        .auth_manager
-        .create_refresh_token_for_device(&user, Some(&stolen))
-        .unwrap()
-        .0;
+    let (_, _, _, stolen, stolen_token) = account_with_a_revoked_device(&mut f).await;
+    // What an old client still holds is a refresh token signed before kinds; any token signed by
+    // us that names the device reads the same row.
+    let refresh = stolen_token.clone();
     let auth = guard(&f)
         .await
         .layer(proto::auth_service_server::AuthServiceServer::new(
@@ -1546,12 +1538,8 @@ async fn a_removed_device_still_learns_it_was_removed() {
 async fn a_revoked_device_cannot_sign_the_account_out() {
     let mut f = Fixture::new().await;
     let (user, _, _, _, stolen_token) = account_with_a_revoked_device(&mut f).await;
-    let (_, jti, _) = f
-        .service
-        .context
-        .auth_manager
-        .create_refresh_token_for_device(&user, None)
-        .unwrap();
+    // Another session of the account, as one issued before 2026-12-01 is stored.
+    let jti = Uuid::new_v4().to_string();
     {
         let mut queue = f.service.context.queue.lock().await;
         queue
