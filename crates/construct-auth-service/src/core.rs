@@ -316,6 +316,18 @@ pub async fn logout_user(
     Ok(())
 }
 
+/// Whether `caller` may take `target` out of its account: itself, always; another device, only
+/// from the account's primary device (Signal `DeviceController.removeDevice`: a linked device
+/// removes only itself). A token that names no device names no primary either. The primary itself
+/// is refused later, by `deactivate_device_unless_primary`, whoever asks.
+/// construct-docs `decisions/access-renews-by-device-signature.md` п. 5.
+pub fn may_remove_device(caller: Option<&str>, target: &str, primary: Option<&str>) -> bool {
+    match caller {
+        Some(caller) => caller == target || Some(caller) == primary,
+        None => false,
+    }
+}
+
 /// What `deactivate_device_unless_primary` did, so each caller can report it in its
 /// own terms without re-deriving the reason.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -612,6 +624,37 @@ mod deactivation_guard_tests {
              refuses the primary device because deactivation is unrecoverable — re-read that \
              rationale before deleting this test"
         );
+    }
+}
+
+#[cfg(test)]
+mod may_remove_device_tests {
+    use super::may_remove_device;
+
+    #[test]
+    fn a_device_removes_itself() {
+        assert!(may_remove_device(Some("linked"), "linked", Some("primary")));
+    }
+
+    #[test]
+    fn the_primary_removes_another_device() {
+        assert!(may_remove_device(
+            Some("primary"),
+            "linked",
+            Some("primary")
+        ));
+    }
+
+    #[test]
+    fn a_linked_device_does_not_remove_another() {
+        assert!(!may_remove_device(Some("linked"), "other", Some("primary")));
+        assert!(!may_remove_device(
+            Some("linked"),
+            "primary",
+            Some("primary")
+        ));
+        assert!(!may_remove_device(Some("linked"), "other", None));
+        assert!(!may_remove_device(None, "other", Some("primary")));
     }
 }
 
