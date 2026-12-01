@@ -1369,6 +1369,57 @@ async fn account_with_a_revoked_device(f: &mut Fixture) -> (Uuid, String, String
     (user, primary, primary_token, stolen, stolen_token)
 }
 
+/// A linked device takes out only itself; another device is the primary's to take out. A stolen
+/// laptop must not sign the owner's other devices out (decisions/access-renews-by-device-signature.md п. 5).
+#[tokio::test]
+#[ignore = "requires Redis and migrated PostgreSQL"]
+async fn only_the_primary_device_removes_another_device() {
+    let mut f = Fixture::new().await;
+    let user = f.user().await;
+    let (primary, _, _) = f.device(user).await;
+    let (linked, _, _) = f.device(user).await;
+    let (sibling, _, _) = f.device(user).await;
+    construct_db::set_primary_device(f.service.context.db_pool.as_ref(), &user, &primary)
+        .await
+        .unwrap();
+    for device in [&linked, &sibling] {
+        f.keys.push(format!("revoked_device:{device}"));
+    }
+    let revoke = |by: &str, target: &str| {
+        f.service.revoke_device(f.request(
+            user,
+            Some(by),
+            proto::RevokeDeviceRequest {
+                device_id: target.to_string(),
+            },
+        ))
+    };
+    let code = |r: Result<Response<proto::RevokeDeviceResponse>, Status>| {
+        r.map_or_else(|e| e.code(), |_| Code::Ok)
+    };
+    let by_linked = code(revoke(&linked, &sibling).await);
+    let active = |device: String| {
+        let pool = f.service.context.db_pool.clone();
+        async move {
+            construct_db::get_device_by_id(pool.as_ref(), &device)
+                .await
+                .unwrap()
+                .unwrap()
+                .is_active
+        }
+    };
+    let sibling_after_linked = active(sibling.clone()).await;
+    let itself = code(revoke(&linked, &linked).await);
+    let by_primary = code(revoke(&primary, &sibling).await);
+    let sibling_after_primary = active(sibling.clone()).await;
+    f.cleanup().await;
+    assert_eq!(by_linked, Code::PermissionDenied);
+    assert!(sibling_after_linked, "a linked device took out its sibling");
+    assert_eq!(itself, Code::Ok, "a linked device takes itself out");
+    assert_eq!(by_primary, Code::Ok);
+    assert!(!sibling_after_primary);
+}
+
 async fn marker_ttl(f: &Fixture, device: &str) -> i64 {
     redis::cmd("TTL")
         .arg(format!("revoked_device:{device}"))

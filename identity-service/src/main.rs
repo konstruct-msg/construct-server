@@ -1417,6 +1417,19 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
                 "device does not belong to this user",
             ));
         }
+        let primary = construct_db::get_user_by_id(self.context.db_pool.as_ref(), &user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?
+            .and_then(|user| user.primary_device_id);
+        if !auth_core::may_remove_device(
+            claims.device_id.as_deref(),
+            &req.device_id,
+            primary.as_deref(),
+        ) {
+            return Err(Status::permission_denied(
+                "only the primary device removes another device",
+            ));
+        }
 
         // Same door as `logout`. Deactivation is irreversible — nothing in this workspace sets
         // `is_active` back to TRUE, an inactive device cannot authenticate, and the key service
