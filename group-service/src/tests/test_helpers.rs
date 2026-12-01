@@ -36,7 +36,6 @@ fn test_auth_config(paseto_priv: String, paseto_pub: String) -> Config {
         dedup_safety_margin_hours: 2,
         access_token_ttl_hours: 24,
         session_ttl_days: 30,
-        refresh_token_ttl_days: 7,
         token_issuer: "construct-test".to_string(),
 
         delivery_queue_prefix: "delivery:".to_string(),

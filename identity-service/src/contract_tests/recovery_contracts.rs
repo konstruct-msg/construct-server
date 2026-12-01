@@ -192,8 +192,9 @@ async fn a_recovery_the_store_interrupts_can_be_tried_again() {
         ("refresh_token:", true),
         // Not knowing which sessions there are is not having ended them.
         ("SMEMBERS", true),
-        // With no session to end, the first to fail is storing the new one.
-        ("refresh_token:", false),
+        // With no session to end, the marker is the only write (the first row); the new device
+        // gets no refresh token to store since 2026-12-01.
+        ("revoked_device:", false),
     ] {
         let mut config = test_config::config();
         let proxy = FaultyRedis::start(&config.redis_url).await;

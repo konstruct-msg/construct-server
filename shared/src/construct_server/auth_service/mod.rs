@@ -14,16 +14,11 @@ pub mod core {
     use construct_error::AppError;
     use std::sync::Arc;
 
-    /// Proto adapter: wraps refresh_tokens with gRPC request/response types.
+    /// Proto adapter for `RefreshToken`, which refuses every call (`refuse_refresh`).
     pub async fn refresh_tokens_proto(
         app_context: Arc<AppContext>,
         request: proto_services::RefreshTokenRequest,
     ) -> Result<proto_services::RefreshTokenResponse, AppError> {
-        let result = refresh_tokens(app_context, &request.refresh_token).await?;
-        Ok(proto_services::RefreshTokenResponse {
-            access_token: result.access_token,
-            refresh_token: Some(result.refresh_token),
-            expires_at: result.expires_at,
-        })
+        Err(refuse_refresh(app_context, &request.refresh_token).await)
     }
 }

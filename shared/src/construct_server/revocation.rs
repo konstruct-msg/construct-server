@@ -172,7 +172,7 @@ impl<S> RevocationService<S> {
             .ok()?
             .strip_prefix("Bearer ")?
             .trim();
-        self.layer.auth.as_ref()?.verify_token(token).ok()
+        self.layer.auth.as_ref()?.verify_access(token).ok()
     }
 }
 

@@ -61,7 +61,7 @@ pub fn verify_access_token(
 ) -> Result<Claims, Status> {
     let token = extract_bearer_token(metadata)?;
     let claims = auth_manager
-        .verify_token(token)
+        .verify_access(token)
         .map_err(|_| Status::unauthenticated("Invalid or expired token"))?;
 
     // Spoof guard: client-supplied x-user-id must match the signed subject.
@@ -193,7 +193,6 @@ pub(crate) mod tests {
             dedup_safety_margin_hours: 2,
             access_token_ttl_hours: 24,
             session_ttl_days: 30,
-            refresh_token_ttl_days: 7,
             token_issuer: "construct-test".to_string(),
 
             delivery_queue_prefix: "delivery:".to_string(),

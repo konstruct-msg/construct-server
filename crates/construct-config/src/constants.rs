@@ -19,8 +19,6 @@ pub(crate) const DEFAULT_SERVER_REGISTRY_TTL_SECS: i64 = 270;
 pub(crate) const DEFAULT_ACCESS_TOKEN_TTL_HOURS: i64 = 24;
 // Session TTL: kept for backward compatibility, but access tokens now use shorter TTL
 pub(crate) const DEFAULT_SESSION_TTL_DAYS: i64 = 30;
-// Refresh token TTL: 90 days (long-lived for user convenience)
-pub(crate) const DEFAULT_REFRESH_TOKEN_TTL_DAYS: i64 = 90;
 
 // Time conversion constants
 pub const SECONDS_PER_MINUTE: i64 = 60;

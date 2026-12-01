@@ -14,7 +14,6 @@ pub(super) fn config() -> Config {
         dedup_safety_margin_hours: 24,
         access_token_ttl_hours: 1,
         session_ttl_days: 30,
-        refresh_token_ttl_days: 90,
         grpc_keepalive_interval_secs: 45,
         grpc_keepalive_timeout_secs: 5,
         token_issuer: "construct-test".to_string(),

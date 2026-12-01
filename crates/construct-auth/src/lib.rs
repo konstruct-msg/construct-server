@@ -39,6 +39,16 @@ static PASETO_VERIFY_KEY_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Failed to register PASETO_VERIFY_KEY_TOTAL")
 });
 
+/// What a token is for, signed into it (RFC 9068 §2.1 `typ`, RFC 8725 §3.11). Access is the only
+/// kind issued: a device renews its access by signing in with its own key (`AuthenticateDevice`),
+/// so there is no second, long-lived token to confuse it with (construct-docs
+/// `decisions/access-renews-by-device-signature.md`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TokenKind {
+    Access,
+}
+
 #[derive(Debug, Serialize, Deserialize)]
 pub struct Claims {
     pub sub: String, // user_id
@@ -48,6 +58,10 @@ pub struct Claims {
     pub iss: String, // Issuer
     #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>, // Device identifier for device-level auth
+    /// `None` on a token signed before 2026-12-01, access or refresh alike: such a token is
+    /// accepted by nothing that grants access (`verify_access`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<TokenKind>,
 }
 
 /// Token issuance / verification manager for PASETO v4.public (Ed25519) tokens.
@@ -72,7 +86,6 @@ pub struct AuthManager {
 
     // ── TTLs / issuer ─────────────────────────────────────────────────────────
     access_token_ttl_hours: i64,
-    refresh_token_ttl_days: i64,
     /// Issuer claim (`iss`) of issued tokens, checked on verify.
     issuer: String,
 }
@@ -147,7 +160,7 @@ impl AuthManager {
             );
         }
 
-        // A verifying key must be present so verify_token can run.
+        // A verifying key must be present so verify_access can run.
         if paseto_verifying_key.is_none() {
             anyhow::bail!(
                 "No auth keys configured. Set PASETO_PUBLIC_KEY (+ PASETO_PRIVATE_KEY on the \
@@ -160,14 +173,13 @@ impl AuthManager {
             paseto_verifying_key,
             paseto_verifying_keys_previous,
             access_token_ttl_hours: config.access_token_ttl_hours,
-            refresh_token_ttl_days: config.refresh_token_ttl_days,
             issuer: config.token_issuer.clone(),
         })
     }
 
     // ── Token creation ─────────────────────────────────────────────────────────
 
-    /// Create access token (short-lived, for REST API).
+    /// Create an access token.
     /// Returns error if AuthManager has no signing key (verify-only mode).
     pub fn create_token(&self, user_id: &Uuid) -> Result<(String, String, i64)> {
         self.create_token_for_device(user_id, None)
@@ -191,35 +203,7 @@ impl AuthManager {
             iat: now.timestamp(),
             iss: self.issuer.clone(),
             device_id: device_id.map(String::from),
-        };
-
-        let token = self.sign_paseto(&claims)?;
-
-        Ok((token, jti, exp.timestamp()))
-    }
-
-    /// Create refresh token (long-lived, for token refresh).
-    pub fn create_refresh_token(&self, user_id: &Uuid) -> Result<(String, String, i64)> {
-        self.create_refresh_token_for_device(user_id, None)
-    }
-
-    /// Create refresh token for a specific device.
-    pub fn create_refresh_token_for_device(
-        &self,
-        user_id: &Uuid,
-        device_id: Option<&str>,
-    ) -> Result<(String, String, i64)> {
-        let now = Utc::now();
-        let exp = now + Duration::days(self.refresh_token_ttl_days);
-        let jti = Uuid::new_v4().to_string();
-
-        let claims = Claims {
-            sub: user_id.to_string(),
-            jti: jti.clone(),
-            exp: exp.timestamp(),
-            iat: now.timestamp(),
-            iss: self.issuer.clone(),
-            device_id: device_id.map(String::from),
+            kind: Some(TokenKind::Access),
         };
 
         let token = self.sign_paseto(&claims)?;
@@ -229,10 +213,24 @@ impl AuthManager {
 
     // ── Token verification ────────────────────────────────────────
 
-    /// Verify a PASETO v4.public token.
-    /// Returns the parsed `Claims` on success, error on invalid/expired/unsupported
-    /// (including any token that is not v4.public).
-    pub fn verify_token(&self, token: &str) -> Result<Claims> {
+    /// The one check for anything that grants access: signed by us, current, and an access token.
+    /// A token without a kind (signed before 2026-12-01, a refresh token among them) is refused.
+    pub fn verify_access(&self, token: &str) -> Result<Claims> {
+        let claims = self.verify_signed(token)?;
+        if claims.kind != Some(TokenKind::Access) {
+            anyhow::bail!("Not an access token");
+        }
+        Ok(claims)
+    }
+
+    /// Signed by us and current, of any kind. Grants nothing: only for `RefreshToken`, which reads
+    /// the device such a token names to tell a removed device so (its erase signal), and refuses
+    /// everything else.
+    pub fn verify_signed_of_any_kind(&self, token: &str) -> Result<Claims> {
+        self.verify_signed(token)
+    }
+
+    fn verify_signed(&self, token: &str) -> Result<Claims> {
         if !token.starts_with("v4.public.") {
             anyhow::bail!("Unsupported token format: expected PASETO v4.public");
         }

@@ -11,13 +11,6 @@ use serde::Serialize;
 use uuid::Uuid;
 
 #[derive(Debug, Clone)]
-pub struct RefreshTokenResult {
-    pub access_token: String,
-    pub refresh_token: String,
-    pub expires_at: i64,
-}
-
-#[derive(Debug, Clone)]
 pub struct DevicePublicKeysInput {
     pub verifying_key: Vec<u8>,
     pub identity_public: Vec<u8>,
@@ -58,130 +51,37 @@ pub struct ChallengeResponse {
     pub expires_at: i64,
 }
 
-pub async fn refresh_tokens(
-    app_context: Arc<AppContext>,
-    refresh_token: &str,
-) -> Result<RefreshTokenResult, AppError> {
-    // 1. Verify refresh token signature and expiry
-    let claims = app_context
+/// `RefreshToken` grants nothing since 2026-12-01: a device renews its access by signing in with
+/// its own key (`AuthenticateDevice`), which every client already does when a refresh is refused
+/// (construct-docs `decisions/access-renews-by-device-signature.md`). The RPC stays while clients
+/// call it for one reason: a removed device learns it here, by the one refusal that erases it
+/// (`decisions/sign-out-wipes-the-device.md`). Every other caller is told to sign in.
+pub async fn refuse_refresh(app_context: Arc<AppContext>, refresh_token: &str) -> AppError {
+    AUTH_FAILURES_TOTAL
+        .with_label_values(&["refresh_retired"])
+        .inc();
+    // Any token signed by us and current names a device; reading its row grants nothing.
+    let Ok(claims) = app_context
         .auth_manager
-        .verify_token(refresh_token)
-        .map_err(|e| {
-            tracing::warn!(error = %e, "Invalid refresh token");
-            AUTH_FAILURES_TOTAL
-                .with_label_values(&["invalid_token"])
-                .inc();
-            AppError::Auth("Invalid or expired refresh token".to_string())
-        })?;
-
-    // 2. The device the token names must still be registered and active. Revoking or
-    //    signing out a device deactivates its row, but until 2026-09-30 nothing here read
-    //    that: a removed device refreshed forever, and once its `revoked_device:` marker
-    //    expired with the access-token TTL, messaging accepted it again. Same answer as
-    //    `AuthenticateDevice`, so the client reads one signal for "this device was removed"
-    //    and wipes itself (construct-docs `decisions/sign-out-wipes-the-device.md`).
-    //    Fail closed: a refresh we cannot check is not granted.
-    if let Some(device_id) = claims.device_id.as_deref() {
-        let active = construct_db::get_device_by_id(&app_context.db_pool, device_id)
-            .await
-            .map_err(|e| {
-                tracing::error!(error = %e, "Refresh: device lookup failed — fail closed");
-                AppError::internal("Cannot verify device")
-            })?
-            .map(|device| device.is_active);
-        if let Some(refusal) = refresh_refusal(active) {
-            AUTH_FAILURES_TOTAL
-                .with_label_values(&["refresh_device_inactive"])
-                .inc();
-            return Err(AppError::DeviceRefused(refusal));
-        }
-    }
-
-    // 3. Create the new tokens BEFORE touching Redis so that if token generation
-    //    fails we haven't consumed the old token yet.
-    let user_id = Uuid::parse_str(&claims.sub)
-        .map_err(|_| AppError::Validation("Invalid user ID in refresh token".to_string()))?;
-
-    let (new_access_token, _access_jti, access_expires) = app_context
-        .auth_manager
-        .create_token_for_device(&user_id, claims.device_id.as_deref())
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to create access token");
-            AppError::Unknown(e)
-        })?;
-
-    let (new_refresh_token, refresh_jti, _refresh_expires) = app_context
-        .auth_manager
-        .create_refresh_token_for_device(&user_id, claims.device_id.as_deref())
-        .map_err(|e| {
-            tracing::error!(error = %e, "Failed to create refresh token");
-            AppError::Unknown(e)
-        })?;
-
-    // 4. Atomically consume the old token and store the new one in a single
-    //    Redis Lua script — eliminates the crash window between DEL and SET.
-    let refresh_ttl_seconds =
-        app_context.config.refresh_token_ttl_days * construct_config::SECONDS_PER_DAY;
-
-    let user_id_from_token = {
-        let mut queue = app_context.queue.lock().await;
-        match queue
-            .rotate_refresh_token(
-                &claims.jti,
-                &refresh_jti,
-                &user_id.to_string(),
-                refresh_ttl_seconds,
-            )
-            .await
-        {
-            Ok(Some(uid)) => uid,
-            Ok(None) => {
-                tracing::warn!(
-                    jti = %claims.jti,
-                    user_hash = %log_safe_id(&claims.sub, &app_context.config.logging.hash_salt),
-                    "Refresh token was already used or revoked"
-                );
-                AUTH_FAILURES_TOTAL
-                    .with_label_values(&["refresh_token_consumed"])
-                    .inc();
-                return Err(AppError::Auth(
-                    "Refresh token was already used or revoked".to_string(),
-                ));
-            }
-            Err(e) => {
-                tracing::error!(error = %e, "Failed to rotate refresh token — fail closed");
-                AUTH_FAILURES_TOTAL
-                    .with_label_values(&["redis_unavailable"])
-                    .inc();
-                return Err(AppError::Auth("Cannot verify refresh token".to_string()));
-            }
-        }
+        .verify_signed_of_any_kind(refresh_token)
+    else {
+        return AppError::Auth("Sign in with the device key".to_string());
     };
-
-    // 5. Defense-in-depth: verify user_id in Redis matches token sub
-    if user_id_from_token != claims.sub {
-        tracing::error!(
-            jti = %claims.jti,
-            token_user_id = %claims.sub,
-            redis_user_id = %user_id_from_token,
-            "User ID mismatch between token and Redis"
-        );
-        AUTH_FAILURES_TOTAL
-            .with_label_values(&["token_validation_failed"])
-            .inc();
-        return Err(AppError::Auth("Token validation failed".to_string()));
+    if let Some(device_id) = claims.device_id.as_deref() {
+        match construct_db::get_device_by_id(&app_context.db_pool, device_id).await {
+            // Fail closed on the store, but not into an erase: the client retries.
+            Err(e) => {
+                tracing::error!(error = %e, "Refresh: device lookup failed");
+                return AppError::internal("Cannot verify device");
+            }
+            Ok(row) => {
+                if let Some(refusal) = refresh_refusal(row.map(|device| device.is_active)) {
+                    return AppError::DeviceRefused(refusal);
+                }
+            }
+        }
     }
-
-    tracing::info!(
-        user_hash = %log_safe_id(&user_id.to_string(), &app_context.config.logging.hash_salt),
-        "Token refreshed successfully"
-    );
-
-    Ok(RefreshTokenResult {
-        access_token: new_access_token,
-        refresh_token: new_refresh_token,
-        expires_at: access_expires,
-    })
+    AppError::Auth("Sign in with the device key".to_string())
 }
 
 pub async fn get_pow_challenge(
@@ -421,19 +321,17 @@ fn access_token_ttl_secs(app_context: &AppContext) -> i64 {
     (app_context.config.access_token_ttl_hours * construct_config::SECONDS_PER_HOUR).max(1)
 }
 
-/// How long a device's revoked marker must live: past the expiry of everything signed for it.
-/// Messaging knows a removed device by this marker alone.
+/// How long a device's revoked marker must live: past the expiry of every access token signed for
+/// it. Messaging knows a removed device by this marker alone. Since 2026-12-01 only an access
+/// token is accepted anywhere (`verify_access`), so a refresh token signed before does not count.
 fn revoked_marker_ttl_secs(app_context: &AppContext) -> i64 {
-    marker_outliving(
-        access_token_ttl_secs(app_context),
-        app_context.config.refresh_token_ttl_days * construct_config::SECONDS_PER_DAY,
-    )
+    marker_outliving(access_token_ttl_secs(app_context))
 }
 
-/// The hour is for a refresh that read the device as active before it was removed and signs
+/// The hour is for a sign-in that read the device as active before it was removed and signs
 /// after the marker is set: its token expires later than the marker would have.
-fn marker_outliving(access_secs: i64, refresh_secs: i64) -> i64 {
-    access_secs.max(refresh_secs).max(0) + construct_config::SECONDS_PER_HOUR
+fn marker_outliving(access_secs: i64) -> i64 {
+    access_secs.max(0) + construct_config::SECONDS_PER_HOUR
 }
 
 /// Mark an account's devices revoked, for messaging, which reads the marker and not the row. For
@@ -589,6 +487,31 @@ mod deactivation_guard_tests {
         );
     }
 
+    /// A token read without its kind grants nothing only while nothing but the refusal in
+    /// `RefreshToken` reads it so. Anything that grants access calls `verify_access`.
+    #[test]
+    fn a_token_of_any_kind_is_read_only_by_the_refresh_refusal() {
+        let readers: Vec<String> = workspace_sources()
+            .into_iter()
+            .filter(|(path, text)| {
+                // The definition, its unit tests, and `refuse_refresh` in this file.
+                !path.ends_with("construct-auth/src/lib.rs")
+                    && !path.ends_with("construct-auth/src/auth_tests.rs")
+                    && !path.ends_with("construct-auth-service/src/core.rs")
+                    && text.contains("verify_signed_of_any_kind(")
+            })
+            .map(|(path, _)| path.display().to_string())
+            .collect();
+        let here = include_str!("core.rs")
+            .matches(concat!(".verify_signed_", "of_any_kind("))
+            .count();
+        assert!(
+            readers.is_empty(),
+            "new reader(s) of a token of any kind: {readers:?}"
+        );
+        assert_eq!(here, 1, "only `refuse_refresh` reads a token of any kind");
+    }
+
     /// The guard's premise: deactivation is one-way. If a reactivation path is ever added, the
     /// reason for refusing to deactivate the primary device weakens and the refusal should be
     /// revisited deliberately — not left standing because nobody noticed the ground moved.
@@ -620,10 +543,9 @@ mod marker_ttl_tests {
     use super::marker_outliving;
 
     #[test]
-    fn the_marker_outlives_the_longer_lived_token_by_an_hour() {
-        assert_eq!(marker_outliving(86_400, 7_776_000), 7_779_600);
-        assert_eq!(marker_outliving(86_400, 60), 90_000);
-        assert_eq!(marker_outliving(-5, -5), 3_600);
+    fn the_marker_outlives_an_access_token_by_an_hour() {
+        assert_eq!(marker_outliving(86_400), 90_000);
+        assert_eq!(marker_outliving(-5), 3_600);
     }
 }
 

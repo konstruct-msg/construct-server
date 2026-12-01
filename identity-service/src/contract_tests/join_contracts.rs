@@ -104,10 +104,12 @@ async fn an_approver_is_given_no_tokens_and_the_joined_device_signs_in_with_its_
     let (other, _) = device_keys();
     let foreign = f.sign_in(&pending, &other, t).await;
     let tokens = f.sign_in(&pending, &key, t).await;
-    let claims = tokens
-        .as_ref()
-        .ok()
-        .map(|t| f.service.context.auth_manager.verify_token(&t.access_token));
+    let claims = tokens.as_ref().ok().map(|t| {
+        f.service
+            .context
+            .auth_manager
+            .verify_access(&t.access_token)
+    });
     f.cleanup().await;
     assert!(early.is_err(), "not a device of any account yet");
     assert!(answer.tokens.is_none());

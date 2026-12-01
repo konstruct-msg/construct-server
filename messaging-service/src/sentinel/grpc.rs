@@ -45,7 +45,7 @@ fn verified_caller_device_id<T>(req: &Request<T>, auth: &AuthManager) -> Result<
 
     // Verify token and extract claims
     let claims = auth
-        .verify_token(&token)
+        .verify_access(&token)
         .map_err(|e| Status::unauthenticated(format!("Invalid token: {}", e)))?;
 
     // Verify header device_id matches token's device_id

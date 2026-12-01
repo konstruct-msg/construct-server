@@ -82,9 +82,6 @@ pub struct Config {
     /// Session TTL in days (for WebSocket sessions - legacy, kept for backward compatibility)
     pub session_ttl_days: i64,
 
-    /// Refresh token TTL in days (long-lived for user convenience)
-    pub refresh_token_ttl_days: i64,
-
     /// Issuer (`iss`) claim of PASETO access tokens. Env: `AUTH_TOKEN_ISSUER`, falling
     /// back to `JWT_ISSUER` (the name deployments set before 0.20.0); default `construct-server`.
     pub token_issuer: String,
@@ -268,11 +265,6 @@ impl Config {
                 .ok()
                 .and_then(|d| d.parse().ok())
                 .unwrap_or(DEFAULT_SESSION_TTL_DAYS),
-
-            refresh_token_ttl_days: std::env::var("REFRESH_TOKEN_TTL_DAYS")
-                .ok()
-                .and_then(|d| d.parse().ok())
-                .unwrap_or(DEFAULT_REFRESH_TOKEN_TTL_DAYS),
 
             token_issuer: std::env::var("AUTH_TOKEN_ISSUER")
                 .or_else(|_| std::env::var("JWT_ISSUER"))
