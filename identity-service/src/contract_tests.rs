@@ -653,6 +653,10 @@ async fn confirm_link_is_single_use_returns_bound_tokens_and_preserves_key_proof
     assert_eq!(claims.sub, user.to_string());
     assert_eq!(claims.device_id.as_deref(), Some(device.as_str()));
     assert_eq!(
+        tokens.refresh_token, "",
+        "the linked device renews its access with its key"
+    );
+    assert_eq!(
         f.service
             .context
             .queue
@@ -1639,6 +1643,11 @@ async fn recovery_takes_every_old_device_out_of_messaging_and_the_rest() {
 
     let recovered = recover(&f, user).await.expect("recovery succeeds");
     assert_eq!(recovered.devices_revoked, 1);
+    assert_eq!(
+        recovered.tokens.as_ref().map(|t| t.refresh_token.as_str()),
+        Some(""),
+        "the recovered device renews its access with its key"
+    );
 
     let marked = f
         .service
