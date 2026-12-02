@@ -61,7 +61,7 @@ pub const MESSAGE_DEDUP_TTL_SECS: u64 =
 mod tests;
 
 use anyhow::Result;
-use construct_config::Config;
+use construct_config::QueueConfig;
 use construct_redis::RedisClient;
 use std::sync::Arc;
 
@@ -76,12 +76,17 @@ use std::sync::Arc;
 pub struct MessageQueue {
     client: RedisClient,
     delivery_queue_prefix: Arc<str>,
-    /// Immutable boot-time snapshot, shared by per-stream queue handles rather than deep-cloned.
-    config: Arc<Config>,
+    /// Effective MAXLEN, shared by XADD and gap detection.
+    mailbox_maxlen: i64,
+    mailbox_user_write: bool,
 }
 
 impl MessageQueue {
-    pub async fn new(config: &Config) -> Result<Self> {
+    /// Connect to Redis and snapshot the mailbox settings for all queue handles.
+    ///
+    /// # Errors
+    /// Returns an error if the Redis connection cannot be established.
+    pub async fn new(config: QueueConfig<'_>) -> Result<Self> {
         tracing::debug!("Connecting to Redis via construct-redis...");
 
         // Parse Redis URL to check if TLS is required
@@ -93,15 +98,16 @@ impl MessageQueue {
         }
 
         // Use RedisClient from construct-redis
-        let client = RedisClient::connect(&config.redis_url)
+        let client = RedisClient::connect(config.redis_url)
             .await
             .map_err(|e| anyhow::anyhow!("Failed to connect to Redis: {}", e))?;
 
         tracing::info!("Mailbox retention: {} days", MAILBOX_MAX_AGE_DAYS);
         Ok(Self {
             client,
-            delivery_queue_prefix: Arc::from(config.delivery_queue_prefix.as_str()),
-            config: Arc::new(config.clone()),
+            delivery_queue_prefix: Arc::from(config.delivery_queue_prefix),
+            mailbox_maxlen: config.queue_maxlen_standard.max(1),
+            mailbox_user_write: config.mailbox_user_write,
         })
     }
 
@@ -328,13 +334,21 @@ impl MessageQueue {
     // Message Delivery (delegated to delivery module)
     // ============================================================================
 
+    fn delivery(&mut self) -> delivery::DeliveryManager<'_> {
+        delivery::DeliveryManager::new(
+            &mut self.client,
+            &self.delivery_queue_prefix,
+            self.mailbox_maxlen,
+        )
+    }
+
     async fn read_user_messages_from_stream(
         &mut self,
         user_id: &str,
         since_id: Option<&str>,
         count: usize,
     ) -> Result<Vec<(String, Option<construct_message::types::MessageEnvelope>)>> {
-        delivery::DeliveryManager::new(&mut self.client, &self.config, &self.delivery_queue_prefix)
+        self.delivery()
             .read_user_messages_from_stream(user_id, since_id, count)
             .await
     }
@@ -365,15 +379,11 @@ impl MessageQueue {
         device_ids: &[String],
         envelope: &construct_message::types::MessageEnvelope,
     ) -> Result<delivery::MailboxWrites> {
-        let write_user = self.config.messaging.mailbox_user_write;
-
-        let writes = delivery::DeliveryManager::new(
-            &mut self.client,
-            &self.config,
-            &self.delivery_queue_prefix,
-        )
-        .write_message_to_mailboxes(user_id, device_ids, write_user, envelope)
-        .await?;
+        let write_user = self.mailbox_user_write;
+        let writes = self
+            .delivery()
+            .write_message_to_mailboxes(user_id, device_ids, write_user, envelope)
+            .await?;
 
         // A failed legacy write fails the send, as it always has: while
         // `MSG_MAILBOX_USER_WRITE` is on the user stream is the copy the dual-read still leans
@@ -399,7 +409,7 @@ impl MessageQueue {
 
     /// Whether legacy user-stream XADD is enabled (`MSG_MAILBOX_USER_WRITE`).
     pub fn mailbox_user_write_enabled(&self) -> bool {
-        self.config.messaging.mailbox_user_write
+        self.mailbox_user_write
     }
 
     /// Read the recipient mailbox for delivery.
@@ -451,19 +461,16 @@ impl MessageQueue {
 
         // Oversample each source so the merge can still fill `count` after dedupe.
         let per_source = count.saturating_mul(2).max(1);
-        let (device_msgs, user_msgs) = delivery::DeliveryManager::new(
-            &mut self.client,
-            &self.config,
-            &self.delivery_queue_prefix,
-        )
-        .read_mailbox_streams(
-            user_id,
-            device_id,
-            Some(&device_start),
-            Some(&user_start),
-            per_source,
-        )
-        .await?;
+        let (device_msgs, user_msgs) = self
+            .delivery()
+            .read_mailbox_streams(
+                user_id,
+                device_id,
+                Some(&device_start),
+                Some(&user_start),
+                per_source,
+            )
+            .await?;
 
         merge_mailbox_pages(device_msgs, user_msgs, count, per_source, device_id, start)
     }
@@ -586,7 +593,7 @@ impl MessageQueue {
             match reply {
                 Ok(info) => {
                     let stream = gap::parse_xinfo_stream(&info);
-                    let cap = self.config.messaging.queue_maxlen_standard.max(1) as u64;
+                    let cap = self.mailbox_maxlen as u64;
                     if let Some(found) = gap::mailbox_gap(&position.to_string(), &stream, cap) {
                         return Ok(Some(found));
                     }
@@ -605,9 +612,7 @@ impl MessageQueue {
 
     /// Mark a scoped delivery as dispatched (idempotency key, `MESSAGE_DEDUP_TTL_SECS`).
     pub async fn mark_message_dispatched(&mut self, key: &MessageDedupKey) -> Result<()> {
-        delivery::DeliveryManager::new(&mut self.client, &self.config, &self.delivery_queue_prefix)
-            .mark_message_dispatched(key)
-            .await
+        self.delivery().mark_message_dispatched(key).await
     }
 
     /// Clone the internal Redis ConnectionManager for rate-limiting / caching operations.
@@ -624,9 +629,7 @@ impl MessageQueue {
     /// Delegates to `DeliveryManager::trim_streams_by_age`. Intended to be called from
     /// a periodic background task (every hour) to enforce `MAILBOX_MAX_AGE_DAYS`.
     pub async fn trim_streams_by_age(&mut self, max_age_seconds: u64) -> Result<u64> {
-        delivery::DeliveryManager::new(&mut self.client, &self.config, &self.delivery_queue_prefix)
-            .trim_streams_by_age(max_age_seconds)
-            .await
+        self.delivery().trim_streams_by_age(max_age_seconds).await
     }
 
     /// Delete every mailbox of `user_id` — the user stream and each per-device
@@ -635,9 +638,7 @@ impl MessageQueue {
     /// Without this a deleted account's queued messages stayed until the age sweep,
     /// up to `MAILBOX_MAX_AGE_DAYS`, though the account and its keys were gone.
     pub async fn delete_mailbox(&mut self, user_id: &str) -> Result<u64> {
-        delivery::DeliveryManager::new(&mut self.client, &self.config, &self.delivery_queue_prefix)
-            .delete_mailbox(user_id)
-            .await
+        self.delivery().delete_mailbox(user_id).await
     }
 
     /// Forget the account's intake-key generation, for account deletion. The one place it
@@ -658,7 +659,7 @@ impl MessageQueue {
         recipient_id: &str,
         sender_id: &str,
     ) -> Result<u64> {
-        delivery::DeliveryManager::new(&mut self.client, &self.config, &self.delivery_queue_prefix)
+        self.delivery()
             .purge_messages_from_sender(recipient_id, sender_id)
             .await
     }

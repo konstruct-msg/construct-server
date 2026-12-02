@@ -237,7 +237,11 @@ async fn build_carries_every_accepted_field() {
     let config = Arc::new(test_config());
 
     let db_pool = Arc::new(lazy_pool());
-    let queue = Arc::new(Mutex::new(MessageQueue::new(&config).await.expect("redis")));
+    let queue = Arc::new(Mutex::new(
+        MessageQueue::new(config.queue_config())
+            .await
+            .expect("redis"),
+    ));
     let auth_manager = Arc::new(AuthManager::new(&config).expect("auth manager"));
 
     let context = AppContext::builder()
@@ -258,7 +262,11 @@ async fn build_carries_every_accepted_field() {
 #[ignore = "requires Redis"]
 async fn missing_required_fields_are_named_in_build_order() {
     let config = Arc::new(test_config());
-    let queue = Arc::new(Mutex::new(MessageQueue::new(&config).await.expect("redis")));
+    let queue = Arc::new(Mutex::new(
+        MessageQueue::new(config.queue_config())
+            .await
+            .expect("redis"),
+    ));
 
     // Each case supplies everything the builder accepts *before* the field under
     // test. A setter that dropped its receiver would lose those earlier fields too,

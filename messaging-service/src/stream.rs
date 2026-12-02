@@ -1170,30 +1170,6 @@ mod tests {
 mod catchup_drains_pages {
     use super::*;
 
-    fn queue_config() -> construct_config::Config {
-        let redis =
-            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
-        unsafe {
-            std::env::set_var("REDIS_URL", &redis);
-            if std::env::var_os("DATABASE_URL").is_none() {
-                std::env::set_var("DATABASE_URL", "postgres://test:test@localhost/test");
-            }
-            std::env::set_var("INSTANCE_DOMAIN", "test.local");
-            std::env::set_var(
-                "SERVER_SIGNING_KEY",
-                "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-            );
-            std::env::set_var("TOKEN_ISSUER_KEY", "0".repeat(64));
-            std::env::set_var("APNS_DEVICE_TOKEN_ENCRYPTION_KEY", "0".repeat(64));
-            std::env::set_var("LOG_HASH_SALT", "test_log_hash_salt_unique_for_tests_only");
-        }
-        let mut config =
-            construct_config::Config::from_env_for(construct_config::SecretNeeds::MESSAGING)
-                .expect("test config");
-        config.messaging.mailbox_user_write = true;
-        config
-    }
-
     fn id_of(response: &proto::MessageStreamResponse) -> Option<String> {
         match &response.response {
             Some(proto::message_stream_response::Response::Message(env)) => match &env
@@ -1213,9 +1189,16 @@ mod catchup_drains_pages {
     #[tokio::test]
     #[ignore = "requires Redis"]
     async fn one_poll_delivers_past_a_sibling_page() {
-        let mut queue = construct_queue::MessageQueue::new(&queue_config())
-            .await
-            .expect("Redis");
+        let redis_url =
+            std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
+        let mut queue = construct_queue::MessageQueue::new(construct_config::QueueConfig {
+            redis_url: &redis_url,
+            delivery_queue_prefix: "test:stream-catchup",
+            queue_maxlen_standard: 10_000,
+            mailbox_user_write: true,
+        })
+        .await
+        .expect("Redis");
         let user = uuid::Uuid::new_v4();
         let reader = format!("reader-{}", uuid::Uuid::new_v4());
         let sibling = format!("sibling-{}", uuid::Uuid::new_v4());

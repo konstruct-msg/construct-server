@@ -83,9 +83,12 @@ REDIS_URL=redis://localhost:6379
 
 These connection values apply where consumed. Requirements follow
 `Config::from_env_for(SecretNeeds::<ROLE>)` and the service entry point; gateway,
-for example, does not require database/HMAC secrets. Secret names belong to the
-per-service allowlist in `ops/secrets-allowlist.ini`; values stay in the operator's
-secret store. Never copy secret values into this reference.
+for example, does not require database/HMAC secrets. `MessageQueue` receives only
+`Config::queue_config()`: the Redis URL, mailbox key prefix, MAXLEN and legacy
+user-stream write flag. Queue handles keep the connection and mailbox settings,
+not the full service config. Secret names belong to the per-service allowlist in
+`ops/secrets-allowlist.ini`; values stay in the operator's secret store. Never copy
+secret values into this reference.
 
 The table is the operator index for the retained settings. Named loaders define
 parsing and defaults; audit 242 changes none of their live values. Changes to

@@ -816,7 +816,7 @@ async fn run_profile(capacity: Option<usize>) -> Result<()> {
     let db = sqlx::postgres::PgPoolOptions::new()
         .acquire_timeout(Duration::from_millis(200))
         .connect_lazy(&config.database_url)?;
-    let queue = MessageQueue::new(&config).await?;
+    let queue = MessageQueue::new(config.queue_config()).await?;
     let mut conn = construct_redis::connect_manager(&redis_url).await?;
     let ctx = Arc::new(MessagingServiceContext {
         db_pool: Arc::new(db),

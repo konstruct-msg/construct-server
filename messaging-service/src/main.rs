@@ -108,7 +108,7 @@ async fn main() -> Result<()> {
 
     // Initialize Redis
     info!("Connecting to Redis...");
-    let message_queue = MessageQueue::new(&config)
+    let message_queue = MessageQueue::new(config.queue_config())
         .await
         .context("Failed to create message queue")?;
     // Clone ConnectionManager before moving queue into Mutex — allows lock-free access later.

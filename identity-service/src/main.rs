@@ -3291,7 +3291,7 @@ async fn main() -> Result<()> {
 
     info!("Connecting to Redis...");
     let queue = Arc::new(Mutex::new(
-        MessageQueue::new(&config)
+        MessageQueue::new(config.queue_config())
             .await
             .context("Failed to create message queue")?,
     ));

@@ -267,10 +267,12 @@ async fn profile_mailbox_read_path() {
         );
         ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
     };
-    let mut config = super::tests::get_test_config();
-    config.redis_url = url;
-    config.messaging.mailbox_user_write = true;
-    let mut queue = MessageQueue::new(&config).await.unwrap();
+    let mut queue = MessageQueue::new(construct_config::QueueConfig {
+        redis_url: &url,
+        ..super::tests::test_queue_config()
+    })
+    .await
+    .unwrap();
     for payload in [1024, 64 * 1024] {
         let user = format!("merge-profile-{payload}-{}", std::process::id());
         for n in 0..PER_SOURCE {
