@@ -269,7 +269,7 @@ async fn build_harness_on(
         policy,
     ));
 
-    let message_queue = MessageQueue::new(&config)
+    let message_queue = MessageQueue::new(config.queue_config())
         .await
         .expect("MessageQueue::new with live redis");
     let abuse_conn =
@@ -2339,7 +2339,9 @@ async fn p1_a_stream_examines_a_siblings_entries_once() {
     };
     let user = uuid::Uuid::new_v4();
     let (me, sibling) = ("p1-reader-device", "p1-sibling-device");
-    let mut queue = MessageQueue::new(&h.ctx.config).await.expect("queue");
+    let mut queue = MessageQueue::new(h.ctx.config.queue_config())
+        .await
+        .expect("queue");
     for _ in 0..10 {
         let mut env =
             construct_message::MessageEnvelope::new_key_sync("alice".into(), user.to_string());
@@ -2407,7 +2409,9 @@ async fn p2_one_stream_poll_drains_pages_including_an_empty_sibling_page() {
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
-    let mut queue = MessageQueue::new(&h.ctx.config).await.expect("queue");
+    let mut queue = MessageQueue::new(h.ctx.config.queue_config())
+        .await
+        .expect("queue");
     // Both carriers, plus the legacy device-less reader. Each case has more than one page.
     for (device, sibling_count) in [(None, 0), (Some("p2-reader"), 0), (Some("p2-reader"), 205)] {
         let user = uuid::Uuid::new_v4();
@@ -2839,7 +2843,9 @@ async fn p3_a_device_revoked_during_catchup_receives_no_next_page() {
     };
     let user = uuid::Uuid::new_v4();
     let device = hex::encode(&random_bytes32()[..16]);
-    let mut queue = MessageQueue::new(&h.ctx.config).await.expect("queue");
+    let mut queue = MessageQueue::new(h.ctx.config.queue_config())
+        .await
+        .expect("queue");
     for _ in 0..75 {
         let mut env =
             construct_message::MessageEnvelope::new_key_sync("alice".into(), user.to_string());
@@ -3104,7 +3110,9 @@ async fn stream_send_from(
     use construct_server_shared::shared::proto::services::v1 as proto;
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let mut user_id = Some(sender);
-    let mut queue = MessageQueue::new(&h.ctx.config).await.expect("queue");
+    let mut queue = MessageQueue::new(h.ctx.config.queue_config())
+        .await
+        .expect("queue");
     let mut catchup = crate::stream::StreamCatchupState::default();
     let result = crate::stream::handle_stream_request(
         proto::MessageStreamRequest {

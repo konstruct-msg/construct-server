@@ -7,7 +7,7 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
-use construct_config::{Config, SecretNeeds};
+use construct_config::{Config, QueueConfig, SecretNeeds};
 use construct_message::MessageEnvelope;
 use construct_queue::{MailboxCursor, MessageDedupKey, MessageQueue};
 use construct_utils::log_safe_id;
@@ -252,16 +252,19 @@ async fn main() -> Result<()> {
     if mode == "hash" || mode == "cursor" {
         return Ok(());
     }
-    let mut config = Config::from_env_for(SecretNeeds::MESSAGING)?;
+    let config = Config::from_env_for(SecretNeeds::MESSAGING)?;
     let namespace = format!(
         "profile:p6:{}:{}",
         std::process::id(),
         SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()
     );
-    config.delivery_queue_prefix = namespace.clone();
-    config.messaging.mailbox_user_write = true;
-    config.messaging.queue_maxlen_standard = 10_000;
-    let queue = MessageQueue::new(&config).await?;
+    let queue = MessageQueue::new(QueueConfig {
+        delivery_queue_prefix: &namespace,
+        mailbox_user_write: true,
+        queue_maxlen_standard: 10_000,
+        ..config.queue_config()
+    })
+    .await?;
     if mode == "all" || mode == "clone" {
         profile_clones(&queue, check);
     }

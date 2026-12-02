@@ -51,7 +51,9 @@ impl Harness {
         config.federation.enabled = true;
         config.federation.instance_domain = DESTINATION.into();
         config.federation.max_requests_per_origin_per_hour = 0;
-        let queue = MessageQueue::new(&config).await.expect("requires Redis");
+        let queue = MessageQueue::new(config.queue_config())
+            .await
+            .expect("requires Redis");
         assert!(
             queue.mailbox_user_write_enabled(),
             "test checks the legacy user mailbox"

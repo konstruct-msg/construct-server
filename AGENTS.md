@@ -138,7 +138,7 @@ Found by an architecture lint on 2026-11-26 (vault `todo/epic-server-architectur
 
 - **No module cycles inside a crate.** A check that two paths both need (unary and stream send, two services) goes into a leaf module both import, never into one of the two (`grpc` ↔ `stream`, 353).
 - **One config value, one field.** No alias copies of a sub-config field (`instance_domain` beside `federation.instance_domain`, 354). A field with no reader is removed, not kept "for later".
-- **A library crate takes its slice, not `&Config`.** Only a binary's `main` and `AppContext` hold the whole `Config`; a crate under `crates/` gets a small struct of exactly what it reads, so it never sees secrets it does not use. Existing exceptions: `construct-queue` (355), `AuthManager::new`.
+- **A library crate takes its slice, not `&Config`.** Only a binary's `main` and `AppContext` hold the whole `Config`; a crate under `crates/` gets a small struct of exactly what it reads, so it never sees secrets it does not use. Existing exception: `AuthManager::new`.
 - **A secret is used through a handle, not read off the config at each call site** (log salt → one redactor in the context, 359).
 - **`main.rs` is wiring.** Each gRPC service impl lives in its own module (identity, 356); a new query goes into its domain module in `construct-db`, not `lib.rs` (357). Tests sit beside the code they test.
 - **A test that reads source text names every file it reads and asserts it found something.** Moving code must turn it red, never leave it vacuously green (`include_str!("main.rs")` in identity's bearer-list test, 356).

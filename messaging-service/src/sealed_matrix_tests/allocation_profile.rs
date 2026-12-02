@@ -69,7 +69,7 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
     );
     cfg.delivery_queue_prefix = format!("profile:sealed:{}", uuid::Uuid::new_v4());
     cfg.messaging.mailbox_user_write = true;
-    let queue = MessageQueue::new(&cfg).await?;
+    let queue = MessageQueue::new(cfg.queue_config()).await?;
     let mut conn = construct_redis::connect_manager(&redis_url).await?;
     let issuer = random_bytes32();
     let token_secret = StaticSecret::from(random_bytes32());

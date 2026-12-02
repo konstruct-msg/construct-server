@@ -40,7 +40,9 @@ impl Fixture {
             .connect(&config.database_url)
             .await
             .expect("Postgres required");
-        let queue = MessageQueue::new(&config).await.expect("Redis required");
+        let queue = MessageQueue::new(config.queue_config())
+            .await
+            .expect("Redis required");
         let auth_manager =
             Arc::new(construct_server_shared::auth::AuthManager::new(&config).unwrap());
         let service = IdentityGrpcService {
@@ -209,7 +211,7 @@ impl Drop for Fixture {
                 .build()?
                 .block_on(async {
                     let pool = DbPool::connect(&config.database_url).await?;
-                    let mut queue = MessageQueue::new(&config).await?;
+                    let mut queue = MessageQueue::new(config.queue_config()).await?;
                     for user in users {
                         queue.revoke_all_user_tokens(&user.to_string()).await?;
                         construct_db::delete_user_account(
@@ -972,7 +974,11 @@ async fn link_and_join_tokens_have_one_consumer_across_server_instances() {
         // Each queue has its own Redis connection, as separate service replicas do.
         let mut queues = Vec::new();
         for _ in 0..16 {
-            queues.push(MessageQueue::new(&f.service.context.config).await.unwrap());
+            queues.push(
+                MessageQueue::new(f.service.context.config.queue_config())
+                    .await
+                    .unwrap(),
+            );
         }
         for mut queue in queues {
             let barrier = barrier.clone();
@@ -1097,7 +1103,11 @@ async fn issuance_reservation_is_atomic_and_refusal_leaves_the_counter_unchanged
     let barrier = Arc::new(tokio::sync::Barrier::new(16));
     let mut queues = Vec::new();
     for _ in 0..16 {
-        queues.push(MessageQueue::new(&f.service.context.config).await.unwrap());
+        queues.push(
+            MessageQueue::new(f.service.context.config.queue_config())
+                .await
+                .unwrap(),
+        );
     }
     for mut queue in queues {
         let id = contender.clone();

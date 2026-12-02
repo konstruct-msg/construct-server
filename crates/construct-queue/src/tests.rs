@@ -5,7 +5,6 @@
 // These tests ensure the Redis migration is complete and working
 
 use super::*;
-use construct_config::Config;
 use construct_redis::RedisClient;
 
 // ============================================================================
@@ -18,27 +17,13 @@ async fn get_test_redis_client() -> RedisClient {
         .expect("Failed to connect to Redis")
 }
 
-pub(crate) fn get_test_config() -> Config {
-    // Create minimal test config - unsafe block required for env vars in tests
-    unsafe {
-        std::env::set_var("DATABASE_URL", "postgres://test:test@localhost/test");
-        std::env::set_var("REDIS_URL", "redis://localhost:6379");
-        // INSTANCE_DOMAIN is required by FederationConfig::from_env (no silent default).
-        std::env::set_var("INSTANCE_DOMAIN", "test.local");
-        // Valid throwaway crypto keys so the secret-hygiene fail-fast doesn't inherit a
-        // malformed ambient value (e.g. hex SERVER_SIGNING_KEY → 48 bytes). Zeros are a
-        // valid base64-32 seed / 64-hex issuer scalar; unused cryptographically here.
-        std::env::set_var(
-            "SERVER_SIGNING_KEY",
-            "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=",
-        );
-        std::env::set_var("TOKEN_ISSUER_KEY", "0".repeat(64));
-        std::env::set_var("APNS_DEVICE_TOKEN_ENCRYPTION_KEY", "0".repeat(64));
-        // Required since the secret-hygiene check covers it; without it no Redis test here ran.
-        std::env::set_var("LOG_HASH_SALT", "test_log_hash_salt_unique_for_tests_only");
+pub(crate) fn test_queue_config() -> QueueConfig<'static> {
+    QueueConfig {
+        redis_url: "redis://localhost:6379",
+        delivery_queue_prefix: "delivery",
+        queue_maxlen_standard: 10_000,
+        mailbox_user_write: true,
     }
-
-    Config::from_env().expect("Failed to create test config")
 }
 
 // ============================================================================
@@ -186,15 +171,14 @@ fn test_msg_envelope_msgpack_roundtrip() {
 //   docker exec construct-redis-local redis-cli ping   # PONG
 //   cargo test -p construct-queue --lib -- --ignored mailbox
 
-/// A queue whose config is built in-process, so `mailbox_user_write` can be flipped
-/// without touching `MSG_MAILBOX_USER_WRITE` — an env var is global to the test binary
-/// and would race every other test running in parallel.
+/// Select the legacy write policy without changing the process environment.
 async fn mailbox_queue(user_write: bool) -> MessageQueue {
-    let mut config = get_test_config();
-    config.messaging.mailbox_user_write = user_write;
-    MessageQueue::new(&config)
-        .await
-        .expect("Failed to build MessageQueue")
+    MessageQueue::new(QueueConfig {
+        mailbox_user_write: user_write,
+        ..test_queue_config()
+    })
+    .await
+    .expect("Failed to build MessageQueue")
 }
 
 async fn clear_mailbox(queue: &mut MessageQueue, user_id: &str, device_ids: &[&str]) {
@@ -221,22 +205,22 @@ async fn stream_len(queue: &mut MessageQueue, key: &str) -> i64 {
         .expect("XLEN failed")
 }
 
-/// Cloning a queue must keep its boot-time config and shared Redis namespace, even after the
-/// caller changes/drops its source Config or drops the original queue. Exercise the consumer,
-/// not just the pointer representation: custom prefix, cutover flag and payload.
+/// Cloning keeps the mailbox settings and namespace after the startup inputs and
+/// the original handle are dropped. Exercise the cutover flag and payload through Redis.
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn mailbox_clone_preserves_config_snapshot_and_namespace() {
-    let mut config = get_test_config();
     let prefix = format!("test:p6:clone:{}", std::process::id());
-    config.delivery_queue_prefix = prefix.clone();
-    config.messaging.mailbox_user_write = false;
-    let mut original = MessageQueue::new(&config).await.unwrap();
+    let startup_prefix = prefix.clone();
+    let mut original = MessageQueue::new(QueueConfig {
+        delivery_queue_prefix: &startup_prefix,
+        mailbox_user_write: false,
+        ..test_queue_config()
+    })
+    .await
+    .unwrap();
+    drop(startup_prefix);
     let mut cloned = original.clone();
-    assert!(
-        Arc::ptr_eq(&original.config, &cloned.config),
-        "queue clones must not deep-copy Config"
-    );
     assert!(
         Arc::ptr_eq(
             &original.delivery_queue_prefix,
@@ -244,10 +228,6 @@ async fn mailbox_clone_preserves_config_snapshot_and_namespace() {
         ),
         "queue clones must share the immutable prefix"
     );
-    config.delivery_queue_prefix = "unused".into();
-    config.messaging.mailbox_user_write = true;
-    drop(config);
-
     original.delete_mailbox("account").await.unwrap();
     let message = construct_message::MessageEnvelope::new_direct_message(
         "message".into(),
@@ -264,9 +244,14 @@ async fn mailbox_clone_preserves_config_snapshot_and_namespace() {
         .unwrap();
     assert_eq!(
         writes.user_stream, None,
-        "the source config mutation must not enable legacy writes"
+        "the clone must not enable legacy writes"
     );
     assert_eq!(writes.device_streams, 1);
+    assert_eq!(
+        stream_len(&mut cloned, &format!("{prefix}:offline:account:device")).await,
+        1,
+        "the clone must write to the configured namespace"
+    );
     let page = original
         .read_mailbox_messages("account", Some("device"), None, None, 10)
         .await
@@ -393,11 +378,7 @@ async fn sequential_mailbox_page(
         .mailbox_read_offsets(user, Some(device), since, user_since)
         .await
         .unwrap();
-    let mut delivery = delivery::DeliveryManager::new(
-        &mut queue.client,
-        &queue.config,
-        &queue.delivery_queue_prefix,
-    );
+    let mut delivery = queue.delivery();
     let device_entries = delivery
         .read_device_messages_from_stream(user, device, Some(&device_start), per_source)
         .await
@@ -491,9 +472,12 @@ async fn mailbox_tail_batches_snapshots_and_never_turns_an_outage_into_a_zero_ch
         }
         (tails, xreads)
     });
-    let mut config = get_test_config();
-    config.redis_url = url;
-    let mut queue = MessageQueue::new(&config).await.unwrap();
+    let mut queue = MessageQueue::new(QueueConfig {
+        redis_url: &url,
+        ..test_queue_config()
+    })
+    .await
+    .unwrap();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         queue.read_mailbox_messages("user", Some("reader"), Some("$"), Some("$"), 1),
@@ -573,9 +557,12 @@ async fn mailbox_read_uses_one_xread_with_independent_source_offsets() {
                 }
             }
         });
-        let mut config = get_test_config();
-        config.redis_url = url;
-        let mut queue = MessageQueue::new(&config).await.unwrap();
+        let mut queue = MessageQueue::new(QueueConfig {
+            redis_url: &url,
+            ..test_queue_config()
+        })
+        .await
+        .unwrap();
         let result = queue
             .read_mailbox_messages("user", device, Some("150"), Some("300-0"), 2)
             .await;
@@ -664,9 +651,7 @@ async fn mailbox_read_matches_separate_reads_with_independent_cursors() {
         .await
         .unwrap();
     for user_write in [true, false] {
-        Arc::make_mut(&mut queue.config)
-            .messaging
-            .mailbox_user_write = user_write;
+        queue.mailbox_user_write = user_write;
         for count in [0, 1, 2, 3, 20] {
             for (since, user_since) in [
                 (None, None),
@@ -1009,6 +994,47 @@ async fn mailbox_xadd_ignores_sender_envelope_maxlen() {
     clear_mailbox(&mut queue, user, &[device]).await;
 }
 
+/// A non-default MAXLEN bounds both mailbox streams and informs gap detection.
+#[tokio::test]
+#[ignore = "requires Redis"]
+async fn mailbox_configured_maxlen_controls_writes_and_gap_detection() {
+    let user = format!("test_mailbox_configured_maxlen_{}", std::process::id());
+    let device = "reader";
+    let mut queue = MessageQueue::new(QueueConfig {
+        queue_maxlen_standard: 10,
+        ..test_queue_config()
+    })
+    .await
+    .unwrap();
+    clear_mailbox(&mut queue, &user, &[device]).await;
+
+    let env = construct_message::types::MessageEnvelope::new_key_sync("alice".into(), user.clone());
+    let devices = [device.to_string()];
+    // Redis trims whole stream nodes with MAXLEN ~ (up to 100 entries per node by default).
+    const WRITES: i64 = 300;
+    for _ in 0..WRITES {
+        queue
+            .write_message_to_device_streams(&user, &devices, &env)
+            .await
+            .expect("mailbox write");
+    }
+    let key = format!("{}:offline:{user}", queue.delivery_queue_prefix);
+    let user_len = stream_len(&mut queue, &key).await;
+    let device_len = stream_len(&mut queue, &format!("{key}:{device}")).await;
+    let gap = queue.mailbox_gap(&user, None, "0-0").await.unwrap();
+    clear_mailbox(&mut queue, &user, &[device]).await;
+
+    assert!((1..WRITES).contains(&user_len), "legacy length: {user_len}");
+    assert!(
+        (1..WRITES).contains(&device_len),
+        "device length: {device_len}"
+    );
+    assert!(
+        gap.is_some(),
+        "trimming at the configured cap must report a gap"
+    );
+}
+
 /// The 2026-09-21 baseline through Redis: with the legacy user stream still written, an
 /// envelope routed to one device used to arrive at its sibling as well, by way of the
 /// user stream, and to count as `user_only` on the sibling's read. Now the sibling's
@@ -1260,8 +1286,7 @@ async fn mailbox_gap_names_what_the_age_sweep_trimmed_after_the_cursor() {
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn push_outstanding_marks_once_until_cleared() {
-    let config = get_test_config();
-    let mut queue = MessageQueue::new(&config).await.expect("queue");
+    let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
     let device = format!("test-device-{}", std::process::id());
 
     assert!(queue.try_mark_push_outstanding(&device).await.unwrap());
@@ -1284,7 +1309,7 @@ async fn push_outstanding_marks_once_until_cleared() {
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn dedup_read_without_the_queue_preserves_exists_semantics() {
-    let mut queue = MessageQueue::new(&get_test_config()).await.expect("queue");
+    let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
     let mut conn = queue.clone_redis_connection();
     let key = MessageDedupKey::new(
         &format!("test_dedup_reader_{}", std::process::id()),
@@ -1351,7 +1376,7 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
-    let mut queue = MessageQueue::new(&get_test_config()).await.expect("queue");
+    let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
     let mut conn = queue.clone_redis_connection();
     let key = MessageDedupKey::new(
         &format!("test_dedup_window_{}", std::process::id()),
@@ -1429,8 +1454,7 @@ async fn blocklist_standing_answers_what_the_two_separate_reads_answered() {
         (token, revoked)
     }
 
-    let config = get_test_config();
-    let queue = MessageQueue::new(&config).await.expect("queue");
+    let queue = MessageQueue::new(test_queue_config()).await.expect("queue");
     let mut conn = queue.clone_redis_connection();
     let suffix = std::process::id();
     let jti = format!("test_blocklist_jti_{suffix}");

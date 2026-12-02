@@ -5,7 +5,6 @@
 // Phase 4.6: Migrated to construct-redis for clean architecture
 
 use anyhow::{Context, Result};
-use construct_config::Config;
 use construct_redis::{RedisClient, StreamReadOptions};
 use std::{borrow::Cow, collections::HashMap};
 
@@ -128,27 +127,22 @@ fn mailbox_write_pipeline(
 
 pub(crate) struct DeliveryManager<'a> {
     client: &'a mut RedisClient,
-    config: &'a Config,
     delivery_queue_prefix: &'a str,
+    /// Approximate MAXLEN for every mailbox XADD. Server retention, not a per-sender quota.
+    mailbox_maxlen: i64,
 }
 
 impl<'a> DeliveryManager<'a> {
     pub(crate) fn new(
         client: &'a mut RedisClient,
-        config: &'a Config,
         delivery_queue_prefix: &'a str,
+        mailbox_maxlen: i64,
     ) -> Self {
         Self {
             client,
-            config,
             delivery_queue_prefix,
+            mailbox_maxlen,
         }
-    }
-
-    /// Approximate MAXLEN for every mailbox XADD. Server retention, not a
-    /// per-sender quota — Redis cannot trim "this sender's entries".
-    fn mailbox_maxlen(&self) -> i64 {
-        self.config.messaging.queue_maxlen_standard.max(1)
     }
 
     /// Read messages from Redis Stream for a user
@@ -422,7 +416,7 @@ impl<'a> DeliveryManager<'a> {
         // Recipient-stream retention — one cap for every writer. Sender trust must never feed
         // MAXLEN: Redis trims the whole inbox, not "this sender's entries". New-account volume is
         // hourly_limit_*, not a smaller MAXLEN on someone else's mailbox.
-        let max_len = self.mailbox_maxlen();
+        let max_len = self.mailbox_maxlen;
         let user_stream_key = format!("{}:offline:{}", self.delivery_queue_prefix, user_id);
         let wakeup_channel = wakeup_channel(user_id);
         let live_channels: Vec<String> = device_ids

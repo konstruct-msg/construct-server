@@ -41,6 +41,18 @@ pub use security::SecurityConfig;
 use anyhow::Result;
 use constants::*;
 
+/// Borrowed startup settings for the Redis queue, without the service's other secrets.
+pub struct QueueConfig<'a> {
+    /// Redis connection URL, which may contain credentials.
+    pub redis_url: &'a str,
+    /// Namespace for offline mailboxes (`{prefix}:offline:…`).
+    pub delivery_queue_prefix: &'a str,
+    /// Approximate maximum length of each mailbox stream.
+    pub queue_maxlen_standard: i64,
+    /// Whether sends also append to the legacy account-wide stream.
+    pub mailbox_user_write: bool,
+}
+
 /// Main configuration structure for Construct services
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -172,6 +184,16 @@ pub struct Config {
 }
 
 impl Config {
+    /// Pass only the settings the Redis queue consumes.
+    pub fn queue_config(&self) -> QueueConfig<'_> {
+        QueueConfig {
+            redis_url: &self.redis_url,
+            delivery_queue_prefix: &self.delivery_queue_prefix,
+            queue_maxlen_standard: self.messaging.queue_maxlen_standard,
+            mailbox_user_write: self.messaging.mailbox_user_write,
+        }
+    }
+
     /// Get full federation ID for a user UUID
     pub fn federation_id(&self, user_uuid: &uuid::Uuid) -> String {
         format!("{}@{}", user_uuid, self.instance_domain)

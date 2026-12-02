@@ -762,7 +762,11 @@ async fn signing_in_takes_the_devices_own_key_inside_five_minutes() {
         assert_eq!(c.sub, registered.user_id);
         assert_eq!(c.device_id.as_deref(), Some(&device[..]));
     }
-    assert_eq!(owners, vec![Some(registered.user_id.clone()); 2]);
+    assert_eq!(
+        refresh_tokens,
+        ["", ""],
+        "device sign-in issues access only"
+    );
     assert_eq!(clock_refusals, 2);
     for refused in outside {
         assert_eq!(refused.unwrap_err().code(), Code::InvalidArgument);
