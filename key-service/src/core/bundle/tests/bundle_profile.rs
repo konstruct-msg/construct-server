@@ -1,11 +1,13 @@
 //! Service-backed baseline for the real bundle builders, not for the outer gRPC handlers.
 use super::*;
+use crate::core::keys::{KyberOneTimePreKey, OneTimePreKey};
+use crate::core::prekeys::active_prekey_counts;
 use anyhow::{Context, ensure};
 use std::{future::Future, time::Instant};
 
-#[path = "../../../../shared/test_support/allocations.rs"]
+#[path = "../../../../../shared/test_support/allocations.rs"]
 mod allocations;
-#[path = "../../../../shared/test_support/postgres.rs"]
+#[path = "../../../../../shared/test_support/postgres.rs"]
 mod postgres;
 
 #[derive(Default)]
