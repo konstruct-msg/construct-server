@@ -5,6 +5,7 @@ mod fail_open;
 mod federation;
 mod grpc;
 mod intake;
+mod notification_context;
 mod notification_core;
 mod notification_grpc;
 mod receipts;
@@ -21,6 +22,7 @@ mod own_copy_limit_tests;
 #[cfg(test)]
 mod sealed_matrix_tests;
 
+use crate::notification_context::NotificationServiceContext;
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -32,7 +34,6 @@ use construct_apns::{ApnsClient, DeviceTokenEncryption};
 use construct_config::Config;
 use construct_server_shared::auth::AuthManager;
 use construct_server_shared::db::DbPool;
-use construct_server_shared::notification_service::NotificationServiceContext;
 use construct_server_shared::queue::MessageQueue;
 use construct_server_shared::sentinel::sentinel_service_server::SentinelServiceServer;
 use construct_server_shared::sentinel_service::SentinelCore;
@@ -181,7 +182,6 @@ async fn main() -> Result<()> {
     let notification_context = Arc::new(NotificationServiceContext {
         db_pool: db_pool.clone(),
         queue: queue.clone(),
-        auth_manager: auth_manager.clone(),
         apns_client,
         apns_sandbox_client,
         token_encryption,
