@@ -480,11 +480,21 @@ mod deactivation_guard_tests {
     /// would not fail anywhere else: it compiles, it runs, and it takes an account with it.
     #[test]
     fn deactivate_device_has_exactly_one_caller() {
-        let callers: Vec<String> = workspace_sources()
+        const DEFINITION: &str = "construct-db/src/devices.rs";
+        let sources = workspace_sources();
+        let defined_where_named = sources.iter().any(|(path, text)| {
+            path.ends_with(DEFINITION) && text.contains("pub async fn deactivate_device(")
+        });
+        assert!(
+            defined_where_named,
+            "`deactivate_device` is no longer defined in {DEFINITION} — name the file it moved to, \
+             or this check excludes the wrong one"
+        );
+        let callers: Vec<String> = sources
             .into_iter()
             .filter(|(path, text)| {
                 // The definition itself, and this file.
-                !path.ends_with("construct-db/src/lib.rs")
+                !path.ends_with(DEFINITION)
                     && !path.ends_with("construct-auth-service/src/core.rs")
                     && text.contains("deactivate_device(")
             })
