@@ -3034,12 +3034,10 @@ fn with_sentinel(h: TestHarness) -> TestHarness {
     let mut ctx = Arc::try_unwrap(ctx)
         .ok()
         .expect("sole owner of the context");
-    ctx.sentinel = Some(Arc::new(
-        construct_server_shared::sentinel_service::SentinelCore::new(
-            (*ctx.db_pool).clone(),
-            ctx.redis_conn.clone(),
-        ),
-    ));
+    ctx.sentinel = Some(Arc::new(crate::sentinel::SentinelCore::new(
+        (*ctx.db_pool).clone(),
+        ctx.redis_conn.clone(),
+    )));
     TestHarness {
         ctx: Arc::new(ctx),
         token_issuer_key,

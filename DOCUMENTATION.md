@@ -483,7 +483,7 @@ cargo test --lib                            # all unit tests
 cargo test -p messaging-service             # single service
 cargo test -p construct-auth-service        # auth crate unit tests
 cargo test -p identity-service              # identity service unit tests
-cargo test -p construct-sentinel-service    # sentinel crate unit tests
+cargo test -p messaging-service sentinel:: # sentinel unit tests
 ```
 
 ### Run integration tests (require DB + Redis)
@@ -590,7 +590,7 @@ enum spellings, remain unchanged.
 | `construct-auth` | Remove unread session TTL copy in `AuthManager`. Keep token TTL config where presence uses it, token verification/rotation/revocation and all auth tests. |
 | `construct-auth-service` | Remove unused REST profile handler/request/key wrappers and unused `AuthServiceContext`. Keep binary registration/authentication core, PoW and refresh/logout/device deactivation. |
 | `construct-notification-service` | Remove uncalled AppContext adapter and pool-provider implementation. Keep the notification context and every field used by messaging's in-process APNs path. Later removed as a crate (358): the context, its only consumer being messaging, is `messaging-service/src/notification_context.rs`, without the unread `auth_manager`. |
-| `construct-sentinel-service` | Remove an uncalled breaker-state accessor. Keep actual permission/quota/device/admin paths and degraded-limiter metrics. |
+| `construct-sentinel-service` | Remove an uncalled breaker-state accessor. Keep actual permission/quota/device/admin paths and degraded-limiter metrics. Later removed as a crate (358): messaging was its only consumer, so it is `messaging-service/src/sentinel/core.rs`; `QuotaOutcome` keeps only `allowed`, the one field read. |
 | `construct-pow` | Remove three unreferenced named difficulty constants. Keep the challenge verifier, measured adaptive policies and external vector. |
 | `construct-federation` | Remove uncalled old identified-send client and write-only trust timestamps. Keep inbound identified/sealed routes, outbound sealed send, signing, SSRF and TLS. A narrow `expect(dead_code)` preserves required remote `messageId` deserialization instead of weakening the response contract. |
 | `construct-config` | Remove unused `error-types` feature and redundant suppressions. Other dormant env/config candidates remain task 242. |

@@ -23,6 +23,7 @@ mod own_copy_limit_tests;
 mod sealed_matrix_tests;
 
 use crate::notification_context::NotificationServiceContext;
+use crate::sentinel::SentinelCore;
 use anyhow::{Context, Result};
 use axum::{
     Json, Router,
@@ -36,7 +37,6 @@ use construct_server_shared::auth::AuthManager;
 use construct_server_shared::db::DbPool;
 use construct_server_shared::queue::MessageQueue;
 use construct_server_shared::sentinel::sentinel_service_server::SentinelServiceServer;
-use construct_server_shared::sentinel_service::SentinelCore;
 use construct_server_shared::shared::proto::services::v1::messaging_service_server::MessagingServiceServer;
 use construct_server_shared::shared::proto::services::v1::notification_service_server::NotificationServiceServer;
 use context::MessagingServiceContext;

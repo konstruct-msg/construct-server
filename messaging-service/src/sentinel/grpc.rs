@@ -11,9 +11,9 @@ use std::env;
 
 use tonic::{Request, Response, Status};
 
+use super::SentinelCore;
 use construct_auth::AuthManager;
 use construct_server_shared::sentinel::{self as proto, sentinel_service_server::SentinelService};
-use construct_server_shared::sentinel_service::SentinelCore;
 
 /// gRPC service wrapper around `SentinelCore`.
 pub struct SentinelGrpcService {
@@ -198,7 +198,7 @@ impl SentinelService for SentinelGrpcService {
         &self,
         request: Request<proto::GetTrustStatusRequest>,
     ) -> Result<Response<proto::GetTrustStatusResponse>, Status> {
-        use construct_server_shared::sentinel_service::TrustLevel;
+        use super::core::TrustLevel;
 
         let device_id = verified_caller_device_id(&request, &self.auth)?;
         let trust = self

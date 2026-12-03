@@ -1,6 +1,12 @@
-// Sentinel module re-groups the embedded SentinelService gRPC handler.
-// All business logic lives in `construct_server_shared::sentinel_service::core`.
+// Sentinel: trust levels, send limits, device blocks, spam reports and admin
+// ban/flag/clear. `core` holds the decisions and has no proto dependency;
+// `grpc` is the embedded SentinelService transport over it.
+//
+// Lived in its own crate, `construct-sentinel-service`, until task 358: messaging
+// was its only consumer, so it lives here.
 
+pub(crate) mod core;
 mod grpc;
 
+pub use self::core::{SendPermission, SentinelCore};
 pub use grpc::SentinelGrpcService;
