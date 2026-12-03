@@ -246,7 +246,7 @@ pub async fn register_device_core(
         .ok_or_else(|| AppError::Validation("PoW challenge already used".to_string()))?;
 
     // 7. Create user + device atomically
-    let server_hostname = app_context.config.instance_domain.clone();
+    let server_hostname = app_context.config.federation.instance_domain.clone();
 
     let crypto_suites = db::crypto_suites_json(&keys.crypto_suite);
 
