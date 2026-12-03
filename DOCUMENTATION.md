@@ -156,7 +156,7 @@ Proto sources: `shared/proto/services/`
 
 ```
 Client → AuthService::RegisterDevice
-  └─► identity-service/src/main.rs  (tonic handler dispatch)
+  └─► identity-service/src/auth_rpc.rs  (tonic handler; one module per gRPC service, main.rs wires them)
       └─► crates/construct-auth-service/src/core.rs  register_device (pass-through)
           └─► crates/construct-auth-service/src/devices.rs
               register_device_core(...)

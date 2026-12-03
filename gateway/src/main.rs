@@ -43,7 +43,7 @@ struct GatewayState {
     federation_public_key: Option<String>,
     /// Base64-encoded VOPRF issuer commitment `K = k·G`, and the version it belongs to.
     ///
-    /// identity-service builds these into a discovery document at `main.rs` — but that handler
+    /// identity-service builds these into a discovery document in `http.rs` — but that handler
     /// is not the one clients reach: this one answers `/.well-known/*`, with its own schema, and
     /// the two fields were simply absent from it. So a client could not learn the commitment and
     /// had to carry the pin as a compiled-in constant (`BlindTokenService.issuerKeyPins`), which

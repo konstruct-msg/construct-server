@@ -1,15 +1,21 @@
 //! Exercise the real RPCs/core with PostgreSQL and Redis, never a copied dispatcher.
 //! Each fixture owns random accounts and Redis keys; no global environment edits or FLUSHDB.
 use super::*;
+use crate::auth_rpc::{build_sender_cert_sign_payload, effective_issuance_cap};
+use crate::join_request::JoinRequestData;
+use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use construct_server_shared::revocation::{RevocationCheck, RevocationLayer};
 use construct_server_shared::shared::proto::services::v1::{
-    device_link_service_server::DeviceLinkService, device_service_server::DeviceService,
+    self as proto, auth_service_server::AuthService, device_link_service_server::DeviceLinkService,
+    device_service_server::DeviceService, user_service_server::UserService,
     user_service_server::UserServiceServer,
 };
 use curve25519_dalek::{constants::RISTRETTO_BASEPOINT_POINT, scalar::Scalar};
-use ed25519_dalek::Verifier;
+use ed25519_dalek::{Signer, Verifier};
 use prost::Message;
+use serde_json::json;
 use tonic::Code;
+use tonic::{Request, Response, Status};
 use tower::Layer;
 use uuid::Uuid;
 
@@ -1832,11 +1838,25 @@ async fn an_account_that_could_not_be_deleted_keeps_its_devices_as_they_were() {
     assert!((before - 60..=before).contains(&earlier), "{earlier}");
 }
 
+/// Every file that implements an RPC trait for `IdentityGrpcService`. The test below finds such
+/// files on disk and fails on one that is not named here, so a moved handler cannot leave it green.
+const RPC_MODULES: &[&str] = &[
+    "auth_rpc.rs",
+    "device_link_rpc.rs",
+    "device_rpc.rs",
+    "invite_rpc.rs",
+    "user_rpc.rs",
+];
+
 /// The list is the handlers that read no bearer, exactly. One too many leaves an RPC open to a dead
 /// token; one too few closes the door a removed device learns through.
 #[test]
 fn the_rpcs_open_to_a_dead_token_are_the_ones_that_never_read_it() {
-    let source = include_str!("main.rs");
+    use std::collections::BTreeSet;
+
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let is_rpc_impl =
+        |line: &str| line.starts_with("impl ") && line.ends_with("for IdentityGrpcService {");
     let reads_the_bearer = |body: &str| {
         [
             "request_token(",
@@ -1847,47 +1867,79 @@ fn the_rpcs_open_to_a_dead_token_are_the_ones_that_never_read_it() {
         .iter()
         .any(|call| body.contains(call))
     };
-    let mut open = std::collections::BTreeSet::new();
-    let mut in_rpc_impl = false;
-    let mut current: Option<(String, String)> = None;
-    let mut flush = |current: &mut Option<(String, String)>| {
-        if let Some((name, body)) = current.take()
-            && !reads_the_bearer(&body)
-        {
-            let camel: String = name
-                .split('_')
-                .map(|part| {
-                    let mut chars = part.chars();
-                    chars
-                        .next()
-                        .unwrap()
-                        .to_uppercase()
-                        .chain(chars)
-                        .collect::<String>()
-                })
-                .collect();
-            open.insert(camel);
-        }
+    let camel = |name: &str| -> String {
+        name.split('_')
+            .map(|part| {
+                let mut chars = part.chars();
+                chars
+                    .next()
+                    .unwrap()
+                    .to_uppercase()
+                    .chain(chars)
+                    .collect::<String>()
+            })
+            .collect()
     };
-    for line in source.lines() {
-        if line.starts_with("impl ") && line.ends_with("for IdentityGrpcService {") {
-            in_rpc_impl = true;
-        } else if line == "}" {
-            flush(&mut current);
-            in_rpc_impl = false;
-        } else if in_rpc_impl {
-            if let Some(rest) = line.strip_prefix("    async fn ") {
-                flush(&mut current);
-                let name = rest.split('(').next().unwrap().to_string();
-                current = Some((name, String::new()));
-            } else if let Some((_, body)) = current.as_mut() {
-                body.push_str(line);
+
+    let mut with_impls = BTreeSet::new();
+    let mut dirs = vec![src.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).expect("read src") {
+            let path = entry.expect("dir entry").path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if path.extension().is_some_and(|e| e == "rs")
+                && std::fs::read_to_string(&path)
+                    .expect("read source")
+                    .lines()
+                    .any(is_rpc_impl)
+            {
+                let relative = path.strip_prefix(&src).unwrap();
+                with_impls.insert(relative.to_string_lossy().into_owned());
             }
         }
     }
-    assert!(open.len() > 5, "the walk found no handlers: {open:?}");
+    let named: BTreeSet<String> = RPC_MODULES.iter().map(|m| m.to_string()).collect();
+    assert_eq!(
+        with_impls, named,
+        "files implementing RPCs for IdentityGrpcService"
+    );
+
+    let mut open = BTreeSet::new();
+    for module in RPC_MODULES {
+        let source = std::fs::read_to_string(src.join(module)).expect("read RPC module");
+        let mut handlers = 0;
+        let mut in_rpc_impl = false;
+        let mut current: Option<(String, String)> = None;
+        let mut flush = |current: &mut Option<(String, String)>| {
+            if let Some((name, body)) = current.take()
+                && !reads_the_bearer(&body)
+            {
+                open.insert(camel(&name));
+            }
+        };
+        for line in source.lines() {
+            if is_rpc_impl(line) {
+                in_rpc_impl = true;
+            } else if line == "}" {
+                flush(&mut current);
+                in_rpc_impl = false;
+            } else if in_rpc_impl {
+                if let Some(rest) = line.strip_prefix("    async fn ") {
+                    flush(&mut current);
+                    handlers += 1;
+                    let name = rest.split('(').next().unwrap().to_string();
+                    current = Some((name, String::new()));
+                } else if let Some((_, body)) = current.as_mut() {
+                    body.push_str(line);
+                }
+            }
+        }
+        assert!(handlers > 0, "the walk found no handlers in {module}");
+    }
+    assert!(open.len() > 5, "the walk found no open handlers: {open:?}");
     open.insert("GetServerTrust".to_string()); // its service lives in server_trust_rpc.rs
-    let listed: std::collections::BTreeSet<String> = RPCS_THAT_DO_NOT_READ_THE_BEARER
+    let listed: BTreeSet<String> = RPCS_THAT_DO_NOT_READ_THE_BEARER
         .iter()
         .map(|m| m.to_string())
         .collect();
