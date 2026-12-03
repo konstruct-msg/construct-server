@@ -20,7 +20,7 @@ pub struct SecretNeeds {
     pub username_hmac: bool,
     pub contact_hmac: bool,
     pub request_envelope: bool,
-    /// Receipt-routing hash in messaging, plus `log_safe_id` in identity.
+    /// Receipt-routing hash in messaging, plus the `LogRedactor` in identity's logs.
     pub log_hash_salt: bool,
 }
 

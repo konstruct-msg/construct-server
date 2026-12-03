@@ -25,7 +25,7 @@ pub(super) fn config() -> Config {
         logging: construct_config::LoggingConfig {
             enable_message_metadata: false,
             enable_user_identifiers: false,
-            hash_salt: "test-salt-that-is-super-secret".to_string(),
+            redactor: construct_config::LogRedactor::new("test-salt-that-is-super-secret"),
         },
         security: construct_config::SecurityConfig {
             prekey_ttl_days: 30,

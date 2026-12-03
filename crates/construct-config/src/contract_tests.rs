@@ -296,7 +296,11 @@ fn every_service_requires_exactly_its_own_slice() {
                 if required { &[0xa1; 32][..] } else { &[][..] }
             );
         }
-        assert_eq!(cfg.logging.hash_salt, if actual[5] { SALT } else { "" });
+        let salt = if actual[5] { SALT } else { "" };
+        assert_eq!(
+            cfg.logging.redactor.id("probe"),
+            crate::LogRedactor::new(salt).id("probe")
+        );
         return;
     }
     for &(name, mask) in ROLES {

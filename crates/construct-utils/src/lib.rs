@@ -1,4 +1,3 @@
-use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fmt;
 use std::net::IpAddr;
@@ -54,35 +53,6 @@ impl From<&str> for SecureString {
     fn from(s: &str) -> Self {
         Self::new(s.to_string())
     }
-}
-
-/// Creates a truncated, salted hash of an identifier for safe logging.
-///
-/// # Arguments
-/// * `id` - The identifier to hash (e.g., username, user_id).
-/// * `salt` - A salt value from the application's configuration.
-///
-/// # Returns
-/// A short, hexadecimal string representing the salted hash.
-pub fn log_safe_id(id: &str, salt: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(salt.as_bytes());
-    hasher.update(id.as_bytes());
-    let hash = hasher.finalize();
-
-    lower_hex(&hash[..4])
-}
-
-// One output allocation; do not build a temporary String for every byte. Width, lowercase
-// alphabet and leading zeroes are part of the existing log/rate-key representation.
-fn lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut output = String::with_capacity(bytes.len() * 2);
-    for &byte in bytes {
-        output.push(HEX[usize::from(byte >> 4)] as char);
-        output.push(HEX[usize::from(byte & 15)] as char);
-    }
-    output
 }
 
 /// Validates username format and length requirements.
@@ -344,27 +314,6 @@ mod tests {
     #[test]
     fn test_password_too_short() {
         assert!(validate_password_strength("Short1").is_err());
-    }
-
-    #[test]
-    fn lower_hex_preserves_every_byte_and_leading_zero() {
-        let bytes: Vec<u8> = (0..=255).collect();
-        let legacy: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
-        assert_eq!(lower_hex(&bytes), legacy);
-        assert_eq!(lower_hex(&[]), "");
-        assert_eq!(lower_hex(&[0, 1, 15, 16, 128, 255]), "00010f1080ff");
-    }
-
-    #[test]
-    fn logging_hash_bytes_keep_their_existing_wire_and_key_meaning() {
-        for (id, salt, expected) in [
-            ("", "", "e3b0c442"),
-            ("alice", "salt", "3baa379b"),
-            ("用户", "salt", "2eca841b"),
-            ("alice", "🔐", "dad47f26"),
-        ] {
-            assert_eq!(log_safe_id(id, salt), expected);
-        }
     }
 
     #[test]

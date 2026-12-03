@@ -203,7 +203,7 @@ pub(crate) mod tests {
             logging: LoggingConfig {
                 enable_message_metadata: false,
                 enable_user_identifiers: false,
-                hash_salt: "test-salt".to_string(),
+                redactor: construct_config::LogRedactor::new("test-salt"),
             },
             security: SecurityConfig {
                 prekey_ttl_days: 30,
