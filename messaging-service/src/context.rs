@@ -6,12 +6,12 @@
 //
 // ============================================================================
 
+use crate::notification_context::NotificationServiceContext;
 use construct_auth::AuthManager;
 use construct_config::Config;
 use construct_db::DbPool;
 use construct_federation::ServerSigner;
 use construct_queue::MessageQueue;
-use construct_server_shared::notification_service::NotificationServiceContext;
 use construct_server_shared::sentinel_service::SentinelCore;
 use std::sync::Arc;
 use tokio::sync::Mutex;

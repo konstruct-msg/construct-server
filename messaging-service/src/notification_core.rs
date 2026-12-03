@@ -1,10 +1,10 @@
+use crate::notification_context::NotificationServiceContext;
 use anyhow::{Context, Result};
 use construct_config::{ApnsEnvironment, ApnsEnvironments};
 use construct_server_shared::apns::types::AlertData;
 use construct_server_shared::{
     AppError,
     apns::{ApnsSendError, DeviceTokenEncryption},
-    notification_service::NotificationServiceContext,
     utils::log_safe_id,
 };
 use sqlx::Row;

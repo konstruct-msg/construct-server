@@ -1,13 +1,7 @@
-// ============================================================================
-// Notification Service - Phase 2.6.5
-// ============================================================================
-//
-// Minimal context and utilities for Notification Service microservice.
-//
-// ============================================================================
+//! What the in-process APNs path needs: the stores, both APNs clients and the token
+//! encryption. Messaging is its only consumer; until 358 it was a crate of its own.
 
 use construct_apns::{ApnsClient, DeviceTokenEncryption};
-use construct_auth::AuthManager;
 use construct_config::Config;
 use construct_db::DbPool;
 use construct_queue::MessageQueue;
@@ -19,7 +13,6 @@ use tokio::sync::Mutex;
 pub struct NotificationServiceContext {
     pub db_pool: Arc<DbPool>,
     pub queue: Arc<Mutex<MessageQueue>>,
-    pub auth_manager: Arc<AuthManager>,
     /// APNS client for production tokens (api.push.apple.com)
     pub apns_client: Arc<ApnsClient>,
     /// APNS client for sandbox tokens (api.sandbox.push.apple.com)

@@ -37,10 +37,7 @@ pub struct NotificationGrpcService {
 impl NotificationGrpcService {
     fn notif_ctx(
         &self,
-    ) -> Result<
-        &Arc<construct_server_shared::notification_service::NotificationServiceContext>,
-        Status,
-    > {
+    ) -> Result<&Arc<crate::notification_context::NotificationServiceContext>, Status> {
         self.context.notification_context.as_ref().ok_or_else(|| {
             Status::failed_precondition(
                 "Notification service not initialized (APNs not configured)",

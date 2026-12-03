@@ -3,6 +3,7 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 use crate::context::MessagingServiceContext;
+use crate::notification_context::NotificationServiceContext;
 use crate::notification_core::WakePush;
 use construct_error::AppError;
 use construct_message::MessageEnvelope;
@@ -10,7 +11,6 @@ use construct_metrics::{
     MESSAGE_DELIVERY_TIME, MESSAGES_SENT_TOTAL, MSG_DELIVERY_ROUTING_TOTAL,
     MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL, record_abuse_fail_open,
 };
-use construct_server_shared::notification_service::NotificationServiceContext;
 use construct_utils::log_safe_id;
 
 /// The wake push for one dispatched envelope, or `None` when nobody needs one.

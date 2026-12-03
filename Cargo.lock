@@ -694,18 +694,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "construct-notification-service"
-version = "0.20.0"
-dependencies = [
- "construct-apns",
- "construct-auth",
- "construct-config",
- "construct-db",
- "construct-queue",
- "tokio",
-]
-
-[[package]]
 name = "construct-pow"
 version = "0.20.0"
 dependencies = [
@@ -788,7 +776,6 @@ dependencies = [
  "construct-federation",
  "construct-message",
  "construct-metrics",
- "construct-notification-service",
  "construct-pow",
  "construct-queue",
  "construct-rate-limit",
