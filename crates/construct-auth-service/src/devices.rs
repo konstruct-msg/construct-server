@@ -219,12 +219,7 @@ pub async fn register_device_core(
         return Err(AppError::Validation("PoW challenge expired".to_string()));
     }
 
-    if !construct_pow::verify_pow_solution(
-        &pow_solution.challenge,
-        pow_solution.nonce,
-        &pow_solution.hash,
-        pow_challenge.difficulty as u32,
-    ) {
+    if !verify_pow_off_the_runtime(&pow_solution, pow_challenge.difficulty as u32).await? {
         tracing::warn!(
             device_id = %device_id,
             challenge = %pow_solution.challenge,
@@ -327,6 +322,39 @@ pub async fn register_device_core(
             expires_in,
         }),
     ))
+}
+
+/// How many PoW solutions are checked at once in this process: one per core.
+static POW_VERIFIERS: std::sync::LazyLock<tokio::sync::Semaphore> =
+    std::sync::LazyLock::new(|| {
+        tokio::sync::Semaphore::new(std::thread::available_parallelism().map_or(1, |n| n.get()))
+    });
+
+/// Checks a solution on the blocking pool, never on a runtime worker.
+///
+/// One check is Argon2id over 32 MiB: about 400 ms in a debug build and 30 ms in release on
+/// one laptop core. On a worker it holds every task scheduled there, Redis replies included, and a reply held past
+/// `construct_redis::RESPONSE_TIMEOUT` (500 ms) fails another registration's challenge read or
+/// spend with `Internal`. The permit bounds the memory: the blocking pool would start up to 512
+/// threads, each with its own 32 MiB, for a burst of registrations.
+async fn verify_pow_off_the_runtime(
+    solution: &PowSolution,
+    difficulty: u32,
+) -> Result<bool, AppError> {
+    let _permit = POW_VERIFIERS
+        .acquire()
+        .await
+        .map_err(|e| AppError::Internal(format!("PoW verifier closed: {e}")))?;
+    let (challenge, nonce, hash) = (
+        solution.challenge.clone(),
+        solution.nonce,
+        solution.hash.clone(),
+    );
+    tokio::task::spawn_blocking(move || {
+        construct_pow::verify_pow_solution(&challenge, nonce, &hash, difficulty)
+    })
+    .await
+    .map_err(|e| AppError::Internal(format!("PoW verification task failed: {e}")))
 }
 
 // ============================================================================
@@ -492,4 +520,48 @@ pub async fn get_pow_challenge(
         difficulty,
         expires_at: pow_challenge.expires_at.timestamp(),
     }))
+}
+
+#[cfg(test)]
+mod pow_off_the_runtime_tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    /// A single-threaded runtime: a check run on it lets nothing else run until it returns.
+    /// Whichever of the two futures `join!` polls first, the ticker then either never ticks or
+    /// stands still for the whole check.
+    #[tokio::test(flavor = "current_thread")]
+    async fn other_tasks_run_while_a_solution_is_checked() {
+        let solution = PowSolution {
+            challenge: "a".repeat(32),
+            nonce: 0,
+            hash: "00".repeat(32),
+        };
+        let done = AtomicBool::new(false);
+        let started = Instant::now();
+        let check = async {
+            let verdict = verify_pow_off_the_runtime(&solution, 0).await;
+            done.store(true, Ordering::SeqCst);
+            (verdict, started.elapsed())
+        };
+        let ticker = async {
+            let (mut ticks, mut longest) = (0u32, Duration::ZERO);
+            while !done.load(Ordering::SeqCst) {
+                let tick = Instant::now();
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                longest = longest.max(tick.elapsed());
+                ticks += 1;
+            }
+            (ticks, longest)
+        };
+        let ((verdict, took), (ticks, longest)) = tokio::join!(check, ticker);
+
+        assert!(!verdict.unwrap(), "a made-up hash does not verify");
+        assert!(ticks > 1, "nothing ran during a {took:?} check");
+        assert!(
+            longest * 2 < took,
+            "the runtime stood still for {longest:?} of a {took:?} check"
+        );
+    }
 }

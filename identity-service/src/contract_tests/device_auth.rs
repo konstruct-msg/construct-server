@@ -175,13 +175,15 @@ fn now() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 #[ignore = "requires Redis and migrated PostgreSQL"]
 async fn one_solution_opens_one_account_even_when_spent_at_once() {
     let mut f = Fixture::new().await;
     let challenge = f.challenge(0).await;
     let pow = solve(&challenge, 0);
     // Separate instances: one process's queue mutex would hide what Redis alone must decide.
+    // One worker: a check run on it holds the others' Redis replies past their timeout, and
+    // the refusal turns `Internal` (it did on four workers in CI, now and then).
     let start = Arc::new(tokio::sync::Barrier::new(6));
     let mut calls = Vec::new();
     for _ in 0..6 {
