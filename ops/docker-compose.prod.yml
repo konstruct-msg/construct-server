@@ -101,7 +101,7 @@ services:
   # oldest-idle first, and an offline user's queue is exactly the key it picks —
   # silently, with no error and no metric. `noeviction` makes a full Redis reject
   # writes instead: the sender gets an error and retries, which is recoverable.
-  # Rate limiting no longer fails closed on that (construct-sentinel-service
+  # Rate limiting no longer fails closed on that (messaging's Sentinel
   # degrades), so a full Redis no longer takes messaging down with it.
   #
   # Growth is bounded on three sides, so `noeviction` cannot wedge on normal use:

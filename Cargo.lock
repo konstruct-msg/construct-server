@@ -748,20 +748,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "construct-sentinel-service"
-version = "0.20.0"
-dependencies = [
- "anyhow",
- "chrono",
- "construct-metrics",
- "construct-rate-limit",
- "redis",
- "sqlx",
- "tokio",
- "tracing",
-]
-
-[[package]]
 name = "construct-server-shared"
 version = "0.20.0"
 dependencies = [
@@ -780,7 +766,6 @@ dependencies = [
  "construct-queue",
  "construct-rate-limit",
  "construct-redis",
- "construct-sentinel-service",
  "construct-types",
  "construct-utils",
  "ed25519-compact",

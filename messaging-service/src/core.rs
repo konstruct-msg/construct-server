@@ -103,12 +103,12 @@ pub(crate) fn is_own_copy(sender_id: &str, recipient_id: &str) -> bool {
 
 /// The Sentinel answer for one send, the same on both transports.
 pub(crate) async fn send_permission(
-    sentinel: &construct_server_shared::sentinel_service::SentinelCore,
+    sentinel: &crate::sentinel::SentinelCore,
     sender_device: &str,
     target_device: &str,
     sender_id: &str,
     recipient_id: &str,
-) -> anyhow::Result<construct_server_shared::sentinel_service::SendPermission> {
+) -> anyhow::Result<crate::sentinel::SendPermission> {
     if is_own_copy(sender_id, recipient_id) {
         return sentinel
             .check_own_copy_permission(sender_device, sender_id)

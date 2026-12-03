@@ -26,7 +26,6 @@ members = [
     "crates/construct-queue",
     "crates/construct-auth",
     "crates/construct-auth-service",
-    "crates/construct-sentinel-service",
     "crates/construct-apns",
     "crates/crypto-agility",
     "crates/construct-metrics",

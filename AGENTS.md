@@ -142,7 +142,7 @@ Found by an architecture lint on 2026-11-26 (vault `todo/epic-server-architectur
 - **A secret is used through a handle, not read off the config at each call site** (log salt → one redactor in the context, 359).
 - **`main.rs` is wiring.** Each gRPC service impl lives in its own module (identity, 356); a new query goes into its domain module in `construct-db`, not `lib.rs` (357). Tests sit beside the code they test.
 - **A test that reads source text names every file it reads and asserts it found something.** Moving code must turn it red, never leave it vacuously green: identity's bearer-list test finds every file with an RPC impl on disk and fails on one it does not name (356).
-- **A crate needs a second consumer or a deploy boundary.** Code with one consumer lives in that consumer (`construct-notification-service`, 358).
+- **A crate needs a second consumer or a deploy boundary.** Code with one consumer lives in that consumer (`construct-notification-service`, `construct-sentinel-service`, 358).
 - **Size is a signal, not a rule.** Past ~2000 lines, split along the sections the file already has; never split to satisfy a counter.
 
 ## Build, lint, test

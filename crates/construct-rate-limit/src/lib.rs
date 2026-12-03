@@ -5,10 +5,10 @@ use sqlx::PgPool;
 use uuid::Uuid;
 
 /// Surviving a Redis outage without taking messaging down: a circuit breaker plus a
-/// bounded in-process counter. Lived in `construct-sentinel-service` until 2026-09-13,
-/// which made it reachable only by depending on another service's crate — so the sealed
-/// door had no fallback and simply gave up. It is a limiting mechanism, so it belongs
-/// with the limiter.
+/// bounded in-process counter. Lived in the Sentinel crate (now messaging's `sentinel`
+/// module) until 2026-09-13, which made it reachable only by depending on another
+/// service's crate — so the sealed door had no fallback and simply gave up. It is a
+/// limiting mechanism, so it belongs with the limiter.
 pub mod degraded;
 pub use degraded::{BreakerState, DegradedLimiter, DegradedOutcome};
 

@@ -2,10 +2,9 @@
 //! and Postgres: what is checked is the counters. A missing service skips on a laptop and fails
 //! under CI, as in `sealed_matrix_tests`.
 
+use crate::sentinel::core::OWN_COPY_LIMIT_HOUR;
+use crate::sentinel::{SendPermission, SentinelCore};
 use construct_config::MessagingConfig;
-use construct_server_shared::sentinel_service::{
-    OWN_COPY_LIMIT_HOUR, SendPermission, SentinelCore,
-};
 use redis::AsyncCommands;
 use serial_test::serial;
 use uuid::Uuid;
