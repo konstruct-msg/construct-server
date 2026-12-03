@@ -134,7 +134,7 @@ Send: `XADD delivery:offline:{user}` (legacy, gated by `MSG_MAILBOX_USER_WRITE`)
 
 ## Code shape
 
-Found by an architecture lint on 2026-11-26 (vault `todo/epic-server-architecture-lint-2026-11-26.md`, tasks 353–360). These rules are reviewed by hand until task 360 makes the lint a gate that only new findings fail.
+Found by an architecture lint on 2026-11-26 (vault `todo/epic-server-architecture-lint-2026-11-26.md`, tasks 353–360). `scripts/check-architecture.sh` (CI job "Architecture lint") fails on a finding not in `.deslop-please.allow` and on an entry there that is already fixed. Fix a new finding from its cause; add it to the baseline only with a reason in the PR. The linter has no thresholds to tune: the file is the only configuration (task 360).
 
 - **No module cycles inside a crate.** A check that two paths both need (unary and stream send, two services) goes into a leaf module both import, never into one of the two (`grpc` ↔ `stream`, 353).
 - **One config value, one field.** No alias copies of a sub-config field (`instance_domain` beside `federation.instance_domain`, 354). A field with no reader is removed, not kept "for later".
@@ -155,6 +155,7 @@ docker exec construct-redis-local redis-cli ping   # or: docker compose up -d re
 cargo test -p construct-queue --lib -- --ignored mailbox   # the offline mailbox; run before touching delivery or the flag
 cargo test -p construct-db --test contracts -- --ignored  # SQL contracts, fresh migrated schema per test
 cargo test -p group-service tests::db_contracts -- --ignored # real RPC consumers of SQL invariants
+scripts/check-architecture.sh   # deslop-please 0.1.6 + rust-analyzer; new findings or a stale baseline fail
 ```
 
 `cargo test` skips the `#[ignore]` Redis/Postgres tests — that is how the 2026-08-18 loss shipped; CI now runs them with `-- --ignored` against its own services. A test that needs a service is either `#[ignore = "requires …"]` or skips only outside CI (`CI` set → a missing service fails it); never `FLUSHDB` a shared Redis — name keys per test. Run everything locally with `cargo test --workspace --all-targets -- --ignored --test-threads=1` after `docker compose up -d redis postgres`. There is no pre-commit hook; the pre-push hook does not reformat.
