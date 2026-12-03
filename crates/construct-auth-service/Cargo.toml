@@ -12,7 +12,6 @@ construct-db          = { path = "../construct-db" }
 construct-error       = { path = "../construct-error", features = ["full"] }
 construct-metrics     = { path = "../construct-metrics" }
 construct-pow         = { path = "../construct-pow" }
-construct-utils       = { path = "../construct-utils" }
 
 anyhow  = { workspace = true }
 axum    = { workspace = true }

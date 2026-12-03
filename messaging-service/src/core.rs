@@ -11,7 +11,6 @@ use construct_metrics::{
     MESSAGE_DELIVERY_TIME, MESSAGES_SENT_TOTAL, MSG_DELIVERY_ROUTING_TOTAL,
     MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL, record_abuse_fail_open,
 };
-use construct_utils::log_safe_id;
 
 /// The wake push for one dispatched envelope, or `None` when nobody needs one.
 ///
@@ -250,7 +249,7 @@ pub async fn dispatch_envelope(
     targets: DeviceTargets,
 ) -> Result<(), AppError> {
     let t_start = std::time::Instant::now();
-    let salt = &app_context.config.logging.hash_salt;
+    let redactor = &app_context.config.logging.redactor;
     let message_id = &envelope.message_id;
     let sender_id = &envelope.sender_id;
     let recipient_id = &envelope.recipient_id;
@@ -299,8 +298,8 @@ pub async fn dispatch_envelope(
         {
             Ok(true) => {
                 tracing::debug!(
-                    sender_hash = %log_safe_id(sender_id, salt),
-                    recipient_hash = %log_safe_id(recipient_id, salt),
+                    sender_hash = %redactor.id(sender_id),
+                    recipient_hash = %redactor.id(recipient_id),
                     "Message silently dropped — sender is blocked by recipient"
                 );
                 return Ok(());
@@ -320,7 +319,7 @@ pub async fn dispatch_envelope(
         .inc();
     if routing == "unknown_device" {
         tracing::warn!(
-            recipient_hash = %log_safe_id(recipient_id, salt),
+            recipient_hash = %redactor.id(recipient_id),
             active_devices = active_devices.len(),
             "Envelope named a device that is not active for its recipient — delivering to all              devices rather than dropping it"
         );
@@ -369,8 +368,8 @@ pub async fn dispatch_envelope(
     let elapsed = t_start.elapsed();
     tracing::info!(
         elapsed_ms = elapsed.as_millis(),
-        sender_hash = %log_safe_id(sender_id, salt),
-        recipient_hash = %log_safe_id(recipient_id, salt),
+        sender_hash = %redactor.id(sender_id),
+        recipient_hash = %redactor.id(recipient_id),
         message_id = %message_id,
         "Message dispatched"
     );
@@ -411,7 +410,7 @@ pub async fn dispatch_envelope(
         } else {
             MSG_PUSH_SKIPPED_ONLINE_TOTAL.inc();
             tracing::debug!(
-                recipient_hash = %log_safe_id(recipient_id, salt),
+                recipient_hash = %redactor.id(recipient_id),
                 message_id = %message_id,
                 "Skipping push — every device written to has a live MessageStream"
             );

@@ -693,7 +693,7 @@ mod tests {
             logging: LoggingConfig {
                 enable_message_metadata: false,
                 enable_user_identifiers: false,
-                hash_salt: "test".into(),
+                redactor: construct_config::LogRedactor::new("test"),
             },
             security: SecurityConfig {
                 prekey_ttl_days: 30,

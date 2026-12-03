@@ -6,7 +6,6 @@ use chrono::Utc;
 use construct_context::AppContext;
 use construct_error::{AppError, DeviceRefusal};
 use construct_metrics::AUTH_FAILURES_TOTAL;
-use construct_utils::log_safe_id;
 use serde::Serialize;
 use uuid::Uuid;
 
@@ -194,7 +193,7 @@ pub async fn logout_user(
         drop(queue);
 
         tracing::info!(
-            user_hash = %log_safe_id(&user_id.to_string(), &app_context.config.logging.hash_salt),
+            user_hash = %app_context.config.logging.redactor.id(&user_id.to_string()),
             "Logged out from all devices"
         );
     } else {
@@ -208,7 +207,7 @@ pub async fn logout_user(
         deactivate_secondary_device_on_logout(&app_context, &user_id, device_id).await?;
 
         tracing::info!(
-            user_hash = %log_safe_id(&user_id.to_string(), &app_context.config.logging.hash_salt),
+            user_hash = %app_context.config.logging.redactor.id(&user_id.to_string()),
             "Single-device logout processed"
         );
     }
@@ -288,7 +287,7 @@ pub async fn deactivate_device_unless_primary(
 
     if user.primary_device_id.as_deref() == Some(device_id) {
         tracing::info!(
-            user_hash = %log_safe_id(&user_id.to_string(), &app_context.config.logging.hash_salt),
+            user_hash = %app_context.config.logging.redactor.id(&user_id.to_string()),
             op,
             "primary device — keeping registration (tokens only)"
         );

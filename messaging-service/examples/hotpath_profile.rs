@@ -7,10 +7,10 @@ use std::{
 };
 
 use anyhow::{Result, ensure};
+use construct_config::LogRedactor;
 use construct_config::{Config, QueueConfig, SecretNeeds};
 use construct_message::MessageEnvelope;
 use construct_queue::{MailboxCursor, MessageDedupKey, MessageQueue};
-use construct_utils::log_safe_id;
 
 #[path = "../../shared/test_support/allocations.rs"]
 mod allocations;
@@ -75,12 +75,10 @@ fn profile_clones(queue: &MessageQueue, check: bool) {
 }
 
 fn profile_hashes(check: bool) {
+    let redactor = LogRedactor::new("profile-only-salt");
     let sample = Sample::start();
     for _ in 0..100_000 {
-        black_box(log_safe_id(
-            black_box("profile-account-id"),
-            "profile-only-salt",
-        ));
+        black_box(redactor.id(black_box("profile-account-id")));
     }
     let allocations = sample.finish("log ID", 100_000);
     if check {

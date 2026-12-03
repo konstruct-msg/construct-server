@@ -144,7 +144,7 @@ pub(crate) fn make_config(
         logging: LoggingConfig {
             enable_message_metadata: false,
             enable_user_identifiers: false,
-            hash_salt: "sealed-matrix-test-salt".to_string(),
+            redactor: construct_config::LogRedactor::new("sealed-matrix-test-salt"),
         },
         security: SecurityConfig {
             prekey_ttl_days: 30,

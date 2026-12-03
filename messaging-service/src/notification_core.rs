@@ -5,7 +5,6 @@ use construct_server_shared::apns::types::AlertData;
 use construct_server_shared::{
     AppError,
     apns::{ApnsSendError, DeviceTokenEncryption},
-    utils::log_safe_id,
 };
 use sqlx::Row;
 use std::time::Duration;
@@ -366,10 +365,11 @@ pub async fn send_blind_notification(
     context: &NotificationServiceContext,
     input: SendBlindNotificationInput,
 ) -> Result<SendBlindNotificationOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     tracing::info!(
         user_hash = %user_id_hash,
@@ -666,10 +666,11 @@ pub async fn register_device_token(
     context: &NotificationServiceContext,
     input: RegisterDeviceTokenInput,
 ) -> Result<RegisterDeviceTokenOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     // 512: APNs tokens are 64 hex chars, but FCM registration tokens routinely exceed 128
     // and Google documents no upper bound — a tight cap silently locks Android clients out.
@@ -864,10 +865,11 @@ pub async fn unregister_device_token(
     context: &NotificationServiceContext,
     input: UnregisterDeviceTokenInput,
 ) -> Result<UnregisterDeviceTokenOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     let token_hash = DeviceTokenEncryption::hash_token(&input.device_token);
 
@@ -905,10 +907,11 @@ pub async fn update_notification_preferences(
     context: &NotificationServiceContext,
     input: UpdateNotificationPreferencesInput,
 ) -> Result<UpdateNotificationPreferencesOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     let token_hash = DeviceTokenEncryption::hash_token(&input.device_token);
     let filter = notification_filter_to_string(input.notification_filter);
@@ -963,10 +966,11 @@ pub async fn register_voip_token(
     context: &NotificationServiceContext,
     input: RegisterVoipTokenInput,
 ) -> Result<RegisterVoipTokenOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     if input.voip_token.is_empty() || input.voip_token.len() > 256 {
         tracing::warn!(user_hash = %user_id_hash, "Invalid VoIP token format");
@@ -1028,10 +1032,11 @@ pub async fn unregister_voip_token(
     context: &NotificationServiceContext,
     input: UnregisterVoipTokenInput,
 ) -> Result<UnregisterVoipTokenOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     if input.device_id.is_empty() || input.device_id.len() > 128 {
         tracing::warn!(user_hash = %user_id_hash, "Invalid device_id format");
@@ -1066,10 +1071,11 @@ pub async fn send_key_rotation_wake(
     context: &NotificationServiceContext,
     input: SendKeyRotationWakeInput,
 ) -> Result<SendKeyRotationWakeOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     tracing::info!(user_hash = %user_id_hash, "Sending key rotation wake push");
 
@@ -1220,10 +1226,11 @@ pub async fn send_voip_incoming_call(
     context: &NotificationServiceContext,
     input: SendVoipIncomingCallInput,
 ) -> Result<SendVoipIncomingCallOutput> {
-    let user_id_hash = log_safe_id(
-        &input.user_id.to_string(),
-        &context.config.logging.hash_salt,
-    );
+    let user_id_hash = context
+        .config
+        .logging
+        .redactor
+        .id(&input.user_id.to_string());
 
     if input.call_id.is_empty() || input.call_id.len() > 64 {
         return Err(AppError::Validation("call_id format is invalid".to_string()).into());
