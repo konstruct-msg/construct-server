@@ -1,0 +1,21 @@
+# Existing architectural debt suppressed by `deslop-please --allow`.
+# Fixing an entry here never fails CI; new issues not listed here fail.
+field-leak construct_config::Config::apns
+field-leak construct_config::Config::federation
+field-leak construct_config::Config::logging
+field-leak construct_config::Config::messaging
+field-leak construct_config::Config::paseto_public_key_previous
+field-leak construct_config::Config::security
+field-leak construct_config::Config::veil_cover_upstream
+field-leak media_service::sticker_grpc::StickerGrpcService::pool
+shallow-module construct_auth_service
+shallow-module construct_db
+shallow-module construct_redis
+shallow-module construct_server_shared::construct_server
+shallow-module key_service::core
+shallow-module media_service::stickers
+wide-directory crates/
+wide-directory group-service/src/tests/
+wide-directory identity-service/src/
+wide-directory messaging-service/src/
+long-file messaging-service/src/sealed_matrix_tests.rs

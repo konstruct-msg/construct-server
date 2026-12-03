@@ -2,6 +2,18 @@
 
 Utility and testing scripts for Construct Server.
 
+## Architecture gate
+
+```bash
+cargo install deslop-please --version 0.1.6 --locked
+rustup component add rust-analyzer
+scripts/check-architecture.sh
+```
+
+Runs `deslop-please` against `.deslop-please.allow`. A finding the file does not name fails,
+and so does an entry that no longer occurs: remove it with
+`deslop-please --update-allow .deslop-please.allow` in the change that fixed it.
+
 ## Smoke Tests
 
 Run against a locally running `docker-compose.smoke.yml` stack:
