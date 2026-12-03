@@ -174,7 +174,7 @@ Client → AuthService::RegisterDevice
 ```
 Client → KeyService::UploadPreKeys
   └─► key-service/src/main.rs
-      └─► key-service/src/core.rs
+      └─► key-service/src/core/prekeys.rs
           pub async fn upload_prekeys(...)
             ├─ INSERT INTO one_time_prekeys (X25519 OTPKs — unsigned, as in X3DH)
             └─ Kyber prekeys (ML-KEM-1024, PQXDH v2), each checked before it is stored:
@@ -187,7 +187,7 @@ Client → KeyService::UploadPreKeys
 
 ```
 Client → KeyService::GetPreKeyBundle
-  └─► key-service/src/core.rs
+  └─► key-service/src/core/bundle.rs
       pub async fn get_prekey_bundle(...)
         ├─ SELECT identity_key, signed_prekey, spk_signature FROM devices
         ├─ DELETE … RETURNING one one_time_prekey (hard delete — consumed once)
