@@ -58,9 +58,6 @@ fn msg_key(device_id: &str) -> String {
 fn quota_outcome(used: i64, limit: i32) -> QuotaOutcome {
     QuotaOutcome {
         allowed: limit > 0 && used <= limit as i64,
-        remaining: Some((limit as i64 - used).max(0) as i32),
-        limit,
-        degraded: false,
     }
 }
 
@@ -141,15 +138,9 @@ pub struct SentinelCore {
 
 /// Result of charging one event to a rate-limit window.
 pub struct QuotaOutcome {
-    /// False once the window's ceiling has been passed.
+    /// False once the window's ceiling has been passed. A verdict from the degraded
+    /// fallback is counted by `record_abuse_fail_open`; no caller read a flag for it here.
     pub allowed: bool,
-    /// Sends still permitted in this window after the one just counted, or `None` when
-    /// the count came from the degraded per-instance fallback and is not a figure any
-    /// caller should report to a client as authoritative.
-    pub remaining: Option<i32>,
-    pub limit: i32,
-    /// True when Redis was unreachable and this verdict came from the local fallback.
-    pub degraded: bool,
 }
 
 pub struct SendPermission {
@@ -464,9 +455,6 @@ impl SentinelCore {
         }
         QuotaOutcome {
             allowed: out.allowed,
-            remaining: None,
-            limit,
-            degraded: true,
         }
     }
 
@@ -921,13 +909,6 @@ mod tests {
         assert!(quota_outcome(1, 10).allowed);
         assert!(quota_outcome(10, 10).allowed);
         assert!(!quota_outcome(11, 10).allowed);
-    }
-
-    #[test]
-    fn quota_remaining_counts_down_and_never_goes_negative() {
-        assert_eq!(quota_outcome(1, 10).remaining, Some(9));
-        assert_eq!(quota_outcome(10, 10).remaining, Some(0));
-        assert_eq!(quota_outcome(50, 10).remaining, Some(0));
     }
 
     #[test]
