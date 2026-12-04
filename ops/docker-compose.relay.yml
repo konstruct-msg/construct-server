@@ -26,9 +26,15 @@
 # variable would blank the value app.env gives.
 # =============================================================================
 
+# Open files for a Rust service. Docker 25+ starts containers with a soft limit of 1024, and
+# the Rust binaries do not raise it (Go does, so Caddy is unaffected). messaging holds one Redis
+# pub/sub connection per open MessageStream: at 1024 it ran out of descriptors below 1000 online
+# devices, and its database lookups failed with EMFILE (vault task 380, measured 2026-12-04).
 x-rust-service: &rust-service
   image: ${CONSTRUCT_IMAGE:-ghcr.io/konstruct-msg/construct-server}:${IMAGE_TAG:?set IMAGE_TAG in .env to a release, e.g. 0.20.0}
   restart: unless-stopped
+  ulimits:
+    nofile: { soft: 65536, hard: 65536 }
   env_file:
     - path: ${CONSTRUCT_SECRETS_DIR:-/opt/construct/secrets}/app.env
       required: true
