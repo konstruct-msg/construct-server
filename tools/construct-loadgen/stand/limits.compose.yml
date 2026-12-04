@@ -1,0 +1,20 @@
+# Merged over ops/docker-compose.relay.yml for a load stand only (RELAY_SMOKE_COMPOSE_EXTRA).
+# The generator sends from one address with fresh accounts, so the per-IP and new-account
+# limits that protect production would measure the limit, not the server. Never on production.
+services:
+  identity:
+    environment:
+      POW_DIFFICULTY: "0"
+      MAX_REQUESTS_PER_IP_PER_HOUR: "100000000"
+      MAX_REQUESTS_PER_USER_IP_PER_HOUR: "100000000"
+  messaging:
+    environment:
+      MSG_SEALED_IP_RATE_LIMIT_PER_MIN: "100000000"
+      MAX_MESSAGES_PER_IP_PER_HOUR: "100000000"
+      MAX_MESSAGES_PER_HOUR: "100000000"
+      MSG_HOURLY_LIMIT_NEW: "100000000"
+      MSG_HOURLY_LIMIT_WARMING: "100000000"
+      MSG_HOURLY_LIMIT_TRUSTED: "100000000"
+      MSG_FANOUT_LIMIT_NEW: "100000000"
+      MSG_FANOUT_LIMIT_WARMING: "100000000"
+      MAX_REQUESTS_PER_IP_PER_HOUR: "100000000"

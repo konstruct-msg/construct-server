@@ -18,6 +18,10 @@
 # Needs docker compose v2, openssl, curl, grpcurl, jq; ports 80 and 443 free. The secrets are
 # bind-mounted from $TMPDIR: on a Mac whose Docker VM shares only $HOME (colima), run with
 # TMPDIR set to a directory under $HOME, or the mount arrives empty and the services refuse boot.
+#
+# For a load stand (tools/construct-loadgen): RELAY_SMOKE_COMPOSE_EXTRA names one more compose
+# file merged over the relay's, and RELAY_SMOKE_KEEP=1 leaves the checked stack running and
+# prints how to reach and remove it.
 set -euo pipefail
 
 IMAGE=${1:?image repository, e.g. ghcr.io/konstruct-msg/construct-server}
@@ -28,14 +32,18 @@ cd "$(git rev-parse --show-toplevel)"
 work=$(mktemp -d "${TMPDIR:-/tmp}/relay-smoke.XXXXXX")
 secrets=$work/secrets
 mkdir -p "$secrets"
-compose=(docker compose -p construct-relay-smoke -f ops/docker-compose.relay.yml --env-file "$work/.env")
+compose=(docker compose -p construct-relay-smoke -f ops/docker-compose.relay.yml)
+[ -z "${RELAY_SMOKE_COMPOSE_EXTRA:-}" ] || compose+=(-f "$RELAY_SMOKE_COMPOSE_EXTRA")
+compose+=(--env-file "$work/.env")
 fail() {
     echo "relay-smoke: $*" >&2
     "${compose[@]}" ps -a >&2 || true
     "${compose[@]}" logs --no-color --tail 40 >&2 || true
     exit 1
 }
+kept=0
 cleanup() {
+    [ "$kept" = 1 ] && return
     "${compose[@]}" down -v >/dev/null 2>&1 || true
     rm -rf "$work"
 }
@@ -125,3 +133,10 @@ degraded=$(grep -iE 'insecure default|sealed sender disabled|bundle signing disa
 $degraded"
 
 echo "relay-smoke: ok — $IMAGE:$TAG from the relay templates, production mode, sealed sender keys published"
+
+if [ "${RELAY_SMOKE_KEEP:-}" = 1 ]; then
+    kept=1
+    "${compose[@]}" cp caddy:/data/caddy/pki/authorities/local/root.crt "$work/caddy-root.crt" >/dev/null
+    echo "relay-smoke: kept running. CA: $work/caddy-root.crt, authority $DOMAIN, target https://127.0.0.1:443"
+    echo "relay-smoke: remove with: ${compose[*]} down -v && rm -rf $work"
+fi
