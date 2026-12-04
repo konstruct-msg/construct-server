@@ -16,14 +16,14 @@
 }
 
 # ── Lean Relay Caddyfile ─────────────────────────────────────────────
-# Replace RELAY_DOMAIN with your actual domain (e.g., relay.example.com).
-# TLS certificates are auto-obtained from Let's Encrypt.
+# The site is INSTANCE_DOMAIN from .env (docker-compose.relay.yml passes it to Caddy);
+# nothing here needs editing. TLS certificates are auto-obtained from Let's Encrypt.
 #
 # Only routes services present in docker-compose.relay.yml:
 #   identity, messaging, key, gateway
 # (No media, group/MLS, signaling, or veil services.)
 
-RELAY_DOMAIN {
+{$INSTANCE_DOMAIN} {
 	tls {
 		protocols tls1.2 tls1.3
 	}

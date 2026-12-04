@@ -2,27 +2,47 @@
 # Construct Server — Lean Relay Docker Compose
 # =============================================================================
 # Deployment profile for resource-constrained environments (e.g. Raspberry Pi 4/5).
-# Drops optional services: media, group, signaling, veil, quic.
-# Retains core message routing + federation for censorship-resistant relay.
+# Drops optional services: media, group, signaling, veil, quic. So a relay has no groups,
+# channels, calls, media or stickers: those RPCs answer 404 at Caddy.
 #
 # Services:
 #   postgres + redis — data layer
 #   caddy            — TLS termination (Let's Encrypt), gRPC routing
-#   gateway          — .well-known, obfuscation proxy
+#   gateway          — .well-known, health
 #   identity         — auth, user, device, invite (combined)
-#   messaging        — message delivery, S2S federation inbound, push
+#   messaging        — message delivery, S2S federation inbound
 #   key              — E2EE pre-key management
 #
-# Secrets: /opt/construct/secrets/app.env (same template as prod — unused vars ignored)
-#   FEDERATION_ENABLED=true — enable S2S federation
-#   SERVER_SIGNING_KEY      — Ed25519 seed (openssl rand -base64 32)
+# Every Rust service runs with ENVIRONMENT=production: a required secret that is missing
+# then refuses boot instead of falling back to a known development value.
 #
-# Usage:
-#   cp ops/secrets.relay.example.env /opt/construct/secrets/app.env
-#   # edit /opt/construct/secrets/app.env
-#   chmod 600 /opt/construct/secrets/app.env
+# Usage (the walk-through: ops/RELAY.md):
+#   cp ops/relay.env.example .env                     # edit
+#   cp ops/secrets.relay.example.env /opt/construct/secrets/app.env   # fill, chmod 600
 #   docker compose -f ops/docker-compose.relay.yml --env-file .env up -d
+#
+# Variables in .env only fill this file; a service sees what `environment:` below passes it
+# and what app.env holds. Never repeat an app.env secret here as `${VAR}`: an unset shell
+# variable would blank the value app.env gives.
 # =============================================================================
+
+x-rust-service: &rust-service
+  image: ${CONSTRUCT_IMAGE:-ghcr.io/konstruct-msg/construct-server}:${IMAGE_TAG:?set IMAGE_TAG in .env to a release, e.g. 0.20.0}
+  restart: unless-stopped
+  env_file:
+    - path: ${CONSTRUCT_SECRETS_DIR:-/opt/construct/secrets}/app.env
+      required: true
+  volumes:
+    - ${CONSTRUCT_SECRETS_DIR:-/opt/construct/secrets}:/secrets:ro
+  networks:
+    - internal
+
+x-rust-env: &rust-env
+  ENVIRONMENT: production
+  RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
+  INSTANCE_DOMAIN: ${INSTANCE_DOMAIN:?set INSTANCE_DOMAIN in .env}
+  FEDERATION_ENABLED: ${FEDERATION_ENABLED:-false}
+  APNS_ENABLED: "false"
 
 name: construct-relay
 
@@ -92,6 +112,8 @@ services:
     dns:
       - 8.8.8.8
       - 1.1.1.1
+    environment:
+      INSTANCE_DOMAIN: ${INSTANCE_DOMAIN:?set INSTANCE_DOMAIN in .env}
     volumes:
       - ./Caddyfile.relay:/etc/caddy/Caddyfile:ro
       - caddy-data:/data
@@ -104,95 +126,51 @@ services:
   # ─── Core Services ─────────────────────────────────────────────────────────
 
   identity:
-    image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
+    <<: *rust-service
     command: /usr/local/bin/identity-service
-    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    env_file:
-      - path: /opt/construct/secrets/app.env
-        required: true
     environment:
+      <<: *rust-env
       PORT: "8081"
-      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
       SERVICE_NAME: identity
-      INSTANCE_DOMAIN: ${INSTANCE_DOMAIN}
-      APNS_ENABLED: "false"
-      ICE_ENABLED: "false"
-    volumes:
-      - /opt/construct/secrets:/secrets:ro
-    networks:
-      - internal
 
   messaging:
-    image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
+    <<: *rust-service
     command: /usr/local/bin/messaging-service
-    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
       redis:
         condition: service_healthy
-    env_file:
-      - path: /opt/construct/secrets/app.env
-        required: true
     environment:
+      <<: *rust-env
       PORT: "8083"
-      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
       SERVICE_NAME: messaging
-      INSTANCE_DOMAIN: ${INSTANCE_DOMAIN}
       MAX_MESSAGES_PER_HOUR: ${MAX_MESSAGES_PER_HOUR:-500}
-      DELIVERY_QUEUE_PREFIX: ${DELIVERY_QUEUE_PREFIX:-delivery}
-      APNS_ENABLED: ${APNS_ENABLED:-true}
-      APNS_ENVIRONMENT: ${APNS_ENVIRONMENT:-production}
-      # APNS_KEY_PATH + APNS_KEY_ID come from env_file — do NOT re-list here. A hardcoded
-      # `:-` default overrides env_file and survives key rotation (revoked .p8, push dead).
-      CONTACT_HMAC_SECRET: ${CONTACT_HMAC_SECRET}
-    volumes:
-      - /opt/construct/secrets:/secrets:ro
-    networks:
-      - internal
 
   key:
-    image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
+    <<: *rust-service
     command: /usr/local/bin/key-service
-    restart: unless-stopped
     depends_on:
       postgres:
         condition: service_healthy
-    env_file:
-      - path: /opt/construct/secrets/app.env
-        required: true
+      redis:
+        condition: service_healthy
     environment:
-      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
+      <<: *rust-env
       SERVICE_NAME: key
-      INSTANCE_DOMAIN: ${INSTANCE_DOMAIN}
-      USERNAME_HMAC_SECRET: ${USERNAME_HMAC_SECRET}
-    volumes:
-      - /opt/construct/secrets:/secrets:ro
-    networks:
-      - internal
 
   gateway:
-    image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
+    <<: *rust-service
     command: /usr/local/bin/gateway
-    restart: unless-stopped
-    env_file:
-      - path: /opt/construct/secrets/app.env
-        required: true
     environment:
+      <<: *rust-env
       PORT: "3000"
-      RUST_LOG: ${RUST_LOG:-info,sqlx=warn}
       SERVICE_NAME: gateway
-      INSTANCE_DOMAIN: ${INSTANCE_DOMAIN}
-      ICE_ENABLED: "false"
-    volumes:
-      - /opt/construct/secrets:/secrets:ro
-    networks:
-      - internal
 
 volumes:
   postgres-data:
