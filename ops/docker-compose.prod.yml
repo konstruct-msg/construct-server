@@ -47,6 +47,13 @@
 
 name: construct
 
+# Open files for a Rust service. Docker 25+ starts containers with a soft limit of 1024, and
+# the Rust binaries do not raise it (Go does, so Caddy is unaffected). messaging holds one Redis
+# pub/sub connection per open MessageStream: at 1024 it ran out of descriptors below 1000 online
+# devices, and its database lookups failed with EMFILE (vault task 380, measured 2026-12-04).
+x-rust-nofile: &rust-nofile
+  nofile: { soft: 65536, hard: 65536 }
+
 services:
   # ─── Data Layer ───────────────────────────────────────────────────────────────
 
@@ -224,6 +231,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/identity-service
     restart: unless-stopped
+    ulimits: *rust-nofile
     depends_on:
       postgres:
         condition: service_healthy
@@ -282,6 +290,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/messaging-service
     restart: unless-stopped
+    ulimits: *rust-nofile
     depends_on:
       postgres:
         condition: service_healthy
@@ -317,6 +326,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/key-service
     restart: unless-stopped
+    ulimits: *rust-nofile
     depends_on:
       postgres:
         condition: service_healthy
@@ -345,6 +355,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/veil-service
     restart: unless-stopped
+    ulimits: *rust-nofile
     depends_on:
       postgres:
         condition: service_healthy
@@ -369,6 +380,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/media-service
     restart: unless-stopped
+    ulimits: *rust-nofile
     depends_on:
       postgres:
         condition: service_healthy
@@ -399,6 +411,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/group-service
     restart: unless-stopped
+    ulimits: *rust-nofile
     depends_on:
       postgres:
         condition: service_healthy
@@ -428,6 +441,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/signaling-service
     restart: unless-stopped
+    ulimits: *rust-nofile
     depends_on:
       postgres:
         condition: service_healthy
@@ -461,6 +475,7 @@ services:
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/gateway
     restart: unless-stopped
+    ulimits: *rust-nofile
     env_file:
       - path: /opt/construct/secrets/app.env
         required: true

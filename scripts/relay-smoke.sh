@@ -8,6 +8,7 @@
 #   - /health and /.well-known/construct-server, the latter with the bundle key clients
 #     verify sender certificates against;
 #   - identity answering GetPowChallenge, i.e. its database path works;
+#   - every Rust service allowed 65536 open files (one Redis connection per open stream);
 #   - no log line saying sealed sender, bundle signing or a secret is degraded.
 #
 # Until 2026-12-04 the relay files had never been run: the template booted outside production
@@ -121,6 +122,10 @@ for service in identity messaging key gateway; do
     # to a known value, and the binaries log that warning before their logging starts.
     docker inspect --format '{{range .Config.Env}}{{println .}}{{end}}' "$("${compose[@]}" ps -q "$service")" |
         grep -qx 'ENVIRONMENT=production' || fail "$service does not run with ENVIRONMENT=production"
+    # The limit the process sees, not the compose key: at Docker's default of 1024 messaging
+    # runs out of descriptors below 1000 open streams (vault task 380).
+    nofile=$("${compose[@]}" exec -T "$service" sh -c "awk '/^Max open files/ {print \$4}' /proc/1/limits")
+    [ "${nofile:-0}" -ge 65536 ] || fail "$service may open ${nofile:-?} files; the template sets 65536"
 done
 
 published=$(https /.well-known/construct-server | jq -r '.bundle_verification_key // empty')
