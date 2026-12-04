@@ -46,6 +46,7 @@ ed25519-compact = { version = "2.0", features = ["pem"] }
 construct-veil = { git = "https://github.com/konstruct-msg/construct-veil.git", branch = "main" }
 
 [dev-dependencies]
+construct-config = { path = "../crates/construct-config", features = ["test-support"] }
 http-body-util = "0.1"
 argon2 = "0.5"
 construct-pow = { path = "../crates/construct-pow" }

@@ -138,12 +138,15 @@ fn derive_token_encryption_key(config: &Config) -> Option<String> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = Config::from_env_for(construct_config::SecretNeeds::GATEWAY)?;
-
+    // Logging first: what the config loader warns about is lost otherwise.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new(config.rust_log.clone()))
+        .with(tracing_subscriber::EnvFilter::new(
+            construct_config::log_filter(),
+        ))
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    let config = Config::from_env_for(construct_config::SecretNeeds::GATEWAY)?;
 
     info!("=== API Gateway Service Starting ===");
     info!("Port: {}", config.port);

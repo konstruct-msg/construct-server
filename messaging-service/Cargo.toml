@@ -52,6 +52,7 @@ subtle = "2.6"
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 
 [dev-dependencies]
+construct-config = { path = "../crates/construct-config", features = ["test-support"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 serial_test = "3"
 libc = "0.2"

@@ -7,6 +7,8 @@
 //
 // ============================================================================
 
+#[cfg(feature = "test-support")]
+pub mod boot_check;
 mod constants;
 mod database;
 mod federation;
@@ -38,6 +40,18 @@ pub use security::SecurityConfig;
 
 use anyhow::Result;
 use constants::*;
+
+/// The log filter for a service binary: `RUST_LOG`, else `info`, after loading `.env`.
+///
+/// Start logging with it before [`Config::from_env_for`]. The loader warns about what it
+/// falls back on (a required secret replaced by a known development value outside
+/// production, a key file it cannot read), and a warning sent before a subscriber exists
+/// is lost: until 2026-12-04 five binaries loaded their config first and never printed
+/// any of it.
+pub fn log_filter() -> String {
+    dotenvy::dotenv().ok();
+    std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string())
+}
 
 /// Borrowed startup settings for the Redis queue, without the service's other secrets.
 pub struct QueueConfig<'a> {
@@ -102,7 +116,6 @@ pub struct Config {
     /// HTTP/2 keepalive timeout: how long to wait for a PING ACK before closing
     /// the connection. Detection latency = interval + timeout. Default: 5
     pub grpc_keepalive_timeout_secs: u64,
-    pub rust_log: String,
 
     // Sub-configurations
     pub logging: LoggingConfig,
@@ -276,8 +289,6 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(5),
-
-            rust_log: std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string()),
 
             logging,
             security,

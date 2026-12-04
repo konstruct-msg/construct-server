@@ -78,13 +78,16 @@ const IDENTITY_DECODE: usize = construct_server_shared::decode_limits::IDENTITY;
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = Config::from_env_for(construct_config::SecretNeeds::IDENTITY)?;
-    let config = Arc::new(config);
-
+    // Logging first: what the config loader warns about is lost otherwise.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new(config.rust_log.clone()))
+        .with(tracing_subscriber::EnvFilter::new(
+            construct_config::log_filter(),
+        ))
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    let config = Config::from_env_for(construct_config::SecretNeeds::IDENTITY)?;
+    let config = Arc::new(config);
 
     info!("=== Identity Service Starting (auth + user + invite) ===");
     info!("Port: {}", config.port);

@@ -38,3 +38,6 @@ tonic = "0.14.2"
 # The signing message + blob layout MUST match construct-veil-protocol::capability.
 ed25519-dalek = "2"
 getrandom = "0.2"
+
+[dev-dependencies]
+construct-config = { path = "../crates/construct-config", features = ["test-support"] }

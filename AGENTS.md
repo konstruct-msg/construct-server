@@ -124,6 +124,7 @@ Send: `XADD delivery:offline:{user}` (legacy, gated by `MSG_MAILBOX_USER_WRITE`)
 - `AppContext` holds only the pool, queue, auth manager and config; `to_app_context()` runs per auth RPC and only clones handles. Known debt: signaling's in-memory `user_channels` is empty after restart (clients reconnect).
 - `INSTANCE_DOMAIN` is required on every Rust service (mismatch breaks federation).
 - Never re-declare an `app.env` secret as bare `${VAR}` under compose `environment:` (unset shell var blanks it). Rotate with `up -d --force-recreate`, not `restart`.
+- A binary starts logging before it loads `Config`, with `construct_config::log_filter()` (loads `.env`, then `RUST_LOG`, default `info`): the loader's warnings, including a secret replaced by its known development value outside production, are lost otherwise. Each such binary has `tests/config_warnings_reach_the_log.rs` (`construct_config::boot_check`).
 - `secret_hygiene` fails boot on malformed secrets; run `scripts/preflight-secrets.sh` before deploy. Binaries load `Config::from_env_for(SecretNeeds::*)`. No Vault-on-box, no `app.env` encrypted with a key beside it.
 - `FEDERATION_ENABLED=true` requires a valid `SERVER_SIGNING_KEY`; missing key fails boot.
   Identity and messaging use `construct_config::load_token_issuer_key`: unset/blank is

@@ -486,15 +486,18 @@ async fn run_cleanup_loop(pool: Arc<DbPool>, config: Arc<MediaConfig>) {
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    // Logging first: what the config loader warns about is lost otherwise.
+    tracing_subscriber::registry()
+        .with(tracing_subscriber::EnvFilter::new(
+            construct_config::log_filter(),
+        ))
+        .with(tracing_subscriber::fmt::layer())
+        .init();
+
     let main_config = Config::from_env_for(construct_config::SecretNeeds::MEDIA)?;
     let media_config = Arc::new(MediaConfig::from_env().context(
         "Invalid media configuration — set MEDIA_UPLOAD_TOKEN_SECRET or MEDIA_HMAC_SECRET",
     )?);
-
-    tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new(&main_config.rust_log))
-        .with(tracing_subscriber::fmt::layer())
-        .init();
 
     info!("=== Media Service Starting ===");
     info!("Storage: {}", media_config.storage_dir.display());
@@ -689,7 +692,6 @@ mod tests {
 
             grpc_keepalive_interval_secs: 45,
             grpc_keepalive_timeout_secs: 5,
-            rust_log: "error".into(),
             logging: LoggingConfig {
                 enable_message_metadata: false,
                 enable_user_identifiers: false,
