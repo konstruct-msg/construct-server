@@ -199,7 +199,6 @@ pub(crate) mod tests {
 
             grpc_keepalive_interval_secs: 45,
             grpc_keepalive_timeout_secs: 5,
-            rust_log: "error".to_string(),
             logging: LoggingConfig {
                 enable_message_metadata: false,
                 enable_user_identifiers: false,

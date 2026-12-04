@@ -20,7 +20,6 @@ pub(super) fn config() -> Config {
 
         delivery_queue_prefix: "test_delivery_queue".to_string(),
 
-        rust_log: "info".to_string(),
         messaging: construct_config::MessagingConfig::default(),
         logging: construct_config::LoggingConfig {
             enable_message_metadata: false,

@@ -211,11 +211,14 @@ fn load_relays() -> std::collections::HashMap<String, RelayInfo> {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    let config = Arc::new(Config::from_env_for(construct_config::SecretNeeds::VEIL)?);
-
+    // Logging first: what the config loader warns about is lost otherwise.
     tracing_subscriber::fmt()
-        .with_env_filter(tracing_subscriber::EnvFilter::new(&config.rust_log))
+        .with_env_filter(tracing_subscriber::EnvFilter::new(
+            construct_config::log_filter(),
+        ))
         .init();
+
+    let config = Arc::new(Config::from_env_for(construct_config::SecretNeeds::VEIL)?);
 
     info!("=== Veil Service Starting ===");
     info!("Port: {}", config.port);

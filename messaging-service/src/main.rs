@@ -59,15 +59,16 @@ async fn health_check() -> impl IntoResponse {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    // Load configuration
-    let config = Config::from_env_for(construct_config::SecretNeeds::MESSAGING)?;
-    let config = Arc::new(config);
-
-    // Initialize tracing
+    // Logging first: what the config loader warns about is lost otherwise.
     tracing_subscriber::registry()
-        .with(tracing_subscriber::EnvFilter::new(config.rust_log.clone()))
+        .with(tracing_subscriber::EnvFilter::new(
+            construct_config::log_filter(),
+        ))
         .with(tracing_subscriber::fmt::layer())
         .init();
+
+    let config = Config::from_env_for(construct_config::SecretNeeds::MESSAGING)?;
+    let config = Arc::new(config);
 
     info!("=== Messaging Service Starting ===");
     info!("Port: {}", config.port);
