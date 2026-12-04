@@ -8,7 +8,6 @@ field-leak construct_config::Config::paseto_public_key_previous
 field-leak construct_config::Config::security
 field-leak construct_config::Config::veil_cover_upstream
 field-leak media_service::sticker_grpc::StickerGrpcService::pool
-shallow-module construct_auth_service
 shallow-module construct_db
 shallow-module construct_redis
 shallow-module construct_server_shared::construct_server
