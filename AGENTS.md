@@ -47,7 +47,7 @@ Canonical source: `~/Code/construct-docs/decisions/rules-from-the-first-year.md`
 6. **Bytes stay bytes.** Envelope payloads are `Vec<u8>`; no new base64 or JSON for binary. The legacy base64/string dual-read stays only for old clients.
 7. **Measure, then build.** Stream knobs, rate limits, PoW tiers and cutover gates are changed on a measured series, not a guess.
 8. **The effect is the proof.** Verify a deploy by the version it reports (`construct_build_info` in Prometheus), a backup by restoring it, a delete by querying after it, an alert by its series.
-9. **A test must be able to fail.** Put the decision in a pure function and mutation-check the test: one mutation at a time, an unapplied mutation is fatal, restore by shasum. A green suite that skips `#[ignore]` tests says nothing about delivery.
+9. **A test must be able to fail.** Put the decision in a pure function and mutation-check the test: one mutation at a time, an unapplied mutation is fatal, restore by shasum — by rewriting the file, never `mv` of a backup: the backup's older mtime makes cargo keep the mutated build, and the next run tests the mutant (384). A green suite that skips `#[ignore]` tests says nothing about delivery.
 10. **Depth before breadth.** No new service or surface while 1:1 delivery is not boring on the stand and with testers.
 11. **A temporary exception has an end date and a check.** Flags (`MSG_MAILBOX_USER_WRITE`, `MSG_STEALTH_TOKEN_POLICY`) and legacy paths are listed with the metric that says when they can go.
 12. **Branch and PR, always;** see Git.

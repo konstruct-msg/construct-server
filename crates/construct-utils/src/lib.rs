@@ -429,3 +429,4 @@ mod tests {
 }
 
 pub mod net;
+pub mod panic_guard;

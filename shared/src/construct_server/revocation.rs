@@ -19,7 +19,7 @@ use tonic::Status;
 use tonic::codegen::{BoxFuture, Service, http};
 use tonic::transport::Server;
 use tower::Layer;
-use tower::layer::util::{Identity, Stack};
+use tower::layer::util::Stack;
 
 /// What a token that verifies is still worth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -220,7 +220,7 @@ pub fn guarded_grpc_server(
     keepalive_interval_secs: u64,
     keepalive_timeout_secs: u64,
     layer: RevocationLayer,
-) -> Server<Stack<RevocationLayer, Identity>> {
+) -> Server<Stack<RevocationLayer, construct_utils::net::GrpcLayers>> {
     crate::grpc_server(keepalive_interval_secs, keepalive_timeout_secs).layer(layer)
 }
 
