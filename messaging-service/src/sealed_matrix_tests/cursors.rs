@@ -750,3 +750,98 @@ async fn closing_one_stream_leaves_the_others_live() {
     )
     .await;
 }
+
+/// Stand 380, 2026-12-05 (vault 386). During a Redis restart every stream's loop sat in a poll
+/// waiting on Redis timeouts and read nothing from its client. h2 lets a connection hold only
+/// about a hundred small unread DATA frames (`too_many_data_frames`), and a heartbeat is one: 128
+/// streams sharing Caddy's upstream connection each sent one, and messaging answered with
+/// GOAWAY ENHANCE_YOUR_CALM, ending all 128 at once with INTERNAL. A stalled Redis must cost the
+/// streams their messages for the stall, not their connection. Four streams on one connection,
+/// each well inside `PENDING_REQUESTS`, together past h2's budget.
+/// Mutation: read client requests in the stream loop again instead of beside it.
+#[tokio::test]
+#[serial]
+async fn a_stalled_redis_does_not_cost_the_connection_its_streams() {
+    const STREAMS: usize = 4;
+    const HEARTBEATS: i64 = 40;
+    let proxy = FaultyRedis::start(&redis_url()).await;
+    let Some(h) = build_harness_on(StealthTokenPolicy::Off, &proxy.url, &redis_url()).await else {
+        return;
+    };
+    let mut stand = RpcStand::start(&h).await;
+    let mut streams = Vec::new();
+    for _ in 0..STREAMS {
+        let user = uuid::Uuid::new_v4();
+        let (token, _, _) = h
+            .ctx
+            .auth_manager
+            .create_token_for_device(&user, Some(&random_device()))
+            .unwrap();
+        let (commands, mut stream) = open_stream(&mut stand, &token, Some("0-0".into())).await;
+        // The client reads every answer as it comes, so the only unread frames are the server's.
+        let (frames_tx, frames) = tokio::sync::mpsc::unbounded_channel();
+        tokio::spawn(async move {
+            loop {
+                let frame = stream.message().await;
+                let last = !matches!(frame, Ok(Some(_)));
+                if frames_tx.send(frame).is_err() || last {
+                    return;
+                }
+            }
+        });
+        streams.push((commands, frames));
+    }
+    tokio::time::sleep(Duration::from_millis(700)).await;
+
+    proxy.stall_everything();
+    // The next fallback poll of every stream is now waiting on Redis.
+    tokio::time::sleep(crate::stream::STREAM_POLL_FALLBACK + Duration::from_millis(200)).await;
+    let heartbeat = |timestamp| proto::MessageStreamRequest {
+        request: Some(proto::message_stream_request::Request::Heartbeat(
+            proto::Heartbeat { timestamp },
+        )),
+        ..Default::default()
+    };
+    for i in 0..HEARTBEATS {
+        for (n, (commands, frames)) in streams.iter_mut().enumerate() {
+            if commands.send(heartbeat(i)).await.is_err() {
+                let mut last = None;
+                while let Ok(frame) = frames.try_recv() {
+                    last = Some(frame);
+                }
+                panic!("stream {n} closed during a Redis stall at heartbeat {i}: {last:?}");
+            }
+        }
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    proxy.recover();
+
+    for (n, (commands, frames)) in streams.iter_mut().enumerate() {
+        commands
+            .send(heartbeat(-1))
+            .await
+            .unwrap_or_else(|_| panic!("stream {n} accepts requests after the stall"));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match frames
+                    .recv()
+                    .await
+                    .expect("the reader reports how the stream ended")
+                {
+                    Ok(Some(frame)) => {
+                        if let Some(proto::message_stream_response::Response::HeartbeatAck(ack)) =
+                            frame.response
+                            && ack.timestamp == -1
+                        {
+                            return;
+                        }
+                    }
+                    Ok(None) => panic!("stream {n} ended during a Redis stall"),
+                    Err(status) => panic!("stream {n} failed during a Redis stall: {status}"),
+                }
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("stream {n}: the heartbeat after the stall is answered"));
+    }
+}
