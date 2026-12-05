@@ -14,20 +14,34 @@ use std::time::Duration;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::transport::Channel;
 
+/// Streams opened at once. One at a time costs a round trip each: 3000 streams over a 110 ms
+/// path took longer than the run.
+const OPEN_CONCURRENCY: usize = 64;
+
 /// Opens every stream and returns how many are open; a refused one stops the run.
 pub async fn open_all(
     channels: &[Channel],
     accounts: &[Account],
     steps: Arc<Steps>,
 ) -> Result<usize> {
+    let permits = Arc::new(tokio::sync::Semaphore::new(OPEN_CONCURRENCY));
+    let mut opening = tokio::task::JoinSet::new();
     for (i, account) in accounts.iter().enumerate() {
-        open(
+        let (channel, account, steps) = (
             channels[i % channels.len()].clone(),
             account.clone(),
             steps.clone(),
-        )
-        .await
-        .with_context(|| format!("MessageStream for account {i}"))?;
+        );
+        let permits = permits.clone();
+        opening.spawn(async move {
+            let _permit = permits.acquire_owned().await.expect("semaphore open");
+            open(channel, account, steps)
+                .await
+                .with_context(|| format!("MessageStream for account {i}"))
+        });
+    }
+    while let Some(opened) = opening.join_next().await {
+        opened.context("stream task")??;
     }
     Ok(accounts.len())
 }

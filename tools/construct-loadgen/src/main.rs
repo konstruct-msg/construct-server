@@ -129,9 +129,12 @@ async fn connect(args: &args::Args, count: usize) -> Result<Vec<Channel>> {
             .origin(origin.clone())
             .tls_config(tls.clone())?
             .connect_timeout(Duration::from_secs(5))
-            .http2_keep_alive_interval(Duration::from_secs(20))
-            .connect()
+            .http2_keep_alive_interval(Duration::from_secs(20));
+        // connect_timeout covers TCP only; a path that accepts TCP and then says nothing would
+        // hold the TLS handshake forever.
+        let channel = tokio::time::timeout(Duration::from_secs(15), channel.connect())
             .await
+            .with_context(|| format!("connect {}: no TLS handshake in 15 s", args.target))?
             .with_context(|| format!("connect {}", args.target))?;
         channels.push(channel);
     }
