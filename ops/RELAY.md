@@ -88,5 +88,11 @@ git pull
 docker compose -f ops/docker-compose.relay.yml --env-file .env up -d
 ```
 
+A relay set up before 2026-12-05 runs Redis with `allkeys-lru`: when its memory fills, it silently
+drops undelivered messages and revoked tokens. `up -d` above recreates Redis with `noeviction`
+and keeps its data (Redis saves a snapshot on stop). Check:
+`docker exec construct-relay-redis redis-cli -a "$REDIS_PASSWORD" config get maxmemory-policy`
+should print `noeviction`.
+
 After editing `app.env`, recreate the services (`up -d --force-recreate`); `restart` does not
 re-read it.

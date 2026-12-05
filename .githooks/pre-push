@@ -73,6 +73,9 @@ fi
 printf '\n[pre-push] таймауты Redis\n'
 scripts/check-redis-timeouts.sh || fail=1
 
+printf '\n[pre-push] Redis без вытеснения\n'
+scripts/check-redis-eviction.sh || fail=1
+
 printf '\n[pre-push] координаты veil-front\n'
 "$(git rev-parse --show-toplevel)/.githooks/no-front-coordinates" || fail=1
 

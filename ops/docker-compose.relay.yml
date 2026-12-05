@@ -95,8 +95,15 @@ services:
     deploy:
       resources:
         limits:
-          memory: 256m
-    command: redis-server --requirepass ${REDIS_PASSWORD} --maxmemory 128mb --maxmemory-policy allkeys-lru
+          memory: 512m
+    # `noeviction`, as in production: this Redis holds the offline mailboxes, revoked tokens
+    # and spent Privacy Pass tokens, and `allkeys-lru` evicted them silently when full (vault
+    # 385; scripts/check-redis-eviction.sh keeps it so). Full now means refused writes, which
+    # the sender sees. AOF is not switched on here: restarting with `--appendonly yes` and an
+    # empty appendonlydir starts Redis with an EMPTY dataset, so an operator's `up -d` would
+    # wipe every mailbox. Enabling it needs the order in ops/docker-compose.prod.yml.
+    # 256 MB: the load stand reached 154 MB with 3000 streams online (vault 383).
+    command: redis-server --requirepass ${REDIS_PASSWORD} --maxmemory 256mb --maxmemory-policy noeviction
     volumes:
       - redis-data:/data
     healthcheck:
