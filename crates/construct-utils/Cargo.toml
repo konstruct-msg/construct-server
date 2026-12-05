@@ -26,3 +26,6 @@ socket2 = { version = "0.5", features = ["all"] }
 tokio = { workspace = true, features = ["test-util"] }
 tonic-prost = "0.14.4"
 prost = "0.14"
+
+[lints]
+workspace = true

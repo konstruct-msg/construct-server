@@ -670,6 +670,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "construct-measure"
+version = "0.20.0"
+dependencies = [
+ "libc",
+ "serde_json",
+]
+
+[[package]]
 name = "construct-message"
 version = "0.20.0"
 dependencies = [
@@ -711,10 +719,10 @@ dependencies = [
  "anyhow",
  "chrono",
  "construct-config",
+ "construct-measure",
  "construct-message",
  "construct-redis",
  "hex",
- "libc",
  "redis",
  "rmp-serde",
  "serde",
@@ -1512,6 +1520,7 @@ dependencies = [
  "construct-auth",
  "construct-config",
  "construct-db",
+ "construct-measure",
  "construct-rate-limit",
  "construct-redis",
  "construct-server-shared",
@@ -1521,7 +1530,6 @@ dependencies = [
  "hex",
  "http-body-util",
  "lazy_static",
- "libc",
  "prometheus",
  "prost",
  "rand 0.8.6",
@@ -2100,13 +2108,13 @@ dependencies = [
  "construct-auth",
  "construct-config",
  "construct-crypto",
+ "construct-measure",
  "construct-metrics",
  "construct-rate-limit",
  "construct-redis",
  "construct-server-shared",
  "ed25519-dalek",
  "hex",
- "libc",
  "redis",
  "serde_json",
  "sha2 0.11.0",
@@ -2284,6 +2292,7 @@ dependencies = [
  "construct-db",
  "construct-error",
  "construct-federation",
+ "construct-measure",
  "construct-message",
  "construct-metrics",
  "construct-queue",
@@ -2296,7 +2305,6 @@ dependencies = [
  "futures-core",
  "hex",
  "hkdf 0.13.0",
- "libc",
  "prost",
  "rand 0.10.1",
  "redis",
@@ -3689,11 +3697,11 @@ dependencies = [
  "construct-auth",
  "construct-config",
  "construct-db",
+ "construct-measure",
  "construct-redis",
  "construct-server-shared",
  "hex",
  "hmac 0.13.0",
- "libc",
  "prost",
  "redis",
  "serde",

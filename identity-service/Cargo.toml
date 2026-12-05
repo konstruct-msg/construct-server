@@ -51,3 +51,6 @@ http-body-util = "0.1"
 argon2 = "0.5"
 construct-pow = { path = "../crates/construct-pow" }
 sha2 = { workspace = true }
+
+[lints]
+workspace = true

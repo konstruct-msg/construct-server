@@ -1,11 +1,26 @@
-//! Allocation counters installed only in the standalone example or the opt-in test binary.
+//! Measurement for the opt-in profile tests (`--features allocation-profile`): a counting
+//! allocator and the process CPU clock.
+//!
+//! This is the only crate in the workspace that may contain `unsafe`. Every other member
+//! inherits `unsafe_code = "forbid"` from `[workspace.lints]`. Counting allocations requires an
+//! `unsafe impl GlobalAlloc`, and the process CPU clock is only available through
+//! `clock_gettime`; neither can be written in safe Rust. Here `unsafe_code` is `deny`, allowed
+//! only on the two items below, so a third use fails the build.
+//!
+//! No service binary links this crate: `tests/workspace_lints.rs` fails if a member depends on
+//! it outside `[dev-dependencies]`, or if a member does not inherit the workspace lints.
+//!
+//! A profile installs the allocator in its own test binary, in safe code:
+//! `#[global_allocator] static COUNTING: CountingAllocator = CountingAllocator;`
 
 use std::{
     alloc::{GlobalAlloc, Layout, System},
     sync::atomic::{AtomicUsize, Ordering::Relaxed},
 };
 
-struct MeasuredAllocator;
+/// Counts calls, requested bytes, live bytes and the live peak; forwards everything to `System`.
+pub struct CountingAllocator;
+
 static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 static BYTES: AtomicUsize = AtomicUsize::new(0);
 static LIVE: AtomicUsize = AtomicUsize::new(0);
@@ -20,7 +35,8 @@ fn allocated(size: usize) {
 
 // SAFETY: every operation forwards the original pointer/layout to System. Counters do not
 // allocate, dereference pointers or change allocation results; failed allocations are ignored.
-unsafe impl GlobalAlloc for MeasuredAllocator {
+#[allow(unsafe_code)]
+unsafe impl GlobalAlloc for CountingAllocator {
     unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
         // SAFETY: the caller supplies the layout required by the allocator contract.
         let ptr = unsafe { System.alloc(layout) };
@@ -53,9 +69,8 @@ unsafe impl GlobalAlloc for MeasuredAllocator {
     }
 }
 
-#[global_allocator]
-static ALLOCATOR: MeasuredAllocator = MeasuredAllocator;
-
+/// Counters at the start of one measured section. Without `CountingAllocator` installed as
+/// the global allocator every delta is zero.
 pub struct AllocationSample {
     calls: usize,
     bytes: usize,
@@ -97,4 +112,19 @@ impl AllocationSample {
             peak_delta: peak.saturating_sub(self.live),
         }
     }
+}
+
+/// CPU time consumed by this process (all threads), in seconds.
+#[cfg(unix)]
+#[allow(unsafe_code)]
+pub fn process_cpu_seconds() -> std::io::Result<f64> {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid writable timespec for the duration of the call.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9)
 }

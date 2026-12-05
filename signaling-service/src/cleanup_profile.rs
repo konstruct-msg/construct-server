@@ -1,22 +1,13 @@
 //! Opt-in profile of one cleanup pass against a disposable loopback Redis. Run alone.
 use super::*;
 
-#[path = "../../shared/test_support/allocations.rs"]
-#[allow(dead_code)] // The other profiles that share this file read every field.
-mod allocations;
-use allocations::AllocationSample;
+use construct_measure::AllocationSample;
+
+#[global_allocator]
+static COUNTING: construct_measure::CountingAllocator = construct_measure::CountingAllocator;
 
 fn cpu() -> f64 {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid writable timespec for the duration of the call.
-    assert_eq!(
-        unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) },
-        0
-    );
-    ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
+    construct_measure::process_cpu_seconds().expect("process CPU time")
 }
 
 async fn registry() -> (CallRegistry, String) {

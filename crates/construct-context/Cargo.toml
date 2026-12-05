@@ -21,3 +21,6 @@ sqlx = { workspace = true }
 # `AuthManager::new` refuses to run without a PASETO v4.public key pair. The pair is
 # generated per test rather than committed, matching construct-auth's own fixtures.
 ed25519-compact = { version = "2.0", features = ["pem", "random"] }
+
+[lints]
+workspace = true

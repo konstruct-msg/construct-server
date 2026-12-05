@@ -102,6 +102,11 @@ fn present(name: &str) -> Option<String> {
 
 /// Reject known-bad plaintext secrets that must never be used outside explicit opt-in.
 fn reject_known_insecure_string(name: &str, value: &str) -> Result<()> {
+    refuse_known_insecure(name, value, allow_insecure_secrets())
+}
+
+/// The decision, with the opt-in passed in so a test needs no process-global env write.
+fn refuse_known_insecure(name: &str, value: &str, allow_insecure: bool) -> Result<()> {
     let t = value.trim();
     let bad = matches!(
         (name, t),
@@ -111,7 +116,7 @@ fn reject_known_insecure_string(name: &str, value: &str) -> Result<()> {
         || t == "construct-insecure-envelope-key!!"
         || t.as_bytes() == INSECURE_ENVELOPE_KEY
         || t == "change-me-in-production";
-    if bad && !allow_insecure_secrets() {
+    if bad && !allow_insecure {
         bail!(
             "{name} is set to a known insecure/default value. Generate a real secret \
              (`openssl rand -hex 32`) or set ALLOW_INSECURE_SECRETS=true for local dev only."
@@ -284,13 +289,8 @@ mod tests {
 
     #[test]
     fn rejects_known_insecure_turn_secret() {
-        // Ensure opt-in is off for this test process slice.
-        // SAFETY: single-threaded unit test; we restore nothing because other tests
-        // do not depend on ALLOW_INSECURE_SECRETS being set.
-        unsafe {
-            std::env::remove_var("ALLOW_INSECURE_SECRETS");
-        }
-        assert!(reject_known_insecure_string("TURN_SECRET", "changeme").is_err());
-        assert!(reject_known_insecure_string("TURN_SECRET", "real-random-secret").is_ok());
+        assert!(refuse_known_insecure("TURN_SECRET", "changeme", false).is_err());
+        assert!(refuse_known_insecure("TURN_SECRET", "changeme", true).is_ok());
+        assert!(refuse_known_insecure("TURN_SECRET", "real-random-secret", false).is_ok());
     }
 }

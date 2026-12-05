@@ -36,7 +36,16 @@ members = [
     "crates/construct-pow",
     "crates/construct-federation",
     "crates/construct-context",
+
+    # dev-dependency of the opt-in profiles; the one member that may contain unsafe
+    "crates/construct-measure",
 ]
+
+# Every member inherits these (`[lints] workspace = true`), checked by
+# crates/construct-measure/tests/workspace_lints.rs. Production code has no `unsafe`;
+# the compiler keeps it that way. The only exception is construct-measure (a test allocator).
+[workspace.lints.rust]
+unsafe_code = "forbid"
 
 # One version for all packages
 [workspace.package]

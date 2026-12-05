@@ -49,8 +49,11 @@ construct-server-shared = { path = "../shared" }
 construct-db = { path = "../crates/construct-db" }
 
 [dev-dependencies]
-libc = "0.2"
+construct-measure = { path = "../crates/construct-measure" }
 
 [[bin]]
 name = "signaling-service"
 path = "src/main.rs"
+
+[lints]
+workspace = true

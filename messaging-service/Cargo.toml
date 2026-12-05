@@ -55,7 +55,7 @@ x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 construct-config = { path = "../crates/construct-config", features = ["test-support"] }
 tokio-stream = { version = "0.1", features = ["net"] }
 serial_test = "3"
-libc = "0.2"
+construct-measure = { path = "../crates/construct-measure" }
 tokio = { workspace = true }
 uuid = { workspace = true }
 curve25519-dalek = { version = "4", features = ["digest", "rand_core"] }
@@ -72,3 +72,6 @@ ed25519-compact = { version = "2.0", features = ["pem", "random"] }
 # chacha20 0.10.0/0.10.1; keep the patched 0.10.2 floor for standalone builds.
 [package.metadata.cargo-machete]
 ignored = ["chacha20"]
+
+[lints]
+workspace = true

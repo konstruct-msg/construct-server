@@ -50,3 +50,6 @@ tonic-prost-build = "0.14.4"
 # tonic-prost-build is called directly by build.rs (machete 0.9.2 misses it here).
 [package.metadata.cargo-machete]
 ignored = ["prost", "prost-types", "tonic-prost", "tonic-prost-build"]
+
+[lints]
+workspace = true

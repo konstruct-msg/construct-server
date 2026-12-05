@@ -144,6 +144,7 @@ Found by an architecture lint on 2026-11-26 (vault `todo/epic-server-architectur
 - **`main.rs` is wiring.** Each gRPC service impl lives in its own module (identity, 356); a new query goes into its domain module in `construct-db`, not `lib.rs` (357). Tests sit beside the code they test.
 - **A test that reads source text names every file it reads and asserts it found something.** Moving code must turn it red, never leave it vacuously green: identity's bearer-list test finds every file with an RPC impl on disk and fails on one it does not name (356).
 - **A crate needs a second consumer or a deploy boundary.** Code with one consumer lives in that consumer (`construct-notification-service`, `construct-sentinel-service`, 358).
+- **No `unsafe`.** `[workspace.lints.rust] unsafe_code = "forbid"`, inherited by every member (`[lints] workspace = true`). The one exception is `crates/construct-measure` (counting allocator and CPU clock for the `allocation-profile` tests), which is only ever a dev-dependency. `crates/construct-measure/tests/workspace_lints.rs` checks both against `cargo metadata`. Code that needs `unsafe` or C on the input path goes into a separate process without keys (`decisions/one-node-one-process.md`).
 - **Size is a signal, not a rule.** Past ~2000 lines, split along the sections the file already has; never split to satisfy a counter.
 
 ## Build, lint, test

@@ -1,0 +1,18 @@
+[package]
+name = "construct-measure"
+description = "Counting allocator and process CPU clock for opt-in profile tests; a dev-dependency only"
+license = "AGPL-3.0-only"
+version.workspace = true
+edition.workspace = true
+publish = false
+
+# The one member that does not inherit `[workspace.lints]` (forbid): `unsafe` is denied here
+# too, and allowed only on the two items in src/lib.rs that cannot be written without it.
+[lints.rust]
+unsafe_code = "deny"
+
+[dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json.workspace = true
