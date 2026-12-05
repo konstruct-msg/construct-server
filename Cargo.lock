@@ -808,10 +808,18 @@ version = "0.20.0"
 dependencies = [
  "anyhow",
  "axum",
+ "bytes",
+ "http",
+ "http-body",
+ "once_cell",
+ "prometheus",
+ "prost",
  "socket2 0.5.10",
  "tokio",
  "tokio-stream",
  "tonic",
+ "tonic-prost",
+ "tower",
  "tracing",
 ]
 
