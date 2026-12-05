@@ -3,7 +3,6 @@ use std::sync::Arc;
 
 use futures_core::Stream;
 use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
 use tokio_stream::wrappers::ReceiverStream;
 use tonic::{Request, Response, Status};
 
@@ -13,8 +12,8 @@ use crate::envelope::{TokenRejected, dispatch_sealed_sender};
 use crate::sealed_ip::{SealedIpDecision, check_sealed_ip_limit, extract_client_ip};
 use crate::send_checks::{sentinel_sender_device, validate_payload};
 use crate::stream::{
-    STREAM_POLL_FALLBACK, SUBSCRIBE_CATCHUP_GRACE, StreamCatchupState, handle_stream_request,
-    is_valid_mailbox_cursor, poll_messages,
+    PENDING_REQUESTS, STREAM_POLL_FALLBACK, SUBSCRIBE_CATCHUP_GRACE, StreamCatchupState,
+    handle_stream_request, is_valid_mailbox_cursor, poll_messages, read_requests,
 };
 use construct_server_shared::shared::proto::services::v1::{
     self as proto, messaging_service_server::MessagingService,
@@ -63,6 +62,24 @@ fn jittered_heartbeat(base: std::time::Duration) -> std::time::Duration {
     std::time::Duration::from_millis(rand::rng().random_range(ms * 2 / 3..=ms * 4 / 3))
 }
 
+/// Whether a failed read of the client's side is an ordinary goodbye (backgrounding, keepalive
+/// timeout, client restart) rather than something to look at.
+///
+/// `ResourceExhausted` is never ordinary: it is h2's own abuse guard ending the connection, as
+/// GOAWAY ENHANCE_YOUR_CALM did to 128 streams at a time on stand 380 (vault 386). Its message
+/// starts "h2 protocol error", so the substring test alone filed it as normal and kept it out of
+/// sight.
+fn disconnect_is_normal(code: tonic::Code, message: &str) -> bool {
+    if code == tonic::Code::ResourceExhausted {
+        return false;
+    }
+    message.contains("h2 protocol")
+        || message.contains("connection closed")
+        || message.contains("broken pipe")
+        || message.contains("reset by peer")
+        || code == tonic::Code::Cancelled
+}
+
 async fn send_initial_heartbeat_ack(
     tx: &mpsc::Sender<Result<proto::MessageStreamResponse, Status>>,
     stream_conn_id: uuid::Uuid,
@@ -95,7 +112,7 @@ impl MessagingService for MessagingGrpcService {
         // mid-stream is impossible without a new RPC.
         let client_ip = extract_client_ip(request.metadata());
 
-        let mut in_stream = request.into_inner();
+        let in_stream = request.into_inner();
         let context = self.context.clone();
 
         let channel_capacity = 128;
@@ -191,6 +208,11 @@ impl MessagingService for MessagingGrpcService {
             construct_metrics::GRPC_STREAMS_ACTIVE.inc();
             construct_metrics::GRPC_STREAMS_OPENED_TOTAL.inc();
 
+            // The client's frames are read beside this loop, never only when it is free
+            // (`stream::read_requests`): a loop waiting on Redis must not leave them in h2.
+            let (requests_tx, mut requests) = mpsc::channel(PENDING_REQUESTS);
+            let reader = tokio::spawn(read_requests(in_stream, requests_tx));
+
             let close_reason = 'stream: loop {
                 // Lazy inbox wakeup: arm as soon as user_id becomes known.
                 // Catch-up poll still waits for Subscribe or grace (not here).
@@ -206,7 +228,7 @@ impl MessagingService for MessagingGrpcService {
 
                 tokio::select! {
                     // Handle incoming requests from client — also catches None (graceful close)
-                    result = in_stream.next() => {
+                    result = requests.recv() => {
                         match result {
                             Some(Ok(req)) => {
                                 if let Err(e) = handle_stream_request(
@@ -232,12 +254,7 @@ impl MessagingService for MessagingGrpcService {
                             Some(Err(e)) => {
                                 // Classify the disconnect so we know what's normal vs unexpected
                                 let msg = e.message();
-                                if msg.contains("h2 protocol")
-                                    || msg.contains("connection closed")
-                                    || msg.contains("broken pipe")
-                                    || msg.contains("reset by peer")
-                                    || e.code() == tonic::Code::Cancelled
-                                {
+                                if disconnect_is_normal(e.code(), msg) {
                                     // Normal: iOS backgrounding / keepalive timeout / client restart
                                     tracing::info!(
                                         code = ?e.code(),
@@ -251,6 +268,10 @@ impl MessagingService for MessagingGrpcService {
                                         error = %e,
                                         "MessageStream: unexpected stream error"
                                     );
+                                    if e.code() == tonic::Code::ResourceExhausted {
+                                        // `read_requests` refused the client; it should hear why.
+                                        let _ = tx.try_send(Err(e));
+                                    }
                                     break 'stream "stream_error";
                                 }
                             }
@@ -338,6 +359,7 @@ impl MessagingService for MessagingGrpcService {
                 }
             };
 
+            reader.abort();
             construct_metrics::GRPC_STREAMS_ACTIVE.dec();
             construct_metrics::GRPC_STREAMS_CLOSED_TOTAL
                 .with_label_values(&[close_reason])
@@ -1223,6 +1245,30 @@ async fn extract_authed_user_id(
 
 #[cfg(test)]
 mod tests {
+    /// The two messages seen on stand 380 (vault 386) and the ordinary goodbyes.
+    #[test]
+    fn h2_abuse_guard_is_not_a_normal_disconnect() {
+        use super::disconnect_is_normal;
+        use tonic::Code;
+        assert!(!disconnect_is_normal(
+            Code::ResourceExhausted,
+            "h2 protocol error: error reading a body from connection"
+        ));
+        assert!(disconnect_is_normal(
+            Code::Cancelled,
+            "operation was canceled"
+        ));
+        assert!(disconnect_is_normal(
+            Code::Unknown,
+            "h2 protocol error: stream no longer needed"
+        ));
+        assert!(disconnect_is_normal(
+            Code::Unavailable,
+            "connection reset by peer"
+        ));
+        assert!(!disconnect_is_normal(Code::Internal, "decode error"));
+    }
+
     #[test]
     fn heartbeat_waits_vary_and_stay_inside_two_thirds_to_four_thirds() {
         let base = std::time::Duration::from_secs(30);

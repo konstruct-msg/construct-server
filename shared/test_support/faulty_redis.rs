@@ -5,9 +5,15 @@ use tokio::sync::Mutex;
 /// A TCP forwarder to the test Redis that answers `-ERR` to any command naming the armed key
 /// fragment and forwards everything else. Isolates one read from others on the same connection,
 /// which `CuttableRedis` cannot. Commands on a connection here are one at a time.
+///
+/// It can also stall: hold every command until `recover`, then pass them on, as a Redis that is
+/// swapping or blocked does. The client sees its response timeouts, and every command still gets
+/// its answer in order — dropping commands instead would shift a multiplexed client's replies
+/// onto the wrong requests for good, which no real Redis does.
 pub(crate) struct FaultyRedis {
     pub(crate) url: String,
     armed: tokio::sync::watch::Sender<Option<Vec<u8>>>,
+    stalled: tokio::sync::watch::Sender<bool>,
 }
 
 impl FaultyRedis {
@@ -22,10 +28,12 @@ impl FaultyRedis {
             .expect("bind a local port");
         let url = format!("redis://{}", listener.local_addr().expect("local addr"));
         let (armed, armed_rx) = tokio::sync::watch::channel(None::<Vec<u8>>);
+        let (stalled, stalled_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
             while let Ok((inbound, _)) = listener.accept().await {
                 let target = target.clone();
                 let armed_rx = armed_rx.clone();
+                let mut stalled_rx = stalled_rx.clone();
                 tokio::spawn(async move {
                     let Ok(outbound) = tokio::net::TcpStream::connect(&target).await else {
                         return;
@@ -53,6 +61,9 @@ impl FaultyRedis {
                                 .windows(needle.len())
                                 .any(|w| w == needle.as_slice())
                         });
+                        if stalled_rx.wait_for(|stalled| !*stalled).await.is_err() {
+                            return;
+                        }
                         let sent = if hit {
                             client_write
                                 .lock()
@@ -69,7 +80,16 @@ impl FaultyRedis {
                 });
             }
         });
-        Self { url, armed }
+        Self {
+            url,
+            armed,
+            stalled,
+        }
+    }
+
+    #[allow(dead_code)] // not every service that uses it stalls it
+    pub(crate) fn stall_everything(&self) {
+        let _ = self.stalled.send(true);
     }
 
     pub(crate) fn fail_commands_naming(&self, fragment: &str) {
@@ -79,5 +99,6 @@ impl FaultyRedis {
     #[allow(dead_code)] // not every service that fails it brings it back
     pub(crate) fn recover(&self) {
         let _ = self.armed.send(None);
+        let _ = self.stalled.send(false);
     }
 }
