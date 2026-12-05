@@ -11,3 +11,6 @@ description = "Prometheus metrics for Construct server"
 anyhow = { workspace = true }
 once_cell = { workspace = true }
 prometheus = { workspace = true }
+
+[lints]
+workspace = true

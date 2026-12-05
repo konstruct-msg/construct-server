@@ -12,9 +12,10 @@ use construct_config::{Config, QueueConfig, SecretNeeds};
 use construct_message::MessageEnvelope;
 use construct_queue::{MailboxCursor, MessageDedupKey, MessageQueue};
 
-#[path = "../../shared/test_support/allocations.rs"]
-mod allocations;
-use allocations::{AllocationDelta, AllocationSample};
+use construct_measure::{AllocationDelta, AllocationSample, CountingAllocator};
+
+#[global_allocator]
+static COUNTING: CountingAllocator = CountingAllocator;
 
 struct Sample {
     started: Instant,

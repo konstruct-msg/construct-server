@@ -8,10 +8,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-#[path = "../../../shared/test_support/allocations.rs"]
-#[allow(dead_code)] // `peak`/`live` are read by the other profiles that share this file.
-mod allocations;
-use allocations::AllocationSample;
+use construct_measure::AllocationSample;
+
+#[global_allocator]
+static COUNTING: construct_measure::CountingAllocator = construct_measure::CountingAllocator;
 
 const COUNT: usize = 50; // STREAM_MAILBOX_PAGE
 const PER_SOURCE: usize = 2 * COUNT; // read_mailbox_messages oversamples each source
@@ -255,18 +255,7 @@ fn profile_mailbox_merge() {
 async fn profile_mailbox_read_path() {
     let url = std::env::var("PROFILE_REDIS_URL").expect("PROFILE_REDIS_URL");
     assert!(url.starts_with("redis://127.0.0.1:"), "loopback only");
-    let cpu = || {
-        let mut ts = libc::timespec {
-            tv_sec: 0,
-            tv_nsec: 0,
-        };
-        // SAFETY: ts is a valid writable timespec for the duration of the call.
-        assert_eq!(
-            unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) },
-            0
-        );
-        ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9
-    };
+    let cpu = || construct_measure::process_cpu_seconds().expect("process CPU time");
     let mut queue = MessageQueue::new(construct_config::QueueConfig {
         redis_url: &url,
         ..super::tests::test_queue_config()

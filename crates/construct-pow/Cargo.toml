@@ -9,3 +9,6 @@ argon2 = { version = "0.5", features = ["password-hash"] }
 hex = { workspace = true }
 tracing = { workspace = true }
 rand = "0.10"
+
+[lints]
+workspace = true

@@ -25,3 +25,6 @@ tracing = "0.1"
 uuid    = { version = "1.11", features = ["v4"] }
 
 ed25519-dalek = { version = "2.1", features = ["pkcs8"] }
+
+[lints]
+workspace = true

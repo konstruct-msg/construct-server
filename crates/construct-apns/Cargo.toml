@@ -27,3 +27,6 @@ thiserror        = { workspace = true }
 # chacha20 0.10.0/0.10.1; keep the patched 0.10.2 floor for standalone builds.
 [package.metadata.cargo-machete]
 ignored = ["chacha20"]
+
+[lints]
+workspace = true

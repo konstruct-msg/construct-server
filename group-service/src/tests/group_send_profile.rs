@@ -13,19 +13,14 @@ use std::{sync::Arc, time::Instant};
 use tonic::{Request, metadata::MetadataMap};
 use uuid::Uuid;
 
-#[path = "../../../shared/test_support/allocations.rs"]
-pub(super) mod allocations;
+pub(super) mod allocations {
+    pub use construct_measure::AllocationSample;
+    #[global_allocator]
+    static COUNTING: construct_measure::CountingAllocator = construct_measure::CountingAllocator;
+}
 
 pub(super) fn process_cpu_seconds() -> Result<f64> {
-    let mut ts = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: ts is a valid writable timespec for the duration of the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut ts) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("read process CPU time");
-    }
-    Ok(ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9)
+    construct_measure::process_cpu_seconds().context("read process CPU time")
 }
 
 fn request(

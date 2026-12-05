@@ -5,8 +5,11 @@ use crate::core::prekeys::active_prekey_counts;
 use anyhow::{Context, ensure};
 use std::{future::Future, time::Instant};
 
-#[path = "../../../../../shared/test_support/allocations.rs"]
-mod allocations;
+mod allocations {
+    pub use construct_measure::{AllocationDelta, AllocationSample};
+    #[global_allocator]
+    static COUNTING: construct_measure::CountingAllocator = construct_measure::CountingAllocator;
+}
 #[path = "../../../../../shared/test_support/postgres.rs"]
 mod postgres;
 
@@ -20,15 +23,7 @@ struct Measurements {
 }
 
 fn cpu_seconds() -> Result<f64> {
-    let mut time = libc::timespec {
-        tv_sec: 0,
-        tv_nsec: 0,
-    };
-    // SAFETY: time is a writable timespec for the duration of the call.
-    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &mut time) } != 0 {
-        return Err(std::io::Error::last_os_error()).context("read process CPU time");
-    }
-    Ok(time.tv_sec as f64 + time.tv_nsec as f64 * 1e-9)
+    construct_measure::process_cpu_seconds().context("read process CPU time")
 }
 
 impl Measurements {

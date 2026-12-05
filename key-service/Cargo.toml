@@ -10,7 +10,7 @@ license = "AGPL-3.0-only"
 allocation-profile = []
 
 [dev-dependencies]
-libc = "0.2"
+construct-measure = { path = "../crates/construct-measure" }
 
 [dependencies]
 # Core runtime
@@ -58,3 +58,6 @@ construct-redis = { path = "../crates/construct-redis" }
 [[bin]]
 name = "key-service"
 path = "src/main.rs"
+
+[lints]
+workspace = true

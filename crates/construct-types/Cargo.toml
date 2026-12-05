@@ -12,3 +12,6 @@ uuid = { workspace = true }
 # Hashing (RouteId computation)
 sha2 = "0.11"
 hex = { workspace = true }
+
+[lints]
+workspace = true
