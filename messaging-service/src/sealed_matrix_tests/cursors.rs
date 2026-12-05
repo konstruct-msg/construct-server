@@ -639,7 +639,7 @@ async fn a_message_whose_wakeup_is_lost_arrives_by_the_fallback_poll() {
         .unwrap();
     let mut stand = RpcStand::start(&h).await;
     let (commands, mut stream) = open_stream(&mut stand, &token, Some("0-0".into())).await;
-    // The empty catch-up and the synthetic wakeup after SUBSCRIBE (`spawn_inbox_wakeup`) come
+    // The empty catch-up and the synthetic wakeup after SUBSCRIBE (`wakeups::WakeupHub`, `Confirmed`) come
     // and go first, so only the fallback poll can find what is written next.
     tokio::time::sleep(Duration::from_millis(700)).await;
 

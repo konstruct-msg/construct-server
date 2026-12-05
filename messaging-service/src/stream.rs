@@ -1,7 +1,6 @@
 use std::sync::Arc;
 
 use tokio::sync::mpsc;
-use tokio_stream::StreamExt;
 use tonic::Status;
 
 use crate::context::MessagingServiceContext;
@@ -575,141 +574,6 @@ fn compare_stream_ids(a: &str, b: &str) -> std::cmp::Ordering {
     }
 }
 
-/// Spawns a background task that ends with the gRPC stream it serves. Automatically
-/// reconnects on Redis connection loss so the fallback 5s poll is never triggered in
-/// normal operation.
-///
-/// **It must notice the stream closing on its own.** Until 2026-10-03 it noticed only by
-/// failing to forward a wakeup, which needs a publish on the user's channel after the
-/// stream had gone. A client that reconnected without receiving a message left its
-/// pub/sub connection open: one per reconnect, for the life of the process. Production
-/// messaging reached 1006 such connections in 34 hours (661 on one channel), hit its
-/// 1024-descriptor limit and failed every send with "Too many open files". Every wait
-/// in this task — on a message, on a connect, on a retry delay — now also waits on
-/// [`mpsc::Sender::closed`].
-///
-/// **Race-condition protection**: sends a synthetic wakeup signal immediately after
-/// each successful SUBSCRIBE. This triggers an extra `poll_messages` call that catches
-/// any messages that were XADD'd to the stream between stream-open and subscribe
-/// completion (~50 ms window), preventing up to 5 s delivery delay on reconnect.
-///
-/// Callers must gate wakeup-driven polls until initial catch-up has applied
-/// `since_cursor` (or subscribe grace has elapsed); otherwise a synthetic wakeup
-/// would XREAD from `"0"` and re-deliver the offline window.
-pub(crate) fn spawn_inbox_wakeup(
-    redis_url: String,
-    user_id: uuid::Uuid,
-    device_id: Option<String>,
-    tx: mpsc::Sender<()>,
-) {
-    tokio::spawn(async move {
-        let channel = construct_queue::wakeup_channel(&user_id.to_string());
-        // Subscribing is what makes this device live for the push decision; nothing is published
-        // there, so a message still wakes the stream once.
-        let live_channel = device_id
-            .filter(|d| !d.is_empty())
-            .map(|d| construct_queue::live_channel(&user_id.to_string(), &d));
-        let client = match redis::Client::open(redis_url.as_str()) {
-            Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "inbox_wakeup: failed to create Redis client");
-                return;
-            }
-        };
-
-        // Reconnect loop: on any connection/subscribe failure, wait briefly and retry.
-        // Exits when the gRPC stream closes (receiver dropped), whatever it is waiting on.
-        loop {
-            let connected = tokio::select! {
-                p = client.get_async_pubsub() => p,
-                _ = tx.closed() => return,
-            };
-            let mut pubsub = match connected {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!(error = %e, channel = %channel, "inbox_wakeup: pub/sub connect failed, retrying in 2s");
-                    if !retry_delay(&tx).await {
-                        return;
-                    }
-                    continue;
-                }
-            };
-            // Wakeups first: a device counts as live only once it hears them.
-            let subscribe = async {
-                pubsub.subscribe(&channel).await?;
-                match &live_channel {
-                    Some(live) => pubsub.subscribe(live).await,
-                    None => Ok(()),
-                }
-            };
-            let subscribed = tokio::select! {
-                r = subscribe => r,
-                _ = tx.closed() => return,
-            };
-            if let Err(e) = subscribed {
-                tracing::warn!(error = %e, channel = %channel, "inbox_wakeup: subscribe failed, retrying in 2s");
-                if !retry_delay(&tx).await {
-                    return;
-                }
-                continue;
-            }
-            tracing::debug!(channel = %channel, "inbox_wakeup: subscribed");
-
-            // Synthetic wakeup immediately after subscribe: polls for any messages
-            // that were dispatched during the TCP-connect + SUBSCRIBE window (~50 ms).
-            // Without this, those messages would wait for the next fallback poll (`STREAM_POLL_FALLBACK`).
-            if tx.send(()).await.is_err() {
-                return; // stream closed
-            }
-
-            match forward_wakeups(pubsub.into_on_message(), &tx).await {
-                WakeupEnd::StreamClosed => return,
-                WakeupEnd::ConnectionLost => {
-                    tracing::debug!(channel = %channel, "inbox_wakeup: connection lost, reconnecting");
-                }
-            }
-        }
-    });
-}
-
-/// Why [`forward_wakeups`] returned.
-#[derive(Debug, PartialEq, Eq)]
-enum WakeupEnd {
-    /// The gRPC stream is gone: the task ends, and its pub/sub connection with it.
-    StreamClosed,
-    /// The pub/sub connection dropped while the stream is alive: reconnect.
-    ConnectionLost,
-}
-
-/// Forwards each pub/sub message as a wakeup until the stream closes or the
-/// connection drops — whichever comes first, with no message needed to notice either.
-async fn forward_wakeups<S>(mut messages: S, tx: &mpsc::Sender<()>) -> WakeupEnd
-where
-    S: tokio_stream::Stream + Unpin,
-{
-    loop {
-        tokio::select! {
-            msg = messages.next() => match msg {
-                Some(_) => {
-                    if tx.send(()).await.is_err() {
-                        return WakeupEnd::StreamClosed;
-                    }
-                }
-                None => return WakeupEnd::ConnectionLost,
-            },
-            _ = tx.closed() => return WakeupEnd::StreamClosed,
-        }
-    }
-}
-
-/// The 2 s pause before a reconnect attempt. False when the stream closed during it.
-async fn retry_delay(tx: &mpsc::Sender<()>) -> bool {
-    tokio::select! {
-        _ = tokio::time::sleep(tokio::time::Duration::from_secs(2)) => true,
-        _ = tx.closed() => false,
-    }
-}
-
 /// One mailbox page on the stream. `read_mailbox_messages` reads each source
 /// twice this deep, so a sibling backlog of that depth fills the user read and
 /// ends the page before this device's later entries.
@@ -966,45 +830,6 @@ pub(crate) async fn poll_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// The leak of 2026-10-03: a stream that closes while its user's channel is quiet
-    /// must release the subscription at once, not at the next publish. Mutation: drop
-    /// the `tx.closed()` arm — the forwarder waits on a message that never comes and
-    /// the timeout fires.
-    #[tokio::test]
-    async fn wakeup_forwarder_ends_when_the_stream_closes_on_a_quiet_channel() {
-        let (tx, rx) = mpsc::channel::<()>(4);
-        let quiet = tokio_stream::pending::<()>();
-        let forwarder = tokio::spawn(async move { forward_wakeups(quiet, &tx).await });
-        drop(rx);
-        let end = tokio::time::timeout(std::time::Duration::from_secs(1), forwarder)
-            .await
-            .expect("forwarder must notice the closed stream without a message")
-            .unwrap();
-        assert_eq!(end, WakeupEnd::StreamClosed);
-    }
-
-    /// Messages are forwarded while the stream lives, and a dropped connection is
-    /// reported as such so the task reconnects rather than ending.
-    #[tokio::test]
-    async fn wakeup_forwarder_forwards_then_reports_a_lost_connection() {
-        let (tx, mut rx) = mpsc::channel::<()>(4);
-        let end = forward_wakeups(tokio_stream::iter([(), ()]), &tx).await;
-        assert_eq!(end, WakeupEnd::ConnectionLost);
-        assert_eq!(rx.recv().await, Some(()));
-        assert_eq!(rx.recv().await, Some(()));
-    }
-
-    /// A reconnect pause ends early, and says so, when the stream closes during it.
-    #[tokio::test]
-    async fn retry_delay_ends_when_the_stream_closes() {
-        let (tx, rx) = mpsc::channel::<()>(1);
-        drop(rx);
-        let r = tokio::time::timeout(std::time::Duration::from_millis(500), retry_delay(&tx))
-            .await
-            .expect("the pause must not outlive the stream");
-        assert!(!r);
-    }
 
     /// Exclusive XREAD-style filter: entries with id strictly greater than `since`.
     /// When `since` is `None`, Redis uses start id `"0"` and returns the whole stream.

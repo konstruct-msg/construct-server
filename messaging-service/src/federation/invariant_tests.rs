@@ -59,6 +59,7 @@ impl Harness {
             "test checks the legacy user mailbox"
         );
         let auth_manager = Arc::new(AuthManager::new(&config).unwrap());
+        let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
         let ctx = Arc::new(MessagingServiceContext {
             db_pool: Arc::new(pool),
             queue: Arc::new(Mutex::new(queue)),
@@ -70,6 +71,7 @@ impl Harness {
             redis_conn: construct_redis::connect_manager(&redis_url).await.unwrap(),
             token_issuer_key: None,
             token_enc_static_secret: None,
+            wakeups,
         });
         Self {
             ctx,

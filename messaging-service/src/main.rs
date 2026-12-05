@@ -16,6 +16,7 @@ mod spent_tag;
 mod stream;
 mod token_redeem;
 mod trust;
+mod wakeups;
 
 #[cfg(test)]
 mod own_copy_limit_tests;
@@ -215,6 +216,7 @@ async fn main() -> Result<()> {
     }
 
     // Create service context
+    let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
     let context = Arc::new(MessagingServiceContext {
         db_pool,
         queue,
@@ -226,6 +228,7 @@ async fn main() -> Result<()> {
         redis_conn,
         token_issuer_key,
         token_enc_static_secret,
+        wakeups,
     });
 
     // handlers module is local (messaging-service/src/handlers.rs)

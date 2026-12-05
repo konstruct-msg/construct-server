@@ -289,6 +289,17 @@ pub static GRPC_STREAMS_ACTIVE: Lazy<IntGauge> = Lazy::new(|| {
     .expect("Failed to register GRPC_STREAMS_ACTIVE metric")
 });
 
+/// 1 while messaging's one pub/sub connection (`wakeups.rs`) is subscribed, 0 while it is
+/// connecting. Every MessageStream's wakeup and presence ride on it; while it is 0, streams fall
+/// back to polling and every device counts as offline for push. Read by `WakeupHubDisconnected`.
+pub static MSG_WAKEUP_HUB_CONNECTED: Lazy<IntGauge> = Lazy::new(|| {
+    register_int_gauge!(
+        "construct_msg_wakeup_hub_connected",
+        "1 while the process's pub/sub connection for stream wakeups and presence is subscribed"
+    )
+    .expect("Failed to register MSG_WAKEUP_HUB_CONNECTED metric")
+});
+
 /// Message streams opened. Together with the gauge above this is churn: a high
 /// open rate against a flat active count means clients are reconnecting in a
 /// loop, which has cost real incidents here (signalling slowed by MessageStream
@@ -856,6 +867,7 @@ pub fn init_registry() {
     Lazy::force(&OTPK_CONSUMED_TOTAL);
     Lazy::force(&GRPC_STREAMS_ACTIVE);
     Lazy::force(&GRPC_STREAMS_OPENED_TOTAL);
+    Lazy::force(&MSG_WAKEUP_HUB_CONNECTED);
 
     // Families only — no children until a label set is produced.
     Lazy::force(&LEGACY_EDIT_USAGE_TOTAL);
