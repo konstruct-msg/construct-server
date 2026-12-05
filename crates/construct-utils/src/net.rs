@@ -98,10 +98,13 @@ pub async fn mptcp_incoming(addr: &str) -> Result<tokio_stream::wrappers::TcpLis
 ///   without extra RTTs for window updates.
 /// - `tcp_keepalive` sets the idle time to 30s on listeners created by tonic.
 ///   With `serve_with_incoming*`, the caller's listener controls TCP socket options.
+/// - [`PanicGuardLayer`](crate::panic_guard::PanicGuardLayer) is the outermost layer: a handler
+///   panic answers `INTERNAL`, is logged and counted, instead of a `CANCELLED` call or a stream
+///   that ends as if finished.
 pub fn grpc_server(
     keepalive_interval_secs: u64,
     keepalive_timeout_secs: u64,
-) -> tonic::transport::Server {
+) -> tonic::transport::Server<GrpcLayers> {
     tonic::transport::Server::builder()
         .http2_keepalive_interval(Some(std::time::Duration::from_secs(
             keepalive_interval_secs,
@@ -117,7 +120,12 @@ pub fn grpc_server(
         // h2's default is 16 MiB of headers per request, decoded before any handler runs.
         // gRPC metadata here is a bearer token and a few ids.
         .http2_max_header_list_size(Some(MAX_HEADER_LIST_BYTES))
+        .layer(crate::panic_guard::PanicGuardLayer)
 }
+
+/// The layers every server built by [`grpc_server`] carries.
+pub type GrpcLayers =
+    tower::layer::util::Stack<crate::panic_guard::PanicGuardLayer, tower::layer::util::Identity>;
 
 /// Streams one HTTP/2 connection may have open at once.
 pub const MAX_CONCURRENT_STREAMS: u32 = 128;

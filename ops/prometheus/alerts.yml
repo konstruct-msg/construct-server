@@ -311,6 +311,23 @@ groups:
             port it actually serves /metrics on. PORT for most services, METRICS_PORT
             for group and signalling.
 
+      # A handler panic stays inside its request (crates/construct-utils/tests/
+      # handler_panic_isolation.rs) and answers INTERNAL, so nothing else breaks and no
+      # client reports it. This counter is the only place it shows; the log line next to
+      # it carries the RPC path and the panic message.
+      - alert: GrpcHandlerPanicked
+        expr: increase(construct_grpc_handler_panics_total[15m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }}: a gRPC handler panicked ({{ $labels.phase }})"
+          description: >
+            A bug in {{ $labels.job }} panicked while serving a request; the client got
+            INTERNAL. `docker logs construct-{{ $labels.job }}-1 | grep "handler panicked"`
+            names the RPC path and the message; the default panic hook printed the source
+            location just above it. phase=stream means a MessageStream (or another server
+            stream) was cut off mid-life and the device will reconnect.
+
   # ── Call relays ──────────────────────────────────────────────────────────────
   #
   # Since construct-ios #240 every call is relay-only: no relay, no call. The
