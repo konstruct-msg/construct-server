@@ -89,6 +89,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - run: bash scripts/test-smoke-harness.sh
+      - run: sh scripts/check-redis-eviction.sh
       - run: bash scripts/test-wait-for-command.sh
       - run: GIT_DIR=.git GIT_WORK_TREE="$PWD" bash scripts/test-mutate-package.sh
 
