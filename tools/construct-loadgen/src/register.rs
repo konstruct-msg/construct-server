@@ -34,7 +34,7 @@ pub async fn accounts(
     Ok(accounts)
 }
 
-async fn one(channel: Channel) -> Result<Account> {
+pub async fn one(channel: Channel) -> Result<Account> {
     let mut auth = AuthServiceClient::new(channel);
     let challenge = auth
         .get_pow_challenge(GetPowChallengeRequest::default())

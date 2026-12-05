@@ -105,7 +105,7 @@ pub async fn run_step(
 
 /// A sealed send as the server routes it: a random delivery tag, the recipient account, and
 /// opaque payload bytes. Nothing in it is checked cryptographically by the server.
-fn sealed_request(
+pub fn sealed_request(
     recipient_user_id: String,
     header: Header,
     payload_len: usize,

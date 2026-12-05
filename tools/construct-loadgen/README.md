@@ -53,6 +53,54 @@ tools/construct-loadgen/target/release/construct-loadgen \
 | `--payload` | 1024 | bytes of `encrypted_payload`, with the 22-byte header |
 | `--max-in-flight` | 2000 | past it, the generator itself is the limit: `generator_saturated` counts the sends it skipped |
 
+## Storm mode: cheap requests under a registration storm
+
+`--mode storm` answers whether the most expensive request a stranger can make delays everyone
+else's cheap ones. That request is `RegisterDevice`: one Argon2id over 32 MiB on the server,
+at any PoW difficulty. The question matters most in one process per node (vault 384). A run has
+three phases:
+
+1. `--baseline-secs`: probes only.
+2. `--storm-secs`: probes, and `--register-concurrency` workers registering back to back.
+3. `--after-secs`: probes only, to see the node recover.
+
+The probes run on their own connection, `--probe-rate` times a second each:
+- `GetPowChallenge`, served by identity, the process the storm loads;
+- a sealed send, served by messaging.
+
+`--max-probe-p99-increase-ms N` fails the run when the storm raises a probe's p99 over the same
+run's baseline by more than N. The limit is an increase, not an absolute value, so the
+generator's network RTT cancels out.
+
+The client solves the same Argon2 the server checks, so a one-core generator cannot load a
+two-core node. Split the run over two machines, started together with `--start-at <unix time>`:
+- the storm comes from a machine with cores (`--register-concurrency 32`);
+- the probes come from a quiet machine with a clean path (`--register-concurrency 0`).
+
+```sh
+T=$(( $(date +%s) + 50 ))
+# probing machine
+construct-loadgen --mode storm --target https://<stand>:443 --authority <stand> \
+  --channels 1 --register-concurrency 0 --start-at $T --max-probe-p99-increase-ms 50
+# storming machine
+construct-loadgen --mode storm --target https://<stand>:443 --authority <stand> \
+  --channels 4 --register-concurrency 32 --start-at $T
+```
+
+| Option | Default | Meaning |
+|---|---|---|
+| `--mode` | `steps` | `storm` for this mode |
+| `--baseline-secs`, `--storm-secs`, `--after-secs` | 30, 60, 20 | phase lengths |
+| `--probe-rate` | 10 | probes per second, of each kind |
+| `--start-at` | now | unix time the baseline begins, to align two generators |
+| `--max-probe-p99-increase-ms` | none | the gate; exit status 1 past it |
+
+Result on the 2-vCPU stand, before `construct-node` (2026-12-05, two runs; the probing machine
+has a ~90 ms RTT):
+- identity at 160 % CPU of 200 %, 22 registrations per second;
+- the storm raised `GetPowChallenge` p99 by 34 and 25 ms, and the sealed send's p99 by 11 and
+  −6 ms.
+
 ## What it does not measure yet
 
 Identified sends (22 % of production sends), groups, media, calls, several devices per account,
