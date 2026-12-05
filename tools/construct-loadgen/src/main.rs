@@ -44,6 +44,7 @@ mod args;
 mod register;
 mod report;
 mod send;
+mod storm;
 mod stream;
 
 use anyhow::{Context, Result};
@@ -67,6 +68,9 @@ async fn main() -> Result<()> {
     let args = args::Args::parse()?;
     let channels = connect(&args, args.channels).await?;
     eprintln!("loadgen: {} channel(s) to {}", channels.len(), args.target);
+    if args.mode == args::Mode::Storm {
+        return storm_mode(&args, &channels).await;
+    }
 
     let started = std::time::Instant::now();
     let accounts = register::accounts(&channels, args.users, args.register_concurrency).await?;
@@ -109,6 +113,34 @@ async fn main() -> Result<()> {
     match &args.out {
         Some(path) => std::fs::write(path, json).with_context(|| format!("write {path}"))?,
         None => println!("{json}"),
+    }
+    Ok(())
+}
+
+async fn storm_mode(args: &args::Args, channels: &[Channel]) -> Result<()> {
+    // The sealed-send probe needs a recipient account; it holds no stream, so each probe is
+    // one mailbox write.
+    let recipient = register::one(channels[0].clone())
+        .await
+        .context("register the probe recipient")?;
+    let probe_channel = connect(args, 1).await?.remove(0);
+    let result = storm::run(probe_channel, channels, &recipient, args).await;
+    eprint!("{}", storm::lines(&result));
+    let json = serde_json::to_string_pretty(&serde_json::json!({
+        "mode": "storm",
+        "target": args.target,
+        "register_concurrency": args.register_concurrency,
+        "probe_rate": args.probe_rate,
+        "max_probe_p99_increase_ms": args.max_p99_increase_ms,
+        "phases": result,
+    }))?;
+    match &args.out {
+        Some(path) => std::fs::write(path, json).with_context(|| format!("write {path}"))?,
+        None => println!("{json}"),
+    }
+    if let Some(limit) = args.max_p99_increase_ms {
+        storm::check(&result, limit)?;
+        eprintln!("loadgen: the storm raised no probe p99 by more than {limit} ms");
     }
     Ok(())
 }

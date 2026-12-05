@@ -2,7 +2,16 @@
 
 use anyhow::{Context, Result, bail};
 
+#[derive(PartialEq)]
+pub enum Mode {
+    /// Rate steps of sealed sends to accounts with open streams.
+    Steps,
+    /// Cheap-RPC probes before, during and after a registration storm (`storm.rs`).
+    Storm,
+}
+
 pub struct Args {
+    pub mode: Mode,
     /// Where to connect, e.g. `https://127.0.0.1:443`.
     pub target: String,
     /// TLS name and `:authority` Caddy routes on, e.g. `relay.localhost`.
@@ -26,11 +35,23 @@ pub struct Args {
     /// Sends in flight at once; past it the generator itself is the bottleneck and says so.
     pub max_in_flight: usize,
     pub out: Option<String>,
+    /// Storm mode: phase lengths, probe rate, and how much the storm may raise a probe's p99
+    /// over the same run's baseline before the run fails (an increase, so the generator's
+    /// network RTT cancels out).
+    pub baseline_secs: u64,
+    pub storm_secs: u64,
+    pub after_secs: u64,
+    pub probe_rate: f64,
+    pub max_p99_increase_ms: Option<f64>,
+    /// Storm mode: unix time to begin the baseline, so generators on two machines share phases
+    /// (one storming with `--register-concurrency N`, one probing with `0`).
+    pub start_at: Option<u64>,
 }
 
 impl Args {
     pub fn parse() -> Result<Self> {
         let mut args = Args {
+            mode: Mode::Steps,
             target: "https://127.0.0.1:443".into(),
             authority: "relay.localhost".into(),
             ca: None,
@@ -44,6 +65,12 @@ impl Args {
             payload: 1024,
             max_in_flight: 2000,
             out: None,
+            baseline_secs: 30,
+            storm_secs: 60,
+            after_secs: 20,
+            probe_rate: 10.0,
+            max_p99_increase_ms: None,
+            start_at: None,
         };
         let raw: Vec<String> = std::env::args().skip(1).collect();
         for pair in raw.chunks(2) {
@@ -62,7 +89,7 @@ impl Args {
                 "--users" => args.users = number()?,
                 "--channels" => args.channels = number()?.max(1),
                 "--streams-per-channel" => args.streams_per_channel = number()?.clamp(1, 200),
-                "--register-concurrency" => args.register_concurrency = number()?.max(1),
+                "--register-concurrency" => args.register_concurrency = number()?,
                 "--rates" => {
                     args.rates = value
                         .split(',')
@@ -74,10 +101,34 @@ impl Args {
                 "--payload" => args.payload = number()?.max(crate::send::HEADER_LEN),
                 "--max-in-flight" => args.max_in_flight = number()?.max(1),
                 "--out" => args.out = Some(value.clone()),
+                "--mode" => {
+                    args.mode = match value.as_str() {
+                        "steps" => Mode::Steps,
+                        "storm" => Mode::Storm,
+                        other => bail!("--mode {other}: steps or storm"),
+                    }
+                }
+                "--baseline-secs" => args.baseline_secs = number()? as u64,
+                "--storm-secs" => args.storm_secs = number()? as u64,
+                "--after-secs" => args.after_secs = number()? as u64,
+                "--probe-rate" => {
+                    args.probe_rate = value.parse().with_context(|| format!("{key} {value}"))?
+                }
+                "--start-at" => args.start_at = Some(number()? as u64),
+                "--max-probe-p99-increase-ms" => {
+                    args.max_p99_increase_ms =
+                        Some(value.parse().with_context(|| format!("{key} {value}"))?)
+                }
                 other => bail!("unknown option {other}"),
             }
         }
-        if args.users < 2 {
+        if args.register_concurrency == 0 && args.mode == Mode::Steps {
+            bail!("--register-concurrency 0 is only for --mode storm (a probing-only generator)");
+        }
+        if args.probe_rate.is_nan() || args.probe_rate <= 0.0 {
+            bail!("--probe-rate must be positive");
+        }
+        if args.users < 2 && args.mode == Mode::Steps {
             bail!("--users must be at least 2: a message needs another account to go to");
         }
         if args.rates.iter().any(|r| r.is_nan() || *r <= 0.0) {

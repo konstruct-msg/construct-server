@@ -29,3 +29,7 @@ uuid = { version = "1.11", features = ["v4"] }
 
 [build-dependencies]
 tonic-prost-build = "0.14"
+
+# Its own workspace, so it does not inherit the server's [workspace.lints]; the same rule.
+[lints.rust]
+unsafe_code = "forbid"

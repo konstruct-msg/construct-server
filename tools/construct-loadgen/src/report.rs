@@ -86,7 +86,7 @@ impl Steps {
     }
 }
 
-fn percentiles(samples: &mut [u64]) -> Value {
+pub fn percentiles(samples: &mut [u64]) -> Value {
     if samples.is_empty() {
         return Value::Null;
     }
