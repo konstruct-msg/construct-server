@@ -42,6 +42,8 @@ pub struct MessagingServiceContext {
     /// `federation.signing_key_seed` — same derivation identity-service uses to
     /// publish the public half at `/.well-known/construct-server`.
     pub token_enc_static_secret: Option<x25519_dalek::StaticSecret>,
+    /// The process's one pub/sub connection: every MessageStream's wakeup and presence.
+    pub wakeups: crate::wakeups::WakeupHub,
 }
 
 impl MessagingServiceContext {

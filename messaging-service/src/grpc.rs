@@ -14,7 +14,7 @@ use crate::sealed_ip::{SealedIpDecision, check_sealed_ip_limit, extract_client_i
 use crate::send_checks::{sentinel_sender_device, validate_payload};
 use crate::stream::{
     STREAM_POLL_FALLBACK, SUBSCRIBE_CATCHUP_GRACE, StreamCatchupState, handle_stream_request,
-    is_valid_mailbox_cursor, poll_messages, spawn_inbox_wakeup,
+    is_valid_mailbox_cursor, poll_messages,
 };
 use construct_server_shared::shared::proto::services::v1::{
     self as proto, messaging_service_server::MessagingService,
@@ -143,11 +143,12 @@ impl MessagingService for MessagingGrpcService {
             // Wakeup channel: Redis pub/sub listener signals us when a new message
             // arrives so we can deliver immediately without waiting for the next poll.
             let (wakeup_tx, mut wakeup_rx) = mpsc::channel::<()>(4);
-            let mut wakeup_subscribed = false;
+            // Held for the life of the stream; dropping it releases the channels (`wakeups.rs`).
+            let mut wakeup_registration: Option<crate::wakeups::Registration> = None;
 
             // Fallback poll interval — safety net for any missed pub/sub wakeup.
-            // Real-time delivery is handled by spawn_inbox_wakeup (Redis pub/sub with
-            // auto-reconnect). This fallback caps worst-case delay if a wakeup signal
+            // Real-time delivery is handled by the process's WakeupHub (one Redis pub/sub
+            // connection with auto-reconnect). This fallback caps worst-case delay if a wakeup signal
             // is missed during the pub/sub subscribe race window (~50ms at stream open).
             let mut poll_interval = tokio::time::interval(STREAM_POLL_FALLBACK);
 
@@ -176,13 +177,11 @@ impl MessagingService for MessagingGrpcService {
             // If user_id is already known from auth metadata, arm inbox wakeup and
             // go live — but do NOT poll yet (wait for Subscribe or grace).
             if let Some(uid) = user_id {
-                spawn_inbox_wakeup(
-                    context.config.redis_url.clone(),
-                    uid,
-                    device_id.clone(),
+                wakeup_registration = Some(context.wakeups.register(
+                    &uid.to_string(),
+                    device_id.as_deref(),
                     wakeup_tx.clone(),
-                );
-                wakeup_subscribed = true;
+                ));
             }
 
             // Open/close are counted around the loop, not at the RPC entry, so the
@@ -195,14 +194,14 @@ impl MessagingService for MessagingGrpcService {
             let close_reason = 'stream: loop {
                 // Lazy inbox wakeup: arm as soon as user_id becomes known.
                 // Catch-up poll still waits for Subscribe or grace (not here).
-                if !wakeup_subscribed && let Some(uid) = user_id {
-                    spawn_inbox_wakeup(
-                        context.config.redis_url.clone(),
-                        uid,
-                        device_id.clone(),
+                if wakeup_registration.is_none()
+                    && let Some(uid) = user_id
+                {
+                    wakeup_registration = Some(context.wakeups.register(
+                        &uid.to_string(),
+                        device_id.as_deref(),
                         wakeup_tx.clone(),
-                    );
-                    wakeup_subscribed = true;
+                    ));
                 }
 
                 tokio::select! {

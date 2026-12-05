@@ -275,6 +275,7 @@ async fn build_harness_on(
     rand::RngExt::fill(&mut rand::rng(), &mut enc_seed);
     let token_enc_secret = X25519StaticSecret::from(enc_seed);
 
+    let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
     let ctx = Arc::new(MessagingServiceContext {
         db_pool,
         queue,
@@ -286,6 +287,7 @@ async fn build_harness_on(
         redis_conn: abuse_conn,
         token_issuer_key: Some(token_issuer_key),
         token_enc_static_secret: Some(token_enc_secret.clone()),
+        wakeups,
     });
 
     Some(TestHarness {

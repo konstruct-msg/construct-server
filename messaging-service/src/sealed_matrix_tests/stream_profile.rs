@@ -818,6 +818,7 @@ async fn run_profile(capacity: Option<usize>) -> Result<()> {
         .connect_lazy(&config.database_url)?;
     let queue = MessageQueue::new(config.queue_config()).await?;
     let mut conn = construct_redis::connect_manager(&redis_url).await?;
+    let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
     let ctx = Arc::new(MessagingServiceContext {
         db_pool: Arc::new(db),
         queue: Arc::new(Mutex::new(queue)),
@@ -829,6 +830,7 @@ async fn run_profile(capacity: Option<usize>) -> Result<()> {
         redis_conn: conn.clone(),
         token_issuer_key: None,
         token_enc_static_secret: None,
+        wakeups,
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;

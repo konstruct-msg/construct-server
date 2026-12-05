@@ -298,6 +298,23 @@ groups:
 
   - name: observability
     rules:
+      # messaging's one pub/sub connection (messaging-service/src/wakeups.rs) carries every
+      # MessageStream's wakeup and presence. While it is down, streams poll once a second and
+      # every device counts as offline, so each message also sends a push. RedisDown covers a
+      # dead Redis; this one fires when Redis answers and the hub still has not resubscribed.
+      - alert: WakeupHubDisconnected
+        expr: construct_msg_wakeup_hub_connected == 0
+        for: 2m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }}: stream wakeup connection to Redis is down"
+          description: >
+            {{ $labels.job }} has had no subscribed pub/sub connection for 2 minutes. Messages
+            still arrive through the 1 s poll, but late, and live devices get pushes. If Redis
+            is up, `docker logs construct-{{ $labels.job }}-1 | grep "wakeup hub"` shows why
+            the reconnect fails.
+
       - alert: TargetDown
         expr: up == 0
         for: 5m
