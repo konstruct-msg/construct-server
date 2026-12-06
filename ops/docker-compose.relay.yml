@@ -52,10 +52,22 @@ x-rust-env: &rust-env
 
 name: construct-relay
 
+# Every container's log is rotated: Docker's json-file keeps it whole until the container is
+# recreated otherwise, and nothing else bounds it. Lines at info and above name no one in clear
+# (scripts/check-log-fields.py), but how long they stay is still part of what the server keeps
+# (vault security/server-metadata-per-message-2026-12.md, task 391). At most 3 × 10 MB per
+# container; scripts/check-log-retention.py fails on a service without it.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # ─── Data Layer ───────────────────────────────────────────────────────────────
 
   postgres:
+    logging: *logging
     image: postgres:16-alpine
     container_name: construct-relay-postgres
     restart: unless-stopped
@@ -85,6 +97,7 @@ services:
       - internal
 
   redis:
+    logging: *logging
     image: redis:7-alpine
     container_name: construct-relay-redis
     restart: unless-stopped
@@ -117,6 +130,7 @@ services:
   # ─── Caddy (TLS + gRPC routing) ───────────────────────────────────────────
 
   caddy:
+    logging: *logging
     image: caddy:alpine
     restart: unless-stopped
     ports:
@@ -139,6 +153,7 @@ services:
   # ─── Core Services ─────────────────────────────────────────────────────────
 
   identity:
+    logging: *logging
     <<: *rust-service
     command: /usr/local/bin/identity-service
     depends_on:
@@ -152,6 +167,7 @@ services:
       SERVICE_NAME: identity
 
   messaging:
+    logging: *logging
     <<: *rust-service
     command: /usr/local/bin/messaging-service
     depends_on:
@@ -166,6 +182,7 @@ services:
       MAX_MESSAGES_PER_HOUR: ${MAX_MESSAGES_PER_HOUR:-500}
 
   key:
+    logging: *logging
     <<: *rust-service
     command: /usr/local/bin/key-service
     depends_on:
@@ -178,6 +195,7 @@ services:
       SERVICE_NAME: key
 
   gateway:
+    logging: *logging
     <<: *rust-service
     command: /usr/local/bin/gateway
     environment:

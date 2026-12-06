@@ -193,7 +193,11 @@ pub(crate) async fn serve_inbound<S>(
                     )
                     .await
                     {
-                        error!(user_id, error = %e, "failed to handle signal");
+                        error!(
+                            user_hash = %construct_config::log_id(&user_id),
+                            error = %e,
+                            "failed to handle signal",
+                        );
                     }
                 }
                 Some(signal_request::Request::Ping(ping)) => {
@@ -215,12 +219,16 @@ pub(crate) async fn serve_inbound<S>(
                 None => {}
             },
             Err(e) => {
-                error!(user_id, error = %e, "inbound stream error");
+                error!(
+                    user_hash = %construct_config::log_id(&user_id),
+                    error = %e,
+                    "inbound stream error",
+                );
                 break;
             }
         }
     }
-    info!(user_id, "inbound stream closed");
+    info!(user_hash = %construct_config::log_id(&user_id), "inbound stream closed");
 }
 
 /// Signals for this device, until it goes or its token stops being good.
@@ -283,7 +291,11 @@ impl SignalingService for SignalingServiceImpl {
         registry.touch_online(&user_id, &device_id).await;
         let rx = tx.subscribe();
 
-        info!(user_id, device_id, "signal stream opened");
+        info!(
+            user_hash = %construct_config::log_id(&user_id),
+            device_hash = %construct_config::log_id(&device_id),
+            "signal stream opened",
+        );
 
         let (out_tx, out_rx) = tokio::sync::mpsc::channel::<Result<SignalResponse, Status>>(64);
 
@@ -322,9 +334,8 @@ impl SignalingService for SignalingServiceImpl {
                 .await
             {
                 info!(
-                    user_id,
-                    call_id = state.call_id,
-                    "ending call on stream close"
+                    user_hash = %construct_config::log_id(&user_id),
+                    "ending call on stream close",
                 );
                 let hangup = WebRtcSignal {
                     call_id: state.call_id.clone(),
@@ -354,7 +365,7 @@ impl SignalingService for SignalingServiceImpl {
                 registry.remove_call(&state.call_id).await;
             }
 
-            info!(user_id, "signal stream closed");
+            info!(user_hash = %construct_config::log_id(&user_id), "signal stream closed");
         });
 
         let output = tokio_stream::wrappers::ReceiverStream::new(out_rx);
@@ -424,14 +435,16 @@ impl SignalingService for SignalingServiceImpl {
                 Ok(true) => {}
                 Ok(false) => {
                     tracing::warn!(
-                        caller_id,
-                        callee_user_id,
-                        "InitiateCall denied — not mutual contacts"
+                        caller_hash = %construct_config::log_id(&caller_id),
+                        "InitiateCall denied — not mutual contacts",
                     );
                     return Err(call_refused());
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to check mutual contacts — denying (fail-closed)");
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to check mutual contacts — denying (fail-closed)",
+                    );
                     return Err(call_refused());
                 }
             }
@@ -439,9 +452,8 @@ impl SignalingService for SignalingServiceImpl {
             match construct_db::is_blocked_by(pool, &callee_uuid, &caller_uuid).await {
                 Ok(true) => {
                     tracing::warn!(
-                        caller_id,
-                        callee_user_id,
-                        "InitiateCall denied — caller is blocked"
+                        caller_hash = %construct_config::log_id(&caller_id),
+                        "InitiateCall denied — caller is blocked",
                     );
                     return Err(call_refused());
                 }
@@ -449,7 +461,10 @@ impl SignalingService for SignalingServiceImpl {
                 Err(e) => {
                     // Fail-closed, like the contact check above. Proceeding let a call ring
                     // someone who had blocked the caller whenever this one query failed.
-                    tracing::warn!(error = %e, "Failed to check user_blocks — denying (fail-closed)");
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to check user_blocks — denying (fail-closed)",
+                    );
                     return Err(call_refused());
                 }
             }
@@ -531,9 +546,8 @@ impl SignalingService for SignalingServiceImpl {
                 // Callee was listed as online (non-empty presence) but their signal stream was
                 // already closed (stale presence). Fall back to VoIP push so they are woken up.
                 tracing::warn!(
-                    call_id,
-                    callee_user_id,
-                    "callee had stale presence — signal delivery failed, sending VoIP push as fallback"
+                    callee_hash = %construct_config::log_id(callee_user_id),
+                    "callee had stale presence — signal delivery failed, sending VoIP push as fallback",
                 );
                 if let Some(client) = self.notification_client.clone() {
                     let push_req = services_proto::SendVoipIncomingCallRequest {
@@ -550,7 +564,10 @@ impl SignalingService for SignalingServiceImpl {
                             .send_voip_incoming_call(tonic::Request::new(push_req))
                             .await
                         {
-                            tracing::warn!(error = %e, "Failed to send VoIP push fallback for stale-presence callee");
+                            tracing::warn!(
+                                error = %e,
+                                "Failed to send VoIP push fallback for stale-presence callee",
+                            );
                         }
                     });
                 }
@@ -576,10 +593,8 @@ impl SignalingService for SignalingServiceImpl {
             });
         }
 
-        info!(
-            call_id,
-            caller_id, callee_user_id, callee_online, "call initiated"
-        );
+        // Caller only: caller with callee is a call-graph edge (vault task 391).
+        info!(caller_hash = %construct_config::log_id(&caller_id), callee_online, "call initiated");
 
         Ok(Response::new(InitiateCallResponse {
             callee_online,
@@ -652,13 +667,8 @@ async fn handle_outbound_signal(
             metrics::SIGNALING_SDP_REFUSED_TOTAL
                 .with_label_values(&[kind])
                 .inc();
-            tracing::warn!(
-                call_id,
-                user_id,
-                kind,
-                "Refused SDP on the Signal stream — offers and answers travel E2EE via \
-                 MessagingService. Use InitiateCall to create the call."
-            );
+            tracing::warn!(user_hash = %construct_config::log_id(user_id), kind, "Refused SDP on the Signal stream — offers and answers travel E2EE via \
+                 MessagingService. Use InitiateCall to create the call.");
             return Ok(());
         }
         Some(web_rtc_signal::Signal::IceCandidate(_))
@@ -733,7 +743,7 @@ async fn handle_outbound_signal(
                 )
                 .await;
             registry.remove_call(&call_id).await;
-            info!(user_id, call_id, "call ended");
+            info!(user_hash = %construct_config::log_id(user_id), "call ended");
         }
         None => {}
     }

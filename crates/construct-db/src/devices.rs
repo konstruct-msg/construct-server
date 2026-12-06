@@ -147,8 +147,6 @@ where
         }
         tracing::error!(
             error = %e,
-            device_id = %data.device_id,
-            user_id = ?user_id,
             crypto_suites = %data.crypto_suites,
             "Failed to create device in database"
         );
@@ -172,7 +170,6 @@ pub async fn get_device_by_id(pool: &DbPool, device_id: &str) -> Result<Option<D
     .map_err(|e| {
         tracing::error!(
             error = %e,
-            device_id = %device_id,
             "Database error while fetching device by ID"
         );
 
@@ -204,10 +201,9 @@ pub async fn get_devices_by_user_id(pool: &DbPool, user_id: &Uuid) -> Result<Vec
     .map_err(|e| {
         tracing::error!(
             error = %e,
-            user_id = %user_id,
             "Database error while fetching user devices"
         );
-        anyhow::anyhow!("Failed to fetch devices for user {}: {}", user_id, e)
+        anyhow::anyhow!("Failed to fetch devices for user: {}", e)
     })?;
 
     Ok(devices)
@@ -233,7 +229,6 @@ pub async fn get_active_device_ids(pool: &DbPool, user_id: &Uuid) -> Result<Vec<
     .map_err(|e| {
         tracing::error!(
             error = %e,
-            user_id = %user_id,
             "Database error while fetching user device ids"
         );
         anyhow::anyhow!("Failed to fetch device ids for user {}: {}", user_id, e)
@@ -308,8 +303,6 @@ pub async fn create_user_with_first_device(
     .map_err(|e| {
         tracing::error!(
             error = %e,
-            user_id = %user.id,
-            device_id = %device.device_id,
             "Failed to set primary_device_id"
         );
         anyhow::anyhow!("Failed to set primary_device_id: {}", e)
@@ -319,8 +312,6 @@ pub async fn create_user_with_first_device(
     tx.commit().await.context("Failed to commit transaction")?;
 
     tracing::info!(
-        user_id = %user.id,
-        device_id = %device.device_id,
         has_username = username_hash.is_some(),
         "Created user with first device"
     );

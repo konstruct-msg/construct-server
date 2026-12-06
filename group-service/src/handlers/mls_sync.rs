@@ -96,9 +96,8 @@ pub(crate) async fn submit_commit(
 
         if !kp_valid {
             warn!(
-                group_id = %group_id,
-                target_device = %delivery.device_id,
-                "Welcome delivery: KeyPackage not found or expired"
+                group_hash = %construct_config::log_id(group_id),
+                "Welcome delivery: KeyPackage not found or expired",
             );
         }
     }
@@ -108,11 +107,11 @@ pub(crate) async fn submit_commit(
         .map_err(|e| Status::internal(format!("Failed to commit: {}", e)))?;
 
     info!(
-        group_id = %group_id,
-        device_id = %device_id,
+        group_hash = %construct_config::log_id(group_id),
+        device_hash = %construct_config::log_id(&device_id),
         old_epoch = current_epoch,
         new_epoch = new_epoch,
-        "Commit submitted"
+        "Commit submitted",
     );
     crate::metrics::inc_commits_submitted();
 
@@ -167,11 +166,11 @@ pub(crate) async fn fetch_commits(
         .collect();
 
     info!(
-        group_id = %group_id,
-        device_id = %device_id,
+        group_hash = %construct_config::log_id(group_id),
+        device_hash = %construct_config::log_id(&device_id),
         since_epoch = since_epoch,
         commits_count = envelopes.len(),
-        "FetchCommits completed"
+        "FetchCommits completed",
     );
 
     Ok(Response::new(Box::pin(iter(envelopes))))

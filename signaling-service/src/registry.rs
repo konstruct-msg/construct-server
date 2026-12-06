@@ -282,9 +282,9 @@ impl CallRegistry {
             // Cap fanout to MAX_DESTINATIONS devices to prevent amplification attacks.
             if sent >= MAX_SIGNAL_DESTINATIONS {
                 tracing::warn!(
-                    user_id,
+                    user_hash = %construct_config::log_id(user_id),
                     sent,
-                    "Signal fanout capped at MAX_SIGNAL_DESTINATIONS"
+                    "Signal fanout capped at MAX_SIGNAL_DESTINATIONS",
                 );
                 break;
             }
@@ -331,9 +331,9 @@ impl CallRegistry {
                 for (device_id, instance) in devices {
                     if published >= MAX_SIGNAL_DESTINATIONS {
                         tracing::warn!(
-                            user_id,
+                            user_hash = %construct_config::log_id(user_id),
                             published,
-                            "Remote signal fanout capped at MAX_SIGNAL_DESTINATIONS"
+                            "Remote signal fanout capped at MAX_SIGNAL_DESTINATIONS",
                         );
                         break;
                     }
@@ -861,7 +861,6 @@ impl CallRegistry {
         #[derive(Clone)]
         enum CleanupAction {
             ErrorToCaller {
-                call_id: String,
                 caller_user_id: String,
                 caller_device_id: String,
                 code: i32,
@@ -901,7 +900,6 @@ impl CallRegistry {
                 && now_ms.saturating_sub(state.offered_at_ms) > 45_000
             {
                 actions.push(CleanupAction::ErrorToCaller {
-                    call_id: state.call_id.clone(),
                     caller_user_id: state.caller_user_id.clone(),
                     caller_device_id: state.caller_device_id.clone(),
                     code: SignalErrorCode::CalleeOffline as i32,
@@ -964,15 +962,14 @@ impl CallRegistry {
         for action in actions {
             match action {
                 CleanupAction::ErrorToCaller {
-                    call_id,
                     caller_user_id,
                     caller_device_id,
                     code,
                     message,
                 } => {
                     warn!(
-                        call_id,
-                        caller_user_id, "call cleanup: sending error to caller"
+                        caller_hash = %construct_config::log_id(&caller_user_id),
+                        "call cleanup: sending error to caller",
                     );
                     let code_str = code.to_string();
                     metrics::SIGNALING_ERRORS_TOTAL
@@ -994,7 +991,7 @@ impl CallRegistry {
                     callee_device_id,
                     reason,
                 } => {
-                    warn!(call_id, "call cleanup: sending synthetic hangup");
+                    warn!("call cleanup: sending synthetic hangup");
                     match reason {
                         r if r == HangupReason::Timeout as i32 => {
                             metrics::CALLS_MISSED_TOTAL.inc();
@@ -1031,7 +1028,7 @@ impl CallRegistry {
                         .await;
                 }
                 CleanupAction::RemoveCall { call_id } => {
-                    warn!(call_id, "removing stale/expired call");
+                    warn!("removing stale/expired call");
                     self.remove_call(&call_id).await;
                 }
             }
@@ -1090,7 +1087,10 @@ impl CallRegistry {
         let mut pubsub = self.redis_pubsub_client.get_async_pubsub().await?;
         pubsub.subscribe(channel).await?;
 
-        info!(channel, "subscribed to instance pubsub channel");
+        info!(
+            channel_hash = %construct_config::log_id(channel),
+            "subscribed to instance pubsub channel",
+        );
 
         let mut messages = pubsub.on_message();
         while let Some(msg) = messages.next().await {

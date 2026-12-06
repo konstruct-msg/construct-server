@@ -17,7 +17,8 @@ pub(crate) async fn create_topic(
     request: Request<proto::CreateTopicRequest>,
 ) -> Result<Response<proto::CreateTopicResponse>, Status> {
     let meta = request.metadata();
-    let user_id = extract_user_id(svc, meta)?;
+    // Authenticates the caller; the topic record names its device, not its account.
+    extract_user_id(svc, meta)?;
     let device_id = extract_device_id(svc, meta)?;
     let req = request.into_inner();
 
@@ -77,9 +78,8 @@ pub(crate) async fn create_topic(
     .await
     .map_err(|e| {
         tracing::error!(
-            group_id = %group_id,
-            user_id  = %user_id,
-            "create_topic_record failed: {e}"
+            group_hash = %construct_config::log_id(group_id),
+            "create_topic_record failed: {e}",
         );
         Status::internal("Failed to create topic")
     })?;

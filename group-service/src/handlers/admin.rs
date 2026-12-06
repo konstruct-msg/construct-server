@@ -88,11 +88,9 @@ pub(crate) async fn delegate_admin(
     .map_err(|e| Status::internal(format!("Failed to delegate admin: {}", e)))?;
 
     info!(
-        group_id = %group_id,
-        admin_device_id = %device_id,
-        target_device_id = %req.target_device_id,
+        group_hash = %construct_config::log_id(group_id),
         role = role_value,
-        "Admin role delegated"
+        "Admin role delegated",
     );
 
     Ok(Response::new(proto::DelegateAdminResponse {
@@ -184,12 +182,7 @@ pub(crate) async fn transfer_ownership(
         .await
         .map_err(|e| Status::internal(format!("Failed to commit transaction: {}", e)))?;
 
-    info!(
-        group_id = %group_id,
-        old_owner = %device_id,
-        new_owner = %req.new_owner_device_id,
-        "Ownership transferred"
-    );
+    info!(group_hash = %construct_config::log_id(group_id), "Ownership transferred");
 
     Ok(Response::new(proto::TransferOwnershipResponse {
         success: true,

@@ -28,7 +28,11 @@ impl<'a> SessionManager<'a> {
         if !jtis.is_empty() {
             let _: i64 = self.client.del(&user_sessions_key).await?;
         }
-        tracing::info!(user_id = %user_id, count = jtis.len(), "Revoked all sessions");
+        tracing::info!(
+            user_hash = %construct_config::log_id(user_id),
+            count = jtis.len(),
+            "Revoked all sessions",
+        );
         Ok(())
     }
 }

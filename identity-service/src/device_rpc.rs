@@ -198,17 +198,16 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
                     .invalidate_access_token(&claims.jti, remaining)
                     .await
                     .map_err(|e| {
-                        tracing::error!(error = %e, "Failed to blocklist access token after device revoke");
+                        tracing::error!(
+                            error = %e,
+                            "Failed to blocklist access token after device revoke",
+                        );
                         Status::internal("Failed to revoke device sessions")
                     })?;
             }
         }
 
-        tracing::info!(
-            caller_user_id = %user_id,
-            revoked_device_id = %req.device_id,
-            "Device revoked"
-        );
+        tracing::info!(caller_hash = %construct_config::log_id(user_id), "Device revoked");
 
         // The row as it was read above, before deactivation. Never the primary device — that
         // was refused above — so no primary id is needed to report it.
@@ -284,9 +283,9 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         .map_err(|e| Status::internal(format!("DB error: {e}")))?;
 
         tracing::info!(
-            device_id = %req.device_id,
+            device_hash = %construct_config::log_id(&req.device_id),
             provider  = %provider,
-            "Push token updated"
+            "Push token updated",
         );
 
         Ok(Response::new(proto::UpdatePushTokenResponse {
@@ -452,7 +451,10 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
             .await
             .map_err(|e| Status::internal(format!("Failed to store link token: {e}")))?;
 
-        tracing::info!(user_id = %claims.sub, "Device link initiated (15 min TTL)");
+        tracing::info!(
+            user_hash = %construct_config::log_id(&claims.sub),
+            "Device link initiated (15 min TTL)",
+        );
 
         Ok(Response::new(proto::InitiateDeviceLinkResponse {
             link_token,
@@ -566,7 +568,11 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
             ));
         }
 
-        tracing::info!(signer = %signer, subject = %req.subject_device_id, "Device certificate stored");
+        tracing::info!(
+            signer = %signer,
+            subject = %req.subject_device_id,
+            "Device certificate stored",
+        );
         Ok(Response::new(proto::PublishDeviceCertificateResponse {
             success: true,
         }))

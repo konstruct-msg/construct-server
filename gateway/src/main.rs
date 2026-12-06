@@ -84,7 +84,10 @@ impl ServerTrustCache {
                 .map(|d| base64::engine::general_purpose::STANDARD.encode(d.encode()))
                 .collect(),
             Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "SERVER_TRUST_DIR unreadable — serving no delegations");
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    "SERVER_TRUST_DIR unreadable — serving no delegations",
+                );
                 Vec::new()
             }
         };
@@ -168,7 +171,10 @@ async fn main() -> Result<()> {
             match ServerSigner::from_seed_base64(seed, config.federation.instance_domain.clone()) {
                 Ok(signer) => {
                     let pk = signer.public_key_base64();
-                    info!(public_key = %pk, "Federation public key derived for .well-known/konstruct");
+                    info!(
+                        public_key = %pk,
+                        "Federation public key derived for .well-known/konstruct",
+                    );
                     Some(pk)
                 }
                 Err(e) => {
@@ -260,22 +266,24 @@ async fn main() -> Result<()> {
         // Cover proxy config — only active when no gateway-managed TLS (i.e. Traefik terminates
         // TLS before us).  When set, connections that look like TLS ClientHello or HTTP are
         // transparently forwarded to the upstream site; real obfs4 clients are unaffected.
-        let cover_cfg: Option<construct_veil::transport::cover::CoverProxyConfig> = if tls_acceptor
-            .is_none()
-        {
-            config.veil_cover_upstream.as_deref().map(|addr| {
-                    info!(upstream = %addr, "VEIL cover proxy enabled — active probers forwarded to cover site");
+        let cover_cfg: Option<construct_veil::transport::cover::CoverProxyConfig> =
+            if tls_acceptor.is_none() {
+                config.veil_cover_upstream.as_deref().map(|addr| {
+                    info!(
+                        upstream = %addr,
+                        "VEIL cover proxy enabled — active probers forwarded to cover site",
+                    );
                     construct_veil::transport::cover::CoverProxyConfig::new(addr)
                 })
-        } else {
-            if config.veil_cover_upstream.is_some() {
-                tracing::warn!(
-                    "VEIL_COVER_UPSTREAM is set but VEIL-over-TLS is also active — \
+            } else {
+                if config.veil_cover_upstream.is_some() {
+                    tracing::warn!(
+                        "VEIL_COVER_UPSTREAM is set but VEIL-over-TLS is also active — \
                         cover proxy disabled (peek happens before gateway TLS, not after)"
-                );
-            }
-            None
-        };
+                    );
+                }
+                None
+            };
 
         let tcp_listener = tokio::net::TcpListener::bind(&ice_addr)
             .await
@@ -304,10 +312,17 @@ async fn main() -> Result<()> {
                             construct_veil::transport::cover::MixedAccept::Proxied(handle),
                             peer,
                         )) => {
-                            tracing::debug!(peer = %peer, "VEIL cover: TLS/HTTP probe forwarded to cover upstream");
+                            tracing::debug!(
+                                peer = %peer,
+                                "VEIL cover: TLS/HTTP probe forwarded to cover upstream",
+                            );
                             tokio::spawn(async move {
                                 if let Err(e) = handle.await {
-                                    tracing::debug!(peer = %peer, error = %e, "VEIL cover proxy task error");
+                                    tracing::debug!(
+                                        peer = %peer,
+                                        error = %e,
+                                        "VEIL cover proxy task error",
+                                    );
                                 }
                             });
                             continue;
@@ -350,13 +365,21 @@ async fn main() -> Result<()> {
                                                 proxy_to_upstream(ice_stream, &upstream, peer).await
                                             }
                                             Err(e) => {
-                                                tracing::warn!(peer = %peer, error = %e, "VEIL-over-TLS: obfs4 handshake failed");
+                                                tracing::warn!(
+                                                    peer_hash = %construct_config::log_id(peer),
+                                                    error = %e,
+                                                    "VEIL-over-TLS: obfs4 handshake failed",
+                                                );
                                                 Ok(())
                                             }
                                         }
                                     }
                                     Err(e) => {
-                                        tracing::warn!(peer = %peer, error = %e, "VEIL-over-TLS: TLS handshake failed");
+                                        tracing::warn!(
+                                            peer_hash = %construct_config::log_id(peer),
+                                            error = %e,
+                                            "VEIL-over-TLS: TLS handshake failed",
+                                        );
                                         Ok(())
                                     }
                                 }
@@ -366,7 +389,11 @@ async fn main() -> Result<()> {
                                         proxy_to_upstream(ice_stream, &upstream, peer).await
                                     }
                                     Err(e) => {
-                                        tracing::warn!(peer = %peer, error = %e, "VEIL: obfs4 handshake failed");
+                                        tracing::warn!(
+                                            peer_hash = %construct_config::log_id(peer),
+                                            error = %e,
+                                            "VEIL: obfs4 handshake failed",
+                                        );
                                         Ok(())
                                     }
                                 }
@@ -463,16 +490,22 @@ where
 {
     match tokio::net::TcpStream::connect(upstream).await {
         Ok(mut envoy_stream) => {
-            tracing::info!(peer = %peer, upstream = %upstream, "VEIL connection proxying");
+            tracing::info!(
+                peer_hash = %construct_config::log_id(peer),
+                upstream = %upstream,
+                "VEIL connection proxying",
+            );
             let mut ice_pinned = Box::pin(ice_stream);
             tokio::io::copy_bidirectional(&mut ice_pinned, &mut envoy_stream).await?;
         }
-        Err(e) => tracing::warn!(
-            peer = %peer,
-            upstream = %upstream,
-            error = %e,
-            "VEIL: failed to connect to upstream"
-        ),
+        Err(e) => {
+            tracing::warn!(
+                peer_hash = %construct_config::log_id(peer),
+                upstream = %upstream,
+                error = %e,
+                "VEIL: failed to connect to upstream",
+            )
+        }
     }
     Ok(())
 }

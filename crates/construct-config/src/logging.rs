@@ -5,38 +5,58 @@
 
 use sha2::{Digest, Sha256};
 use std::fmt;
+use std::sync::OnceLock;
 
 #[derive(Clone, Debug)]
 pub struct LoggingConfig {
-    pub enable_message_metadata: bool,
-    pub enable_user_identifiers: bool,
     /// `LOG_HASH_SALT`, held only inside the handle that uses it.
     pub redactor: LogRedactor,
 }
 
 impl LoggingConfig {
     pub(crate) fn from_env(require_salt: bool) -> anyhow::Result<Self> {
-        Ok(Self {
-            enable_message_metadata: std::env::var("LOG_MESSAGE_METADATA")
-                .unwrap_or_else(|_| "false".to_string())
-                .parse()
-                .unwrap_or(false),
-            enable_user_identifiers: std::env::var("LOG_USER_IDENTIFIERS")
-                .unwrap_or_else(|_| "false".to_string())
-                .parse()
-                .unwrap_or(false),
-            redactor: {
-                let salt = std::env::var("LOG_HASH_SALT").unwrap_or_default();
-                if !require_salt {
-                    LogRedactor::new(salt)
-                } else if salt.trim().is_empty() || salt.trim() == "default-salt-please-change" {
-                    anyhow::bail!("LOG_HASH_SALT must be set to a unique, secret value");
-                } else {
-                    LogRedactor::new(salt)
-                }
-            },
-        })
+        let salt = std::env::var("LOG_HASH_SALT").unwrap_or_default();
+        if require_salt && (salt.trim().is_empty() || salt.trim() == "default-salt-please-change") {
+            anyhow::bail!("LOG_HASH_SALT must be set to a unique, secret value");
+        }
+        let redactor = LogRedactor::new(salt);
+        install_process_redactor(&redactor);
+        Ok(Self { redactor })
     }
+}
+
+/// The redactor of this process, for [`log_id`]. Set once, by the first configuration loaded.
+static PROCESS_REDACTOR: OnceLock<Option<LogRedactor>> = OnceLock::new();
+
+/// Makes `redactor` the one [`log_id`] uses, unless one is already installed. A redactor with
+/// no salt installs nothing usable: hashing without a secret would let anyone holding an id
+/// find its lines, so [`log_id`] then writes no id at all.
+fn install_process_redactor(redactor: &LogRedactor) {
+    let _ = PROCESS_REDACTOR.set(usable(redactor));
+}
+
+/// The redactor to hash with, or `None` when it has no salt to hash with.
+fn usable(redactor: &LogRedactor) -> Option<LogRedactor> {
+    (!redactor.salt.trim().is_empty()).then(|| redactor.clone())
+}
+
+/// [`log_id`] for a given process slot: the hash under an installed, salted redactor, else `-`.
+fn hashed(slot: Option<&Option<LogRedactor>>, id: &str) -> String {
+    match slot {
+        Some(Some(redactor)) => redactor.id(id),
+        _ => "-".to_string(),
+    }
+}
+
+/// What a log line at `info` and above may say about a person, device, group or address: a
+/// short salted hash, or `-` where this process has no salt (key, group, media and signaling
+/// are not given `LOG_HASH_SALT`; see `ops/secrets-allowlist.ini`). Lines are greppable by the
+/// hash of an id where the salt is present and say nothing about who where it is not.
+///
+/// A raw id at these levels is refused by `scripts/check-log-fields.py`; this is the way past
+/// it. Vault `security/server-metadata-per-message-2026-12.md`, task 391.
+pub fn log_id(id: impl fmt::Display) -> String {
+    hashed(PROCESS_REDACTOR.get(), &id.to_string())
 }
 
 /// Turns an identifier into a short salted hash for a log line. The salt is a secret:
@@ -86,6 +106,25 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_log_id_is_the_salted_hash_or_nothing() {
+        let id = "ffeeddc6-14f2-4d02-a66a-caf0d8dfeda8";
+        let redactor = LogRedactor::new("a-real-salt");
+        let installed = usable(&redactor);
+        assert_eq!(hashed(Some(&installed), id), redactor.id(id));
+        assert_ne!(hashed(Some(&installed), id), id, "never the id itself");
+        assert_eq!(hashed(None, id), "-", "before any configuration is loaded");
+        assert_eq!(hashed(Some(&None), id), "-", "a process with no salt");
+    }
+
+    #[test]
+    fn a_redactor_without_a_salt_is_not_used() {
+        // Unsalted, the hash of a known id is computable by anyone: it would find that id's lines.
+        assert!(usable(&LogRedactor::new("")).is_none());
+        assert!(usable(&LogRedactor::new("  \t")).is_none());
+        assert!(usable(&LogRedactor::new("salt")).is_some());
+    }
+
+    #[test]
     fn lower_hex_preserves_every_byte_and_leading_zero() {
         let bytes: Vec<u8> = (0..=255).collect();
         let legacy: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
@@ -112,8 +151,6 @@ mod tests {
     fn debug_never_prints_the_salt() {
         let salt = "a-salt-that-must-not-leak";
         let config = LoggingConfig {
-            enable_message_metadata: false,
-            enable_user_identifiers: false,
             redactor: LogRedactor::new(salt),
         };
         let printed = format!("{config:?} {:?}", config.redactor);

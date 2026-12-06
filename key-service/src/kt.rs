@@ -234,9 +234,9 @@ pub async fn db_ensure_leaf(
         }
         // Hash differs — key rotated; append new leaf and log the event.
         tracing::warn!(
-            device_id = %device_id,
+            device_hash = %construct_config::log_id(device_id),
             leaf_kind,
-            "KT: key rotation detected — appending new leaf"
+            "KT: key rotation detected — appending new leaf",
         );
     }
 
@@ -397,7 +397,10 @@ pub fn proofs_from_snapshot(
                 signature,
             }),
             Err(e) => {
-                tracing::error!(error = %format!("{e:#}"), "hybrid tree head signature failed — Ed25519 head only");
+                tracing::error!(
+                    error = %format!("{e:#}"),
+                    "hybrid tree head signature failed — Ed25519 head only",
+                );
                 None
             }
         }

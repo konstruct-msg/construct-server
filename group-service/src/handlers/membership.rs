@@ -134,12 +134,9 @@ pub(crate) async fn invite_to_group(
     })?;
 
     info!(
-        group_id = %group_id,
-        invite_id = %invite_id,
-        target_device_id = %target_device_id,
-        admin_device_id = %device_id,
+        group_hash = %construct_config::log_id(group_id),
         expires_at = %expires_at,
-        "Group invite created"
+        "Group invite created",
     );
 
     crate::metrics::inc_group_invites_sent(1);
@@ -319,13 +316,11 @@ pub(crate) async fn accept_group_invite(
         .map_err(|e| Status::internal(format!("Failed to delete invite: {}", e)))?;
 
     info!(
-        group_id = %group_id,
-        device_id = %device_id,
-        user_id = %user_id,
+        group_hash = %construct_config::log_id(group_id),
         leaf_index = next_leaf_index,
         old_epoch = current_epoch,
         new_epoch = new_epoch,
-        "Group invite accepted, epoch advanced"
+        "Group invite accepted, epoch advanced",
     );
 
     let member_count = get_group_member_count(svc.db.as_ref(), group_id).await?;
@@ -369,12 +364,7 @@ pub(crate) async fn decline_group_invite(
         .await
         .map_err(|e| Status::internal(format!("Failed to delete invite: {}", e)))?;
 
-    info!(
-        group_id = %group_id,
-        invite_id = %invite_id,
-        device_id = %device_id,
-        "Group invite declined"
-    );
+    info!(group_hash = %construct_config::log_id(group_id), "Group invite declined");
 
     Ok(Response::new(proto::DeclineGroupInviteResponse {
         success: true,
@@ -492,9 +482,9 @@ pub(crate) async fn leave_group(
         .map_err(|e| Status::internal(format!("Failed to remove admin role: {}", e)))?;
 
     info!(
-        group_id = %group_id,
-        device_id = %device_id,
-        "Member left group"
+        group_hash = %construct_config::log_id(group_id),
+        device_hash = %construct_config::log_id(&device_id),
+        "Member left group",
     );
 
     let remaining = get_group_member_count(svc.db.as_ref(), group_id).await?;
@@ -579,11 +569,9 @@ pub(crate) async fn remove_member(
     let current_epoch = get_group_epoch(svc.db.as_ref(), group_id).await?;
 
     info!(
-        group_id = %group_id,
-        admin_device_id = %device_id,
-        removed_device_id = %req.target_device_id,
+        group_hash = %construct_config::log_id(group_id),
         epoch = current_epoch,
-        "Member removed from group"
+        "Member removed from group",
     );
 
     let remaining = get_group_member_count(svc.db.as_ref(), group_id).await?;

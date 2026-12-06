@@ -224,14 +224,23 @@ pub(crate) async fn handle_stream_request(
 
                     if !allowed {
                         let (error_code, retryable, retry_after_ms) = if retry_after > 0 {
-                            tracing::info!(sender = %uid, retry_after_secs = retry_after, reason = %reason, "Sentinel: stream send denied (rate limited)");
+                            tracing::info!(
+                                sender_hash = %construct_config::log_id(&uid),
+                                retry_after_secs = retry_after,
+                                reason = %reason,
+                                "Sentinel: stream send denied (rate limited)",
+                            );
                             (
                                 proto::ErrorCode::RateLimit,
                                 true,
                                 Some((retry_after * 1000).into()),
                             )
                         } else {
-                            tracing::info!(sender = %uid, reason = %reason, "Sentinel: stream send denied (banned or blocked)");
+                            tracing::info!(
+                                sender_hash = %construct_config::log_id(&uid),
+                                reason = %reason,
+                                "Sentinel: stream send denied (banned or blocked)",
+                            );
                             (proto::ErrorCode::Blocked, false, None)
                         };
                         let error = proto::MessageError {
@@ -647,8 +656,8 @@ pub(crate) async fn poll_messages(
 
     if last_stream_id.is_none() && is_resume_catchup {
         tracing::warn!(
-            user_id = %user_id_str,
-            "poll_messages started with no stream cursor after Subscribe carried since_cursor — possible catch-up race regression"
+            user_hash = %construct_config::log_id(&user_id_str),
+            "poll_messages started with no stream cursor after Subscribe carried since_cursor — possible catch-up race regression",
         );
         construct_metrics::MSG_POLL_MISSING_CURSOR_AFTER_SUBSCRIBE_TOTAL.inc();
     }
@@ -688,7 +697,10 @@ pub(crate) async fn poll_messages(
                 }
                 Ok(false) => {}
                 Err(e) => {
-                    tracing::warn!(error = %e, "poll_messages: revoked-device check failed — continuing")
+                    tracing::warn!(
+                        error = %e,
+                        "poll_messages: revoked-device check failed — continuing",
+                    )
                 }
             }
         }
@@ -730,11 +742,10 @@ pub(crate) async fn poll_messages(
             // leaves nobody able to ask which message, from whom, by which route — which is where
             // the gate stood on 2026-09-21 with two entries and no way to name them.
             tracing::warn!(
-                user_id = %user_id_str,
-                device_id = device_id.unwrap_or(""),
+                user_hash = %construct_config::log_id(&user_id_str),
+                device_hash = %construct_config::log_id(device_id.unwrap_or("")),
                 mailbox_mode = mode,
-                message_ids = ?page.user_only_ids,
-                "mailbox cutover blocker: delivered from the user stream, absent from the device stream"
+                "mailbox cutover blocker: delivered from the user stream, absent from the device stream",
             );
         }
         if page.sibling_skipped > 0 {
@@ -747,14 +758,14 @@ pub(crate) async fn poll_messages(
         seen += msg_count;
         if msg_count > 0 {
             tracing::info!(
-                user_id = %user_id_str,
-                device_id = device_id.unwrap_or(""),
+                user_hash = %construct_config::log_id(&user_id_str),
+                device_hash = %construct_config::log_id(device_id.unwrap_or("")),
                 mailbox_mode = mode,
                 msg_count,
                 user_only = user_only_count,
                 xread_ms,
                 last_stream_id = ?last_stream_id,
-                "poll_messages: read messages from Redis offline mailbox"
+                "poll_messages: read messages from Redis offline mailbox",
             );
         } else if xread_ms > config.stream_xread_slow_ms {
             tracing::info!(xread_ms, msg_count, "poll_messages timing (slow)");
@@ -823,11 +834,12 @@ pub(crate) async fn poll_messages(
                 probe.after_send(sent.is_ok());
             }
             sent?;
-            tracing::info!(
+            // One line per message: debug only. At info it was the record of who received what.
+            tracing::debug!(
                 user_id = %user_id_str,
                 stream_id = %stream_id,
-                message_id = delivered_message_id.as_deref().unwrap_or(""),
-                "poll_messages: pushed message to gRPC stream"
+                message_id = ?delivered_message_id,
+                "poll_messages: pushed message to gRPC stream",
             );
             *last_stream_id = Some(stream_id);
         }
@@ -842,8 +854,8 @@ pub(crate) async fn poll_messages(
         // A page that reports more and moves neither cursor would spin.
         if last_stream_id == &cursor_before {
             tracing::warn!(
-                user_id = %user_id_str,
-                "poll_messages: has_more but the cursors did not move — stopping"
+                user_hash = %construct_config::log_id(&user_id_str),
+                "poll_messages: has_more but the cursors did not move — stopping",
             );
             break;
         }
@@ -851,18 +863,18 @@ pub(crate) async fn poll_messages(
 
     if pages > 1 {
         tracing::info!(
-            user_id = %user_id_str,
+            user_hash = %construct_config::log_id(&user_id_str),
             pages,
             msg_count = seen,
-            "poll_messages: read on while the page had more"
+            "poll_messages: read on while the page had more",
         );
     }
     if empty_poll_is_a_finding(seen, is_resume_catchup) {
         tracing::info!(
-            user_id = %user_id_str,
+            user_hash = %construct_config::log_id(&user_id_str),
             msg_count = seen,
             last_stream_id = ?last_stream_id,
-            "poll_messages: nothing after the client's resume cursor"
+            "poll_messages: nothing after the client's resume cursor",
         );
     }
 

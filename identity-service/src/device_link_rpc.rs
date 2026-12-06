@@ -108,7 +108,11 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             }
         }
 
-        tracing::info!(user_id = %user_id_str, device_id = %req.device_id, "Device linked");
+        tracing::info!(
+            user_hash = %construct_config::log_id(&user_id_str),
+            device_hash = %construct_config::log_id(&req.device_id),
+            "Device linked",
+        );
 
         Ok(Response::new(proto::ConfirmDeviceLinkResponse {
             tokens: Some(proto::AuthTokensResponse {
@@ -213,7 +217,10 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             ));
         }
 
-        tracing::info!(pending_device_id = %pending_device_id, "Join request stored (10 min TTL)");
+        tracing::info!(
+            pending_device_hash = %construct_config::log_id(&pending_device_id),
+            "Join request stored (10 min TTL)",
+        );
 
         Ok(Response::new(proto::JoinRequestAck { pending_device_id }))
     }

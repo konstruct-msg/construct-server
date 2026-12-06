@@ -54,10 +54,22 @@ name: construct
 x-rust-nofile: &rust-nofile
   nofile: { soft: 65536, hard: 65536 }
 
+# Every container's log is rotated: Docker's json-file keeps it whole until the container is
+# recreated otherwise, and nothing else bounds it. Lines at info and above name no one in clear
+# (scripts/check-log-fields.py), but how long they stay is still part of what the server keeps
+# (vault security/server-metadata-per-message-2026-12.md, task 391). At most 3 × 10 MB per
+# container; scripts/check-log-retention.py fails on a service without it.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # ─── Data Layer ───────────────────────────────────────────────────────────────
 
   postgres:
+    logging: *logging
     image: postgres:16-alpine
     container_name: construct-postgres
     restart: unless-stopped
@@ -116,6 +128,7 @@ services:
   # (messaging-service/src/main.rs). Alerts in ops/prometheus/alerts.yml are the safety net —
   # any eviction or sustained memory pressure is a signal, not routine.
   redis:
+    logging: *logging
     image: redis:7-alpine
     container_name: construct-redis
     restart: unless-stopped
@@ -172,6 +185,7 @@ services:
   # Exports Redis INFO as Prometheus metrics. Without it there is no way to see
   # memory pressure or evictions coming — the failure above is silent by nature.
   redis-exporter:
+    logging: *logging
     image: oliver006/redis_exporter:v1.67.0
     container_name: construct-redis-exporter
     restart: unless-stopped
@@ -194,6 +208,7 @@ services:
   #   - :8080    → plain h2c for gateway proxy + quic transport
 
   caddy:
+    logging: *logging
     image: caddy:alpine
     restart: unless-stopped
     ports:
@@ -228,6 +243,7 @@ services:
 
   # auth-service + user-service + invite merged into identity-service (2026-06-30)
   identity:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/identity-service
     restart: unless-stopped
@@ -287,6 +303,7 @@ services:
       - internal
 
   messaging:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/messaging-service
     restart: unless-stopped
@@ -323,6 +340,7 @@ services:
       - internal
 
   key:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/key-service
     restart: unless-stopped
@@ -352,6 +370,7 @@ services:
   # validate offline. VEIL_ISSUER_SEED is the issuer Ed25519 seed (SECRET — keep in
   # app.env, never echo); its pubkey must equal the app pin AND the relay --issuer-pubkey.
   veil:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/veil-service
     restart: unless-stopped
@@ -377,6 +396,7 @@ services:
       - internal
 
   media:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/media-service
     restart: unless-stopped
@@ -408,6 +428,7 @@ services:
 
   # Combined MLS + Channel service (merged 2026-06)
   group:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/group-service
     restart: unless-stopped
@@ -438,6 +459,7 @@ services:
       - internal
 
   signaling:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/signaling-service
     restart: unless-stopped
@@ -472,6 +494,7 @@ services:
       - internal
 
   gateway:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-server:${IMAGE_TAG:-0.15.0}
     command: /usr/local/bin/gateway
     restart: unless-stopped
@@ -516,6 +539,7 @@ services:
   # dropped: it adds nothing on an open network, and where TSPU blocks unrecognised
   # UDP neither form gets through (construct-docs decisions/quic-plain-vs-obfuscated.md).
   quic:
+    logging: *logging
     image: ghcr.io/konstruct-msg/construct-transport:latest
     restart: unless-stopped
     # Host networking: quinn binds the host UDP/443 socket directly, bypassing Docker's UDP
@@ -560,6 +584,7 @@ services:
   # certificate expiry of the call relays (job turn_tls). No port published; only
   # Prometheus talks to it.
   blackbox:
+    logging: *logging
     image: prom/blackbox-exporter:v0.26.0
     container_name: construct-blackbox
     restart: unless-stopped
@@ -574,6 +599,7 @@ services:
       - internal
 
   prometheus:
+    logging: *logging
     image: prom/prometheus:v3.2.1
     container_name: construct-prometheus
     restart: unless-stopped
@@ -622,6 +648,7 @@ services:
   # The exporters below carry no secrets and stay here, so Prometheus gets host,
   # database and Redis metrics from the very next ordinary deploy.
   node-exporter:
+    logging: *logging
     image: prom/node-exporter:v1.9.0
     container_name: construct-node-exporter
     restart: unless-stopped
@@ -635,6 +662,7 @@ services:
       - internal
 
   postgres-exporter:
+    logging: *logging
     image: prometheuscommunity/postgres-exporter:v0.17.1
     container_name: construct-postgres-exporter
     restart: unless-stopped

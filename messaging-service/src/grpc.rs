@@ -145,8 +145,8 @@ impl MessagingService for MessagingGrpcService {
             let stream_opened_at = std::time::Instant::now();
             tracing::info!(
                 stream_conn_id = %stream_conn_id,
-                user_id = user_id.map(|u| u.to_string()).unwrap_or_default(),
-                "MessageStream opened"
+                user_hash = %construct_config::log_id(user_id.map(|u| u.to_string()).unwrap_or_default()),
+                "MessageStream opened",
             );
 
             // Immediately emit the first stream item so tonic/h2 sends initial
@@ -277,7 +277,9 @@ impl MessagingService for MessagingGrpcService {
                             }
                             None => {
                                 // Client closed the request side of the stream gracefully
-                                tracing::info!("MessageStream: client closed input stream (graceful)");
+                                tracing::info!(
+                                    "MessageStream: client closed input stream (graceful)",
+                                );
                                 break 'stream "client_eof";
                             }
                         }
@@ -368,10 +370,10 @@ impl MessagingService for MessagingGrpcService {
             let lifetime_secs = stream_opened_at.elapsed().as_secs();
             tracing::info!(
                 stream_conn_id = %stream_conn_id,
-                user_id = user_id.map(|u| u.to_string()).unwrap_or_default(),
+                user_hash = %construct_config::log_id(user_id.map(|u| u.to_string()).unwrap_or_default()),
                 reason = close_reason,
                 lifetime_secs,
-                "MessageStream closed"
+                "MessageStream closed",
             );
         });
 
@@ -595,10 +597,10 @@ impl MessagingService for MessagingGrpcService {
             if !allowed {
                 if retry_after > 0 {
                     tracing::info!(
-                        sender = %sender_id,
+                        sender_hash = %construct_config::log_id(sender_id),
                         retry_after_secs = retry_after,
                         reason = %reason,
-                        "Sentinel: send denied (rate limited)"
+                        "Sentinel: send denied (rate limited)",
                     );
                     return Ok(Response::new(proto::SendMessageResponse {
                         message_id: message_id.clone(),
@@ -618,9 +620,9 @@ impl MessagingService for MessagingGrpcService {
                     }));
                 } else {
                     tracing::info!(
-                        sender = %sender_id,
+                        sender_hash = %construct_config::log_id(sender_id),
                         reason = %reason,
-                        "Sentinel: send denied (banned or blocked)"
+                        "Sentinel: send denied (banned or blocked)",
                     );
                     return Ok(Response::new(proto::SendMessageResponse {
                         message_id: message_id.clone(),
@@ -718,7 +720,6 @@ impl MessagingService for MessagingGrpcService {
             rate_ms,
             dispatch_ms = dispatch_inner_ms,
             total_ms = t_rate.elapsed().as_millis(),
-            message_id = %message_id,
             "send_message dispatch complete"
         );
 
@@ -877,8 +878,8 @@ impl MessagingService for MessagingGrpcService {
             .with_label_values(&["edit_message_rpc"])
             .inc();
         tracing::warn!(
-            sender = %sender_id,
-            "Deprecated EditMessage RPC called; edits should be sent as encrypted MessageContent.edit"
+            sender_hash = %construct_config::log_id(sender_id),
+            "Deprecated EditMessage RPC called; edits should be sent as encrypted MessageContent.edit",
         );
 
         Err(Status::unimplemented(
@@ -980,11 +981,10 @@ impl MessagingService for MessagingGrpcService {
             // See the twin in `stream.rs`: the ids are the finding, the count only says there
             // was one.
             tracing::warn!(
-                user_id = %user_id,
-                device_id = device_id.as_deref().unwrap_or(""),
+                user_hash = %construct_config::log_id(&user_id),
+                device_hash = %construct_config::log_id(device_id.as_deref().unwrap_or("")),
                 mailbox_mode = mode,
-                message_ids = ?page.user_only_ids,
-                "mailbox cutover blocker: delivered from the user stream, absent from the device stream"
+                "mailbox cutover blocker: delivered from the user stream, absent from the device stream",
             );
         }
         if page.sibling_skipped > 0 {
@@ -1121,11 +1121,11 @@ impl MessagingService for MessagingGrpcService {
             .await
             .map_err(|e| Status::internal(format!("Failed to queue KEY_SYNC: {e}")))?;
 
+        // One person per line: who asked whom is an edge (vault task 391).
         tracing::info!(
-            sender = %sender_id,
-            recipient = %recipient_user_id,
+            recipient_hash = %construct_config::log_id(&recipient_user_id),
             devices = device_ids.len(),
-            "KEY_SYNC queued"
+            "KEY_SYNC queued",
         );
 
         Ok(Response::new(proto::RequestKeySyncResponse {}))
@@ -1213,13 +1213,13 @@ pub(crate) async fn extract_authed_identity(
     match blocklist_refusal(standing) {
         None => Some((user_id, claims.device_id.clone())),
         Some(BlocklistRefusal::TokenInvalidated) => {
-            tracing::warn!(jti = %claims.jti, "Rejected revoked access token in gRPC auth");
+            tracing::warn!("Rejected revoked access token in gRPC auth");
             None
         }
         Some(BlocklistRefusal::DeviceRevoked) => {
             tracing::warn!(
-                device_id = %claims.device_id.as_deref().unwrap_or(""),
-                "Rejected access token for revoked device"
+                device_hash = %construct_config::log_id(claims.device_id.as_deref().unwrap_or("")),
+                "Rejected access token for revoked device",
             );
             None
         }

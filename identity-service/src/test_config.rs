@@ -22,8 +22,6 @@ pub(super) fn config() -> Config {
 
         messaging: construct_config::MessagingConfig::default(),
         logging: construct_config::LoggingConfig {
-            enable_message_metadata: false,
-            enable_user_identifiers: false,
             redactor: construct_config::LogRedactor::new("test-salt-that-is-super-secret"),
         },
         security: construct_config::SecurityConfig {

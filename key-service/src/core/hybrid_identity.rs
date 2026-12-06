@@ -127,19 +127,18 @@ pub async fn store_hybrid_identity(
             ) {
                 Ok(()) => Some(sig.as_slice()),
                 Err(e) => {
-                    tracing::warn!(
-                        device_id = %device_id,
-                        error = %e,
-                        "SPK hybrid signature did not verify over the stored SPK (likely SPK \
+                    tracing::warn!(device_hash = %construct_config::log_id(device_id), error = %e, "SPK hybrid signature did not verify over the stored SPK (likely SPK \
                          desync) — accepting the hybrid identity update and skipping this \
-                         signature so the device can re-sync its SPK and re-attach"
-                    );
+                         signature so the device can re-sync its SPK and re-attach");
                     None
                 }
             }
         }
         Some(_) => {
-            tracing::warn!(device_id = %device_id, "malformed SPK hybrid signature — skipping");
+            tracing::warn!(
+                device_hash = %construct_config::log_id(device_id),
+                "malformed SPK hybrid signature — skipping",
+            );
             None
         }
         None => None,
@@ -165,17 +164,17 @@ pub async fn store_hybrid_identity(
                     Some(sig.as_slice())
                 }
                 _ => {
-                    tracing::warn!(
-                        device_id = %device_id,
-                        "Kyber SPK hybrid signature did not verify over the stored Kyber SPK \
-                         (or no Kyber SPK stored) — accepting hybrid identity, skipping it"
-                    );
+                    tracing::warn!(device_hash = %construct_config::log_id(device_id), "Kyber SPK hybrid signature did not verify over the stored Kyber SPK \
+                         (or no Kyber SPK stored) — accepting hybrid identity, skipping it");
                     None
                 }
             }
         }
         Some(_) => {
-            tracing::warn!(device_id = %device_id, "malformed Kyber SPK hybrid signature — skipping");
+            tracing::warn!(
+                device_hash = %construct_config::log_id(device_id),
+                "malformed Kyber SPK hybrid signature — skipping",
+            );
             None
         }
         None => None,

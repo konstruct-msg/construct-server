@@ -157,7 +157,10 @@ pub async fn upload_prekeys(
         .bind(device_id)
         .execute(db)
         .await?;
-        tracing::info!(device_id = %device_id, "Soft-expired stale OTPK pool (replace_existing=true)");
+        tracing::info!(
+            device_hash = %construct_config::log_id(device_id),
+            "Soft-expired stale OTPK pool (replace_existing=true)",
+        );
     }
 
     // Insert classic pre-keys

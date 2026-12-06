@@ -15,10 +15,22 @@
 
 name: construct-data
 
+# Every container's log is rotated: Docker's json-file keeps it whole until the container is
+# recreated otherwise, and nothing else bounds it. Lines at info and above name no one in clear
+# (scripts/check-log-fields.py), but how long they stay is still part of what the server keeps
+# (vault security/server-metadata-per-message-2026-12.md, task 391). At most 3 × 10 MB per
+# container; scripts/check-log-retention.py fails on a service without it.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   # ─── PostgreSQL 16 ───────────────────────────────────────────────────────
 
   postgres:
+    logging: *logging
     image: postgres:16-alpine
     container_name: construct-postgres
     restart: unless-stopped
@@ -55,6 +67,7 @@ services:
   # ─── Redis ───────────────────────────────────────────────────────────────
 
   redis:
+    logging: *logging
     image: redis:7-alpine
     container_name: construct-redis
     restart: unless-stopped

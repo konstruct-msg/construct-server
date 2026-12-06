@@ -195,7 +195,11 @@ impl SentinelCore {
         match self.trust_level_inner(device_id).await {
             Ok(level) => Ok(level),
             Err(e) => {
-                warn!(error = %e, device_id = %device_id, "Trust level check failed (database) — falling back to Flagged");
+                warn!(
+                    error = %e,
+                    device_hash = %construct_config::log_id(device_id),
+                    "Trust level check failed (database) — falling back to Flagged",
+                );
                 Ok(TrustLevel::Flagged)
             }
         }
@@ -621,7 +625,8 @@ impl SentinelCore {
         .execute(&self.db)
         .await?;
         self.invalidate_block_cache(blocker).await;
-        info!(blocker, blocked, "device blocked");
+        // Who blocked whom is an edge: the blocker only (vault task 391).
+        info!(blocker_hash = %construct_config::log_id(blocker), "device blocked");
         Ok(())
     }
 

@@ -480,7 +480,11 @@ pub async fn cleanup_expired_media(pool: &sqlx::PgPool, storage_dir: &Path) -> R
         }
         .await;
         if let Err(error) = removal {
-            tracing::error!(media_id=%id,error=%error,"Media cleanup failed; metadata retained for retry");
+            tracing::error!(
+                media_hash = %construct_config::log_id(id),
+                error=%error,
+                "Media cleanup failed; metadata retained for retry",
+            );
             if failure.is_none() {
                 failure = Some(error);
             }

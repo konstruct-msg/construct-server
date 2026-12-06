@@ -114,10 +114,8 @@ pub(crate) async fn send_group_message(
 
     let row = insert_group_message(&svc.db, &new_msg).await.map_err(|e| {
         tracing::error!(
-            group_id = %group_id,
-            user_id  = %user_id,
-            device_id = %device_id,
-            "insert_group_message failed: {e}"
+            group_hash = %construct_config::log_id(group_id),
+            "insert_group_message failed: {e}",
         );
         Status::internal("Failed to store message")
     })?;
@@ -223,7 +221,10 @@ pub(crate) async fn serve_message_stream<S>(
             msg = inbound.next() => match msg {
                 None => return,
                 Some(Err(e)) => {
-                    tracing::warn!("MessageStream inbound error for {device_id}: {e}");
+                    tracing::warn!(
+                        device_hash = %construct_config::log_id(&device_id),
+                        "MessageStream inbound error: {e}",
+                    );
                     return;
                 }
                 Some(Ok(frame)) => match frame.request {
@@ -281,7 +282,10 @@ pub(crate) async fn serve_message_stream<S>(
                         // Unknown is not "yes", and dropping the frame would be a silent gap:
                         // close, and the client re-fetches from its last sequence number.
                         Err(e) => {
-                            tracing::warn!(group_id = %group_id, "MessageStream membership check failed: {e:#}");
+                            tracing::warn!(
+                                group_hash = %construct_config::log_id(group_id),
+                                "MessageStream membership check failed: {e:#}",
+                            );
                             let _ = tx
                                 .send(Err(Status::unavailable(format!(
                                     "group {group_id}: membership check failed; FetchGroupMessages from the last sequence_number"
@@ -301,8 +305,8 @@ pub(crate) async fn serve_message_stream<S>(
                     // Frames were dropped; close the stream so the client re-fetches from its
                     // last sequence number instead of silently missing messages.
                     tracing::warn!(
-                        group_id = %group_id,
-                        "MessageStream for {device_id} lagged by {n} events; closing"
+                        group_hash = %construct_config::log_id(group_id),
+                        "MessageStream lagged by {n} events; closing",
                     );
                     let _ = tx
                         .send(Err(Status::data_loss(format!(
@@ -345,7 +349,10 @@ async fn subscribe(
             }
             Ok(false) => {}
             Err(e) => {
-                tracing::warn!(group_id = %gid, "MessageStream membership check failed: {e:#}")
+                tracing::warn!(
+                    group_hash = %construct_config::log_id(gid),
+                    "MessageStream membership check failed: {e:#}",
+                )
             }
         }
     }
