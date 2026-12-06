@@ -45,6 +45,16 @@ pub const RESPONSE_TIMEOUT: Duration = Duration::from_millis(500);
 /// How long a single connection attempt may take.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 
+/// How often a connection checks that Redis is still there.
+///
+/// `ConnectionManager` over RESP2 notices a dead socket only when a command fails on it.
+/// A busy connection finds out within a request; an idle one keeps the dead socket until
+/// its next user, which on 2026-12-05 was a registration hours after a Redis restart,
+/// answered INTERNAL "broken pipe" (vault 386). A `PING` this often fails in the user's
+/// place, and that failure is what makes the manager reconnect. One second matches the
+/// stream poll fallback: the window in which a command can still meet the dead socket.
+pub const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
+
 /// Ceiling on the exponential reconnect backoff between attempts.
 pub const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
 
@@ -68,8 +78,25 @@ pub async fn connect(url: &str) -> redis::RedisResult<ConnectionManager> {
 
 /// Same, for callers that need to keep the `Client` (PubSub, which `ConnectionManager`
 /// does not support).
+///
+/// Every manager made here is kept alive by [`LIVENESS_INTERVAL`] pings for the life of the
+/// process: production makes them once at start-up.
 pub async fn manager_for(client: redis::Client) -> redis::RedisResult<ConnectionManager> {
-    ConnectionManager::new_with_config(client, connection_config()).await
+    let manager = ConnectionManager::new_with_config(client, connection_config()).await?;
+    tokio::spawn(keep_alive(manager.clone()));
+    Ok(manager)
+}
+
+/// Pings forever. A failed ping is the point: it is the command that finds the dead socket,
+/// so that a real one does not.
+async fn keep_alive(mut manager: ConnectionManager) {
+    let mut tick = tokio::time::interval(LIVENESS_INTERVAL);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    tick.tick().await;
+    loop {
+        tick.tick().await;
+        let _: redis::RedisResult<()> = redis::cmd("PING").query_async(&mut manager).await;
+    }
 }
 
 #[cfg(test)]
@@ -106,5 +133,66 @@ mod tests {
         assert!(RESPONSE_TIMEOUT <= Duration::from_secs(2));
         assert!(CONNECT_TIMEOUT >= RESPONSE_TIMEOUT);
         assert!(MAX_RECONNECT_DELAY <= Duration::from_secs(5));
+    }
+
+    // ── With Redis ───────────────────────────────────────────────────────────────
+
+    fn redis_url() -> String {
+        std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into())
+    }
+
+    /// A TCP relay in front of Redis whose links the test can cut: what a Redis restart
+    /// does to every client, without restarting the Redis other tests use.
+    async fn relay() -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    ) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let upstream = redis_url()
+            .trim_start_matches("redis://")
+            .trim_end_matches('/')
+            .to_string();
+        let links = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let held = links.clone();
+        tokio::spawn(async move {
+            while let Ok((mut inbound, _)) = listener.accept().await {
+                let upstream = upstream.clone();
+                let link = tokio::spawn(async move {
+                    if let Ok(mut outbound) = tokio::net::TcpStream::connect(&upstream).await {
+                        let _ = tokio::io::copy_bidirectional(&mut inbound, &mut outbound).await;
+                    }
+                });
+                held.lock().unwrap().push(link);
+            }
+        });
+        (format!("redis://127.0.0.1:{port}"), links)
+    }
+
+    /// Stand 380, 2026-12-05 (vault 386): identity's connection sat idle through a Redis
+    /// restart and stayed dead until a command failed on it, hours later, as a registration
+    /// answered INTERNAL "broken pipe". A connection that lost Redis while idle must be live
+    /// again by the time the next command arrives.
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn a_connection_lost_while_idle_serves_the_next_command() {
+        use redis::AsyncCommands;
+        let (url, links) = relay().await;
+        let mut conn = connect(&url).await.expect("connect through the relay");
+        let key = crate::test_support::key("idle-reconnect");
+        let _: () = conn.set_ex(&key, "before", 60).await.unwrap();
+
+        for link in links.lock().unwrap().drain(..) {
+            link.abort();
+        }
+        // Idle, as identity was between registrations; long enough for a reconnect.
+        tokio::time::sleep(Duration::from_secs(3)).await;
+
+        let value: Option<String> = conn
+            .get(&key)
+            .await
+            .expect("the first command after an idle disconnect succeeds");
+        assert_eq!(value.as_deref(), Some("before"));
+        let _: () = conn.del(&key).await.unwrap();
     }
 }

@@ -505,6 +505,48 @@ pub(crate) async fn handle_stream_request(
     Ok(())
 }
 
+/// Client requests one stream may have waiting for its loop. Past this the stream is ended with
+/// `RESOURCE_EXHAUSTED`, the last slot carrying that error. A client sends a heartbeat at open,
+/// a Subscribe and its own sends, so it never comes near; and one stream alone cannot fill
+/// h2's budget of unread small frames for the whole connection (about a hundred).
+pub(crate) const PENDING_REQUESTS: usize = 64;
+
+/// Reads the client's side of a MessageStream for as long as it is open, beside the stream loop
+/// rather than inside it, and hands the requests to the loop in the order they came.
+///
+/// The loop spends whole Redis timeouts inside a poll when Redis is slow or restarting, and a
+/// request frame nobody reads stays in h2's buffer. h2 allows a connection about a hundred small
+/// unread DATA frames in total and then sends GOAWAY ENHANCE_YOUR_CALM (`too_many_data_frames`),
+/// which ends every stream on that connection: behind Caddy, up to 128 users' streams at once
+/// (stand 380, 2026-12-05, vault 386). So frames come off the connection as they arrive and
+/// wait here instead. Order is kept: a heartbeat's answer still follows everything sent before
+/// it (clients and tests use it as a barrier after Subscribe).
+///
+/// `requests` closes when the client's side ends; an error is passed on as the last item.
+pub(crate) async fn read_requests<S>(
+    mut incoming: S,
+    requests: mpsc::Sender<Result<proto::MessageStreamRequest, Status>>,
+) where
+    S: tokio_stream::Stream<Item = Result<proto::MessageStreamRequest, Status>> + Unpin,
+{
+    use tokio_stream::StreamExt;
+    while let Some(item) = incoming.next().await {
+        let item = if item.is_ok() && requests.capacity() <= 1 {
+            Err(Status::resource_exhausted(format!(
+                "more than {} requests waiting on this stream",
+                PENDING_REQUESTS - 1
+            )))
+        } else {
+            item
+        };
+        let last = item.is_err();
+        // Never waits: this is the only sender, and a slot is free (the last one is the error's).
+        if requests.send(item).await.is_err() || last {
+            return;
+        }
+    }
+}
+
 /// Shared validation of opaque and legacy mailbox cursors (read offsets only).
 pub(crate) fn is_valid_mailbox_cursor(cursor: &str) -> bool {
     cursor == "$" || cursor.parse::<construct_queue::MailboxCursor>().is_ok()
@@ -830,6 +872,66 @@ pub(crate) async fn poll_messages(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn heartbeat(timestamp: i64) -> Result<proto::MessageStreamRequest, Status> {
+        Ok(proto::MessageStreamRequest {
+            request: Some(proto::message_stream_request::Request::Heartbeat(
+                proto::Heartbeat { timestamp },
+            )),
+            request_id: timestamp.to_string(),
+            ..Default::default()
+        })
+    }
+
+    /// A loop that takes nothing (waiting on Redis) does not stop the frames being read, up to
+    /// the bound; past it the stream ends with RESOURCE_EXHAUSTED and reading stops (vault 386).
+    #[tokio::test]
+    async fn frames_are_read_while_the_loop_is_busy_up_to_the_bound() {
+        let (requests, mut taken) = mpsc::channel(PENDING_REQUESTS);
+        let frames: Vec<_> = (0..1000).map(heartbeat).collect();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_requests(tokio_stream::iter(frames), requests),
+        )
+        .await
+        .expect("reading never waits for the loop");
+        let got: Vec<_> = std::iter::from_fn(|| taken.try_recv().ok()).collect();
+        assert_eq!(got.len(), PENDING_REQUESTS);
+        let ids: Vec<_> = got[..PENDING_REQUESTS - 1]
+            .iter()
+            .map(|r| r.as_ref().unwrap().request_id.clone())
+            .collect();
+        let expected: Vec<_> = (0..PENDING_REQUESTS as i64 - 1)
+            .map(|i| i.to_string())
+            .collect();
+        assert_eq!(ids, expected, "in the order they came");
+        assert_eq!(
+            got.last().unwrap().as_ref().unwrap_err().code(),
+            tonic::Code::ResourceExhausted
+        );
+    }
+
+    /// Below the bound nothing is refused, and a client error is passed on as the last item.
+    #[tokio::test]
+    async fn requests_reach_the_loop_in_order_and_an_error_is_the_last() {
+        let (requests, mut taken) = mpsc::channel(PENDING_REQUESTS);
+        let mut frames: Vec<_> = (0..PENDING_REQUESTS as i64 - 1).map(heartbeat).collect();
+        frames.push(Err(Status::cancelled("gone")));
+        frames.push(heartbeat(-1));
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            read_requests(tokio_stream::iter(frames), requests),
+        )
+        .await
+        .expect("reading never waits for the loop");
+        let got: Vec<_> = std::iter::from_fn(|| taken.try_recv().ok()).collect();
+        assert_eq!(got.len(), PENDING_REQUESTS);
+        assert!(got[..PENDING_REQUESTS - 1].iter().all(Result::is_ok));
+        assert_eq!(
+            got.last().unwrap().as_ref().unwrap_err().code(),
+            tonic::Code::Cancelled
+        );
+    }
 
     /// Exclusive XREAD-style filter: entries with id strictly greater than `since`.
     /// When `since` is `None`, Redis uses start id `"0"` and returns the whole stream.
