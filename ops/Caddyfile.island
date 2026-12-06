@@ -1,6 +1,22 @@
 {
 	grace_period 10s
 	admin 127.0.0.1:2019
+	# Caddy's runtime log keeps no one's address or account. On an upstream error it logs the
+	# whole request: on 2026-12-06 production's log held 108 lines of client IP with the
+	# X-User-Id and X-Device-Id headers, written by every connected client while messaging
+	# restarted during a deploy, i.e. an IP-to-account map the privacy policy (2.10) says we
+	# do not keep. Every request header goes, not a list of them: a header added later would
+	# otherwise be logged until someone noticed. TLS handshake errors, which carry the address
+	# in the message text where no filter reaches, are logged only at debug. Checked by
+	# scripts/check-caddy-logs.py; vault task 391.
+	log default {
+		format filter {
+			request>headers delete
+			request>remote_ip delete
+			request>client_ip delete
+			request>remote_port delete
+		}
+	}
 }
 
 # See ops/Caddyfile: flush_interval -1 only on MessageStream, not unary.
