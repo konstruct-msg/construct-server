@@ -3,6 +3,7 @@
 
 check-log-fields.py: what an info/warn/error line may say about a person.
 check-log-retention.py: every deployed container rotates its log.
+check-caddy-logs.py: Caddy's log keeps no client address and no request header.
 Vault security/server-metadata-per-message-2026-12.md, task 391.
 """
 import importlib.util
@@ -23,6 +24,7 @@ def load(name):
 
 fields = load("check-log-fields")
 retention = load("check-log-retention")
+caddy = load("check-caddy-logs")
 
 
 def rust_findings(body: str) -> list[str]:
@@ -134,6 +136,75 @@ class LogRetention(unittest.TestCase):
     def test_a_volume_is_not_a_service(self):
         # `data:` under volumes must not be read as a service without logging.
         self.assertEqual(compose_findings(COMPOSE_GOOD), [])
+
+
+CADDY_GOOD = """\
+{
+\tadmin 127.0.0.1:2019
+\tlog default {
+\t\tformat filter {
+\t\t\trequest>headers delete
+\t\t\trequest>remote_ip delete
+\t\t\trequest>client_ip delete
+\t\t\trequest>remote_port delete
+\t\t}
+\t}
+}
+
+(snippet) {
+\treverse_proxy h2c://messaging:50053
+}
+
+{$INSTANCE_DOMAIN} {
+\timport snippet
+\theader {
+\t\t-Server
+\t}
+}
+"""
+
+
+def caddy_findings(text: str) -> list[str]:
+    with tempfile.TemporaryDirectory() as d:
+        path = Path(d) / "Caddyfile"
+        path.write_text(text)
+        return caddy.problems_in(path)
+
+
+class CaddyLogs(unittest.TestCase):
+    def test_the_filtered_file_passes(self):
+        self.assertEqual(caddy_findings(CADDY_GOOD), [])
+
+    def test_each_field_must_be_deleted(self):
+        # Listed here, not read from caddy.REQUIRED: a field dropped from that list must fail this.
+        for field in ("request>headers", "request>remote_ip", "request>client_ip", "request>remote_port"):
+            found = caddy_findings(CADDY_GOOD.replace(f"\t\t\t{field} delete\n", ""))
+            self.assertTrue(any(field in p for p in found), (field, found))
+
+    def test_a_masked_ip_is_not_a_deleted_one(self):
+        found = caddy_findings(CADDY_GOOD.replace("request>client_ip delete", "request>client_ip ip_mask 16 32"))
+        self.assertTrue(found)
+
+    def test_no_filter_at_all_is_refused(self):
+        start = CADDY_GOOD.index("\tlog default")
+        end = CADDY_GOOD.index("\t}\n}\n") + 3
+        self.assertTrue(caddy_findings(CADDY_GOOD[:start] + CADDY_GOOD[end:]))
+
+    def test_an_access_log_in_a_site_is_refused(self):
+        text = CADDY_GOOD.replace("\timport snippet\n", "\timport snippet\n\tlog\n")
+        self.assertTrue(any("access log" in p for p in caddy_findings(text)))
+        text = CADDY_GOOD.replace("\timport snippet\n", "\timport snippet\n\tlog {\n\t\toutput stdout\n\t}\n")
+        self.assertTrue(any("access log" in p for p in caddy_findings(text)))
+
+    def test_comments_neither_break_the_parse_nor_hide_a_line(self):
+        # A trailing comment on a filter line, and a brace inside a comment, are just comments.
+        text = CADDY_GOOD.replace("request>headers delete", "request>headers delete # every one of them")
+        text = text.replace("\theader {", "\t# a stray { in a comment\n\theader {")
+        self.assertEqual(caddy_findings(text), [])
+
+    def test_a_filter_in_a_comment_does_not_count(self):
+        commented = "\n".join("# " + l if "delete" in l else l for l in CADDY_GOOD.split("\n"))
+        self.assertTrue(caddy_findings(commented))
 
 
 if __name__ == "__main__":
