@@ -89,12 +89,10 @@ pub(crate) async fn create_group(
     })?;
 
     info!(
-        group_id = %group_id,
-        device_id = %device_id,
-        user_id = %user_id,
+        group_hash = %construct_config::log_id(group_id),
         max_members = req.max_members,
         threads_enabled = req.threads_enabled,
-        "Group created"
+        "Group created",
     );
 
     crate::metrics::inc_groups_created();
@@ -292,10 +290,10 @@ pub(crate) async fn dissolve_group(
     crate::metrics::observe_group_size(member_count as u64);
 
     info!(
-        group_id = %group_id,
-        device_id = %device_id,
+        group_hash = %construct_config::log_id(group_id),
+        device_hash = %construct_config::log_id(&device_id),
         member_count = member_count,
-        "Group dissolved (soft-delete, hard-delete after 24h)"
+        "Group dissolved (soft-delete, hard-delete after 24h)",
     );
 
     Ok(Response::new(proto::DissolveGroupResponse {

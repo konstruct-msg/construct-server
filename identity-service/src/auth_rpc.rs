@@ -336,7 +336,10 @@ impl AuthService for IdentityGrpcService {
             match queue.is_token_invalidated(&claims.jti).await {
                 Ok(result) => result,
                 Err(e) => {
-                    tracing::error!(error = %e, "Redis unavailable during token check — failing closed");
+                    tracing::error!(
+                        error = %e,
+                        "Redis unavailable during token check — failing closed",
+                    );
                     true
                 }
             }
@@ -773,7 +776,11 @@ impl AuthService for IdentityGrpcService {
             server_signature_hybrid,
         };
 
-        tracing::info!(user_id = %user_id, expires_at = %expires_at, "Issued sender certificate");
+        tracing::info!(
+            user_hash = %construct_config::log_id(user_id),
+            expires_at = %expires_at,
+            "Issued sender certificate",
+        );
 
         Ok(Response::new(proto::GetSenderCertificateResponse {
             certificate: cert.encode_to_vec(),
@@ -883,9 +890,8 @@ impl AuthService for IdentityGrpcService {
         }
 
         tracing::info!(
-            approver_user_id = %user_id,
-            new_device_id = %req.pending_device_id,
-            "Join request approved — device linked"
+            approver_hash = %construct_config::log_id(user_id),
+            "Join request approved — device linked",
         );
 
         // The tokens are the new device's; the approver has its own.
@@ -925,16 +931,20 @@ impl AuthService for IdentityGrpcService {
         // (fail-safe: degrade to the stricter tier, never fail issuance outright).
         let registered_at: Option<chrono::DateTime<chrono::Utc>> =
             match uuid::Uuid::parse_str(&user_id) {
-                Ok(uid) => sqlx::query_scalar(
-                    "SELECT MIN(registered_at) FROM devices WHERE user_id = $1",
-                )
-                .bind(uid)
-                .fetch_one(self.context.db_pool.as_ref())
-                .await
-                .unwrap_or_else(|e| {
-                    tracing::warn!(user_id = %user_id, "issue_tokens: account-age lookup failed — applying young cap: {}", e);
-                    None
-                }),
+                Ok(uid) => {
+                    sqlx::query_scalar("SELECT MIN(registered_at) FROM devices WHERE user_id = $1")
+                        .bind(uid)
+                        .fetch_one(self.context.db_pool.as_ref())
+                        .await
+                        .unwrap_or_else(|e| {
+                            tracing::warn!(
+                                user_hash = %construct_config::log_id(&user_id),
+                                "issue_tokens: account-age lookup failed — applying young cap: {}",
+                                e,
+                            );
+                            None
+                        })
+                }
                 Err(_) => None,
             };
         let (effective_cap, mature) = effective_issuance_cap(
@@ -997,10 +1007,10 @@ impl AuthService for IdentityGrpcService {
         };
         if grant == 0 {
             tracing::info!(
-                user_id = %user_id,
+                user_hash = %construct_config::log_id(&user_id),
                 cap = effective_cap,
                 tier = if mature { "full" } else { "young" },
-                "issue_tokens: hourly cap reached"
+                "issue_tokens: hourly cap reached",
             );
             return Err(Status::resource_exhausted(format!(
                 "token issuance rate limit exceeded ({}/hr{})",

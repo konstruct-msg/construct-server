@@ -174,7 +174,7 @@ impl<'a> DeliveryManager<'a> {
         since_id: Option<&str>,
         count: usize,
     ) -> Result<Vec<(String, HashMap<String, Vec<u8>>)>> {
-        let start_id = Self::stream_start_id(stream_key, since_id);
+        let start_id = Self::stream_start_id(since_id);
 
         // Use construct-redis xread_binary for binary data (MessagePack)
         let options = StreamReadOptions {
@@ -239,7 +239,7 @@ impl<'a> DeliveryManager<'a> {
     }
 
     /// Keep the existing cursor normalization, borrowing already-valid offsets.
-    pub(crate) fn stream_start_id<'s>(stream_key: &str, since_id: Option<&'s str>) -> Cow<'s, str> {
+    pub(crate) fn stream_start_id(since_id: Option<&str>) -> Cow<'_, str> {
         let Some(id) = since_id else {
             return Cow::Borrowed("0");
         };
@@ -250,8 +250,8 @@ impl<'a> DeliveryManager<'a> {
             return Cow::Owned(format!("{id}-0"));
         }
         tracing::warn!(
-            stream_key = %stream_key, invalid_id = %id,
-            "Invalid Redis Stream ID format - expected '{{timestamp}}-{{sequence}}', resetting to '0'"
+            invalid_cursor = %id,
+            "Invalid Redis Stream ID format - expected '{{timestamp}}-{{sequence}}', resetting to '0'",
         );
         Cow::Borrowed("0")
     }
@@ -274,8 +274,8 @@ impl<'a> DeliveryManager<'a> {
     ) -> Result<(MailboxEntries, MailboxEntries)> {
         let user_key = format!("{}:offline:{user_id}", self.delivery_queue_prefix);
         let device_key = format!("{user_key}:{device_id}");
-        let device_start = Self::stream_start_id(&device_key, since_id);
-        let user_start = Self::stream_start_id(&user_key, user_since_id);
+        let device_start = Self::stream_start_id(since_id);
+        let user_start = Self::stream_start_id(user_since_id);
         let reply = self
             .client
             .xread_binary_grouped(
@@ -338,8 +338,12 @@ impl<'a> DeliveryManager<'a> {
                         tracing::debug!(stream_id = %id, user_id, device_id, error = %e,
                             "Skipping unparseable entry in device stream");
                     } else {
-                        tracing::warn!(stream_id = %id, user_id, error = %e,
-                            "Skipping unparseable Redis stream entry (re-send message or DEL stream if written with broken to_vec)");
+                        tracing::warn!(
+                            stream_id = %id,
+                            user_hash = %construct_config::log_id(user_id),
+                            error = %e,
+                            "Skipping unparseable Redis stream entry (re-send message or DEL stream if written with broken to_vec)",
+                        );
                     }
                     None
                 }
@@ -451,22 +455,17 @@ impl<'a> DeliveryManager<'a> {
         // A reply that is an error, or is missing, is a write that did not land.
         let landed = |slot: usize| match replies.get(slot) {
             Some(redis::Value::ServerError(e)) => {
-                // Reconstruct a mailbox name only on failure, not into a retained Vec per send.
-                let stream_key = if user_slot == Some(slot) {
-                    Cow::Borrowed(user_stream_key.as_str())
-                } else if let Some(device) = slot
-                    .checked_sub(first_device_slot)
-                    .and_then(|i| device_ids.get(i))
-                {
-                    Cow::Owned(format!("{user_stream_key}:{device}"))
+                // Which kind of mailbox, not its name: the name carries the account and device.
+                let mailbox = if user_slot == Some(slot) {
+                    "user"
                 } else {
-                    Cow::Borrowed("")
+                    "device"
                 };
                 tracing::warn!(
                     error = %e,
-                    user_id = %user_id,
-                    stream_key = %stream_key,
-                    "Failed to write to a mailbox stream — the other copies are unaffected"
+                    mailbox,
+                    user_hash = %construct_config::log_id(user_id),
+                    "Failed to write to a mailbox stream — the other copies are unaffected",
                 );
                 false
             }
@@ -503,11 +502,9 @@ impl<'a> DeliveryManager<'a> {
         // "dispatched", no entry could be found eleven seconds later, and deciding whether they had
         // ever been written took hours because this line had been filtered out in production).
         if let Some(redis::Value::BulkString(id)) = user_slot.and_then(|slot| replies.get(slot)) {
-            tracing::info!(
-                stream_key = %user_stream_key,
-                message_id = %envelope.message_id,
+            tracing::debug!(
                 stream_id = %String::from_utf8_lossy(id),
-                "Wrote message to offline stream"
+                "Wrote message to offline stream",
             );
         }
         tracing::debug!(
@@ -658,7 +655,10 @@ impl<'a> DeliveryManager<'a> {
                     && let Some(removed) = newest_removed
                     && let Err(e) = self.record_deleted(&key, &removed).await
                 {
-                    tracing::warn!(error = %e, "mailbox trim not recorded — a gap there goes unreported");
+                    tracing::warn!(
+                        error = %e,
+                        "mailbox trim not recorded — a gap there goes unreported",
+                    );
                 }
             }
 
@@ -726,7 +726,7 @@ impl<'a> DeliveryManager<'a> {
             .purge_sender_from_one_stream(&user_key, sender_id)
             .await
             .unwrap_or_else(|e| {
-                tracing::warn!(stream_key = %user_key, error = %e, "purge_messages_from_sender: failed on user stream");
+                tracing::warn!(error = %e, "purge_messages_from_sender: failed on user stream");
                 0
             });
 
@@ -749,7 +749,10 @@ impl<'a> DeliveryManager<'a> {
                     .purge_sender_from_one_stream(&key, sender_id)
                     .await
                     .unwrap_or_else(|e| {
-                        tracing::warn!(stream_key = %key, error = %e, "purge_messages_from_sender: failed on device stream");
+                        tracing::warn!(
+                            error = %e,
+                            "purge_messages_from_sender: failed on device stream",
+                        );
                         0
                     });
             }
@@ -815,10 +818,9 @@ impl<'a> DeliveryManager<'a> {
             .context("XDEL failed")?;
 
         tracing::info!(
-            stream_key = %stream_key,
-            sender_id = %target_sender_id,
+            sender_hash = %construct_config::log_id(target_sender_id),
             deleted = count,
-            "Purged queued messages from blocked sender"
+            "Purged queued messages from blocked sender",
         );
         Ok(count)
     }
@@ -969,20 +971,14 @@ mod tests {
     #[test]
     fn normalized_read_offsets_keep_special_and_invalid_id_behavior() {
         for id in ["0", "$", "*", "100-0", "100-42"] {
-            let normalized = DeliveryManager::stream_start_id("mailbox", Some(id));
+            let normalized = DeliveryManager::stream_start_id(Some(id));
             assert_eq!(normalized, id);
             assert!(matches!(normalized, Cow::Borrowed(_)));
         }
-        assert_eq!(
-            DeliveryManager::stream_start_id("mailbox", Some("100")),
-            "100-0"
-        );
+        assert_eq!(DeliveryManager::stream_start_id(Some("100")), "100-0");
         for invalid in ["", "not-an-id", "1-2-3", "-1", "1-", "18446744073709551616"] {
-            assert_eq!(
-                DeliveryManager::stream_start_id("mailbox", Some(invalid)),
-                "0"
-            );
+            assert_eq!(DeliveryManager::stream_start_id(Some(invalid)), "0");
         }
-        assert_eq!(DeliveryManager::stream_start_id("mailbox", None), "0");
+        assert_eq!(DeliveryManager::stream_start_id(None), "0");
     }
 }

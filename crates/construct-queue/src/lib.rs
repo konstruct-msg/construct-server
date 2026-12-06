@@ -499,18 +499,12 @@ impl MessageQueue {
         }
         let user_key = format!("{}:offline:{user_id}", self.delivery_queue_prefix);
         let device_key = device_id.map(|d| format!("{user_key}:{d}"));
-        let mut device = delivery::DeliveryManager::stream_start_id(
-            device_key.as_deref().unwrap_or(&user_key),
-            since,
-        );
-        let mut user = delivery::DeliveryManager::stream_start_id(
-            &user_key,
-            if device_id.is_some() {
-                user_since
-            } else {
-                since
-            },
-        );
+        let mut device = delivery::DeliveryManager::stream_start_id(since);
+        let mut user = delivery::DeliveryManager::stream_start_id(if device_id.is_some() {
+            user_since
+        } else {
+            since
+        });
         // There is no device source for a legacy device-less `$` request.
         if device_id.is_none() && device == "$" {
             device = Cow::Borrowed("0");

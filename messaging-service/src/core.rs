@@ -48,7 +48,11 @@ pub(crate) async fn fetch_recipient_device_ids_for_user(
     match construct_db::get_active_device_ids(db_pool, &uid).await {
         Ok(devices) => devices,
         Err(e) => {
-            tracing::warn!(error = %e, recipient = %recipient_id, "Failed to fetch recipient devices for fan-out");
+            tracing::warn!(
+                error = %e,
+                recipient_hash = %construct_config::log_id(recipient_id),
+                "Failed to fetch recipient devices for fan-out",
+            );
             vec![]
         }
     }
@@ -275,7 +279,10 @@ pub async fn dispatch_envelope(
         let mut conn = app_context.redis_conn.clone();
         match construct_queue::is_message_duplicate(&mut conn, &dedup_key).await {
             Ok(true) => {
-                tracing::debug!(message_id = %message_id, "Duplicate message_id — skipping (idempotent retry)");
+                tracing::debug!(
+                    message_id = %message_id,
+                    "Duplicate message_id — skipping (idempotent retry)",
+                );
                 construct_metrics::MSG_DEDUP_HIT_TOTAL
                     .with_label_values(&["dispatch"])
                     .inc();
@@ -306,7 +313,10 @@ pub async fn dispatch_envelope(
             }
             Ok(false) => {}
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to check user_blocks — proceeding with delivery");
+                tracing::warn!(
+                    error = %e,
+                    "Failed to check user_blocks — proceeding with delivery",
+                );
             }
         }
     }
@@ -321,7 +331,7 @@ pub async fn dispatch_envelope(
         tracing::warn!(
             recipient_hash = %redactor.id(recipient_id),
             active_devices = active_devices.len(),
-            "Envelope named a device that is not active for its recipient — delivering to all              devices rather than dropping it"
+            "Envelope named a device that is not active for its recipient — delivering to all              devices rather than dropping it",
         );
     }
     let t_lock = std::time::Instant::now();
@@ -341,8 +351,7 @@ pub async fn dispatch_envelope(
         if let Err(e) = queue.mark_message_dispatched(&dedup_key).await {
             tracing::warn!(
                 error = %e,
-                message_id = %message_id,
-                "Failed to mark message dispatched after mailbox write — retry may duplicate"
+                "Failed to mark message dispatched after mailbox write — retry may duplicate",
             );
         }
     }
@@ -366,7 +375,8 @@ pub async fn dispatch_envelope(
     );
 
     let elapsed = t_start.elapsed();
-    tracing::info!(
+    // One line per message, naming both ends: debug only (vault task 391).
+    tracing::debug!(
         elapsed_ms = elapsed.as_millis(),
         sender_hash = %redactor.id(sender_id),
         recipient_hash = %redactor.id(recipient_id),

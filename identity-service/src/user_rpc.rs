@@ -365,9 +365,9 @@ impl UserService for IdentityGrpcService {
         tracing::info!(
             target: "audit",
             event_type = "ACCOUNT_DELETION",
-            user_id = %user_id,
+            user_hash = %construct_config::log_id(user_id),
             reason = req.reason.as_deref().unwrap_or("user_request"),
-            "GDPR: Account deleted"
+            "GDPR: Account deleted",
         );
 
         Ok(Response::new(proto::DeleteAccountResponse {
@@ -413,7 +413,12 @@ impl UserService for IdentityGrpcService {
             "devices": device_list,
         });
 
-        tracing::info!(target: "audit", event_type = "DATA_EXPORT", user_id = %user_id, "GDPR: User data exported");
+        tracing::info!(
+            target: "audit",
+            event_type = "DATA_EXPORT",
+            user_hash = %construct_config::log_id(user_id),
+            "GDPR: User data exported",
+        );
 
         Ok(Response::new(proto::ExportUserDataResponse {
             data: export_data.to_string(),
@@ -718,8 +723,8 @@ impl UserService for IdentityGrpcService {
                     notification_client.record_failure();
                     tracing::warn!(
                         error = %e,
-                        to_user = %to_user_id,
-                        "Failed to send contact_request_received push"
+                        to_user_hash = %construct_config::log_id(to_user_id),
+                        "Failed to send contact_request_received push",
                     );
                 }
             }
@@ -872,7 +877,11 @@ impl UserService for IdentityGrpcService {
                         }
                         Err(e) => {
                             notification_client.record_failure();
-                            tracing::warn!(error = %e, to_user = %sender_id, "Failed to send contact_request_accepted push");
+                            tracing::warn!(
+                                error = %e,
+                                to_user_hash = %construct_config::log_id(sender_id),
+                                "Failed to send contact_request_accepted push",
+                            );
                         }
                     }
                 }

@@ -69,9 +69,8 @@ pub fn verify_access_token(
         && header_uid != claims.sub
     {
         tracing::warn!(
-            header_user = %header_uid,
-            token_sub = %claims.sub,
-            "x-user-id does not match token subject — rejecting (possible spoof)"
+            token_sub_hash = %construct_config::log_id(&claims.sub),
+            "x-user-id does not match token subject — rejecting (possible spoof)",
         );
         return Err(Status::permission_denied(
             "x-user-id does not match authenticated user",
@@ -84,9 +83,8 @@ pub fn verify_access_token(
         && header_did != claim_did
     {
         tracing::warn!(
-            header_device = %header_did,
-            token_device = %claim_did,
-            "x-device-id does not match token device_id — rejecting (possible spoof)"
+            token_device_hash = %construct_config::log_id(claim_did),
+            "x-device-id does not match token device_id — rejecting (possible spoof)",
         );
         return Err(Status::permission_denied(
             "x-device-id does not match authenticated device",
@@ -200,8 +198,6 @@ pub(crate) mod tests {
             grpc_keepalive_interval_secs: 45,
             grpc_keepalive_timeout_secs: 5,
             logging: LoggingConfig {
-                enable_message_metadata: false,
-                enable_user_identifiers: false,
                 redactor: construct_config::LogRedactor::new("test-salt"),
             },
             security: SecurityConfig {

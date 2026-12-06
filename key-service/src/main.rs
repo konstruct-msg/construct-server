@@ -102,18 +102,22 @@ impl KeyServiceContext {
             .await
             .context("Failed to connect to Redis")?;
 
-        let notification_client = env::var("NOTIFICATION_SERVICE_URL")
-            .ok()
-            .and_then(|url| match NotificationClient::new(&url) {
-                Ok(c) => {
-                    info!("Notification service client configured (low-prekey alerts enabled)");
-                    Some(c)
-                }
-                Err(e) => {
-                    tracing::warn!(error = %e, "Failed to create notification client — low-prekey alerts disabled");
-                    None
-                }
-            });
+        let notification_client =
+            env::var("NOTIFICATION_SERVICE_URL").ok().and_then(
+                |url| match NotificationClient::new(&url) {
+                    Ok(c) => {
+                        info!("Notification service client configured (low-prekey alerts enabled)");
+                        Some(c)
+                    }
+                    Err(e) => {
+                        tracing::warn!(
+                            error = %e,
+                            "Failed to create notification client — low-prekey alerts disabled",
+                        );
+                        None
+                    }
+                },
+            );
 
         // Optional server bundle signing key
         let bundle_signing_key = match env::var("BUNDLE_SIGNING_KEY") {
@@ -135,7 +139,10 @@ impl KeyServiceContext {
                     }
                 }
                 Err(e) => {
-                    tracing::warn!(error = %e, "Failed to decode BUNDLE_SIGNING_KEY — bundle signing disabled");
+                    tracing::warn!(
+                        error = %e,
+                        "Failed to decode BUNDLE_SIGNING_KEY — bundle signing disabled",
+                    );
                     None
                 }
             },
@@ -296,7 +303,11 @@ async fn check_otpk_drain(redis: &mut redis::aio::ConnectionManager, user_id: &s
     let count: Option<i64> = match redis::Cmd::get(&key).query_async(redis).await {
         Ok(c) => c,
         Err(e) => {
-            tracing::error!(error = %e, %user_id, "Redis unavailable for OTPK drain check — fail-open");
+            tracing::error!(
+                error = %e,
+                user_hash = %construct_config::log_id(user_id),
+                "Redis unavailable for OTPK drain check — fail-open",
+            );
             construct_metrics::record_abuse_fail_open("otpk_drain_check");
             return true;
         }
@@ -304,10 +315,10 @@ async fn check_otpk_drain(redis: &mut redis::aio::ConnectionManager, user_id: &s
     let exceeded = drain_reached(count.unwrap_or(0));
     if exceeded {
         tracing::warn!(
-            %user_id,
+            user_hash = %construct_config::log_id(user_id),
             count = count.unwrap_or(0),
             threshold = OTPK_DRAIN_THRESHOLD_PER_HOUR,
-            "OTPK drain threshold exceeded — rejecting bundle fetch"
+            "OTPK drain threshold exceeded — rejecting bundle fetch",
         );
     }
     !exceeded
@@ -399,15 +410,19 @@ async fn record_otpk_consumption(redis: &mut redis::aio::ConnectionManager, user
     match result {
         Ok(count) if count > OTPK_DRAIN_THRESHOLD_PER_HOUR as i64 => {
             tracing::warn!(
-                %user_id,
+                user_hash = %construct_config::log_id(user_id),
                 count,
                 threshold = OTPK_DRAIN_THRESHOLD_PER_HOUR,
-                "OTPK drain threshold exceeded after consumption"
+                "OTPK drain threshold exceeded after consumption",
             );
         }
         Ok(_) => {}
         Err(e) => {
-            tracing::error!(error = %e, %user_id, "Redis unavailable for OTPK drain record");
+            tracing::error!(
+                error = %e,
+                user_hash = %construct_config::log_id(user_id),
+                "Redis unavailable for OTPK drain record",
+            );
             construct_metrics::record_abuse_fail_open("otpk_drain_record");
         }
     }
@@ -468,7 +483,10 @@ impl KeyService for KeyGrpcService {
                 .invoke_async(&mut redis)
                 .await
                 .map_err(|e| {
-                    tracing::warn!(error = %e, "Redis unavailable for bundle rate-limit — failing closed");
+                    tracing::warn!(
+                        error = %e,
+                        "Redis unavailable for bundle rate-limit — failing closed",
+                    );
                     Status::unavailable("Service temporarily unavailable")
                 })?;
             if count > BUNDLE_RATE_LIMIT_PER_MIN {
@@ -695,7 +713,10 @@ impl KeyService for KeyGrpcService {
                 .invoke_async(&mut redis)
                 .await
                 .map_err(|e| {
-                    tracing::warn!(error = %e, "Redis unavailable for the replace limit — failing closed");
+                    tracing::warn!(
+                        error = %e,
+                        "Redis unavailable for the replace limit — failing closed",
+                    );
                     Status::unavailable("Service temporarily unavailable")
                 })?;
             if !core::replace_allowed(count) {
@@ -925,10 +946,10 @@ impl KeyService for KeyGrpcService {
         .await
         .map_err(|e| Status::internal(e.to_string()))?;
         tracing::info!(
-            device_id = %req.device_id,
+            device_hash = %construct_config::log_id(&req.device_id),
             reason,
             epoch = new_spk_rotation_epoch,
-            "Signed pre-key rotated"
+            "Signed pre-key rotated",
         );
 
         // Rotate Kyber SPK if provided in the same request (keeps both keys in sync)
@@ -1143,7 +1164,10 @@ impl KeyService for KeyGrpcService {
                 .invoke_async(&mut redis)
                 .await
                 .map_err(|e| {
-                    tracing::warn!(error = %e, "Redis unavailable for bundle rate-limit — failing closed");
+                    tracing::warn!(
+                        error = %e,
+                        "Redis unavailable for bundle rate-limit — failing closed",
+                    );
                     Status::unavailable("Service temporarily unavailable")
                 })?;
             if count > BUNDLE_RATE_LIMIT_PER_MIN {
@@ -1363,17 +1387,21 @@ async fn maybe_nudge_hybrid_republish(
         })
         .await
     {
-        Ok(_) => tracing::info!(
-            user_id,
-            device_id,
-            "Hybrid republish nudge sent (bundle has hybrid identity but no SPK hybrid signature)"
-        ),
-        Err(e) => tracing::warn!(
-            error = %e,
-            user_id,
-            device_id,
-            "Failed to send hybrid republish nudge"
-        ),
+        Ok(_) => {
+            tracing::info!(
+                user_hash = %construct_config::log_id(user_id),
+                device_hash = %construct_config::log_id(device_id),
+                "Hybrid republish nudge sent (bundle has hybrid identity but no SPK hybrid signature)",
+            )
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                user_hash = %construct_config::log_id(user_id),
+                device_hash = %construct_config::log_id(device_id),
+                "Failed to send hybrid republish nudge",
+            )
+        }
     }
 }
 
@@ -1413,8 +1441,16 @@ async fn maybe_wake_key_rotation(
         })
         .await
     {
-        Ok(_) => tracing::info!(user_id, "Key rotation wake sent"),
-        Err(e) => tracing::warn!(error = %e, user_id, "Failed to send key rotation wake"),
+        Ok(_) => {
+            tracing::info!(user_hash = %construct_config::log_id(user_id), "Key rotation wake sent")
+        }
+        Err(e) => {
+            tracing::warn!(
+                error = %e,
+                user_hash = %construct_config::log_id(user_id),
+                "Failed to send key rotation wake",
+            )
+        }
     }
 }
 
@@ -1435,8 +1471,8 @@ async fn maybe_notify_low_prekeys(
             Err(e) => {
                 tracing::warn!(
                     error = %e,
-                    device_id,
-                    "Failed to read prekey count for low-prekey check"
+                    device_hash = %construct_config::log_id(device_id),
+                    "Failed to read prekey count for low-prekey check",
                 );
                 false
             }
@@ -1454,18 +1490,22 @@ async fn maybe_notify_low_prekeys(
             })
             .await
         {
-            Ok(_) => tracing::info!(
-                user_id,
-                device_id,
-                exhausted = !otp_was_consumed,
-                "Low-prekey replenishment notification sent"
-            ),
-            Err(e) => tracing::warn!(
-                error = %e,
-                user_id,
-                device_id,
-                "Failed to send low-prekey replenishment notification"
-            ),
+            Ok(_) => {
+                tracing::info!(
+                    user_hash = %construct_config::log_id(user_id),
+                    device_hash = %construct_config::log_id(device_id),
+                    exhausted = !otp_was_consumed,
+                    "Low-prekey replenishment notification sent",
+                )
+            }
+            Err(e) => {
+                tracing::warn!(
+                    error = %e,
+                    user_hash = %construct_config::log_id(user_id),
+                    device_hash = %construct_config::log_id(device_id),
+                    "Failed to send low-prekey replenishment notification",
+                )
+            }
         }
     }
 }

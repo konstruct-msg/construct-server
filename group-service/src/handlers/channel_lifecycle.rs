@@ -73,8 +73,7 @@ pub(crate) async fn create_channel(
             .await;
 
     info!(
-        channel_id = %record.channel_id,
-        owner_device_id = %device_id,
+        channel_hash = %construct_config::log_id(record.channel_id),
         visibility = %visibility,
         "Channel created",
     );
@@ -211,7 +210,7 @@ pub(crate) async fn delete_channel(
         .map_err(|e| Status::internal(format!("Failed to delete channel: {}", e)))?;
 
     crate::metrics::inc_channels_deleted();
-    info!(channel_id = %channel_id, "Channel soft-deleted");
+    info!(channel_hash = %construct_config::log_id(channel_id), "Channel soft-deleted");
 
     Ok(Response::new(proto::DeleteChannelResponse {
         success: true,

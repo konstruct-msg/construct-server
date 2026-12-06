@@ -84,7 +84,10 @@ impl MediaService for MediaGrpcService {
         let req = request.into_inner();
 
         if !self.context.mint_limiter.check_and_record(user_id) {
-            warn!(user_id = %user_id, "Media upload token rate limit exceeded");
+            warn!(
+                user_hash = %construct_config::log_id(user_id),
+                "Media upload token rate limit exceeded",
+            );
             return Err(Status::resource_exhausted(format!(
                 "Upload token rate limit exceeded (max {} per hour)",
                 self.context.media_config.rate_limit_per_hour
@@ -119,11 +122,12 @@ impl MediaService for MediaGrpcService {
             .map(|dt| dt.to_rfc3339())
             .unwrap_or_default();
 
+        // The uploader or the object, never both: together they are the owner column the schema
+        // does not keep (vault task 391).
         info!(
-            user_id = %user_id,
-            media_id = %token.media_id,
+            user_hash = %construct_config::log_id(user_id),
             max_size = max_size,
-            "Issued media upload token"
+            "Issued media upload token",
         );
 
         Ok(Response::new(proto::GenerateUploadTokenResponse {
@@ -149,8 +153,6 @@ impl MediaService for MediaGrpcService {
         let mut media_id: Option<String> = None;
         let mut expected_hash: Option<String> = None;
         let mut token_max_size: i64 = self.context.media_config.max_file_size as i64;
-        // Bound into the HMAC at mint time — used for audit logs on the capability path.
-        let mut uploader_user_id: Option<Uuid> = None;
 
         while let Some(chunk_msg) = stream
             .message()
@@ -183,7 +185,6 @@ impl MediaService for MediaGrpcService {
                     .min(self.context.media_config.max_file_size as i64);
 
                 media_id = Some(claims.media_id.clone());
-                uploader_user_id = Some(claims.user_id);
 
                 let state = core::UploadState::new(
                     &self.context.media_config.storage_dir,
@@ -281,11 +282,10 @@ impl MediaService for MediaGrpcService {
             .unwrap_or_default();
 
         info!(
-            media_id = %mid,
-            user_id = %uploader_user_id.unwrap_or(Uuid::nil()),
+            media_hash = %construct_config::log_id(&mid),
             size = total_size,
             max_size = token_max_size,
-            "Media uploaded successfully"
+            "Media uploaded successfully",
         );
 
         Ok(Response::new(proto::UploadMediaResponse {
@@ -693,8 +693,6 @@ mod tests {
             grpc_keepalive_interval_secs: 45,
             grpc_keepalive_timeout_secs: 5,
             logging: LoggingConfig {
-                enable_message_metadata: false,
-                enable_user_identifiers: false,
                 redactor: construct_config::LogRedactor::new("test"),
             },
             security: SecurityConfig {

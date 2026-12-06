@@ -47,7 +47,7 @@ impl StickerGrpcService {
         if self.limiter.check_and_record(ip.clone()) {
             Ok(())
         } else {
-            warn!(ip = %ip, "sticker rate limit exceeded");
+            warn!(ip_hash = %construct_config::log_id(&ip), "sticker rate limit exceeded");
             Err(Status::resource_exhausted("sticker rate limit exceeded"))
         }
     }
@@ -227,7 +227,10 @@ impl StickerService for StickerGrpcService {
                 let item = match stickers::get_blob(&pool, &sha).await {
                     Ok(Some(data)) => Ok(proto::GetStickerPackBlobsResponse { sha256: sha, data }),
                     Ok(None) => {
-                        error!(sha256 = %hex::encode(&sha), "manifest names a blob the store lacks");
+                        error!(
+                            sha256 = %hex::encode(&sha),
+                            "manifest names a blob the store lacks",
+                        );
                         Err(Status::data_loss("pack is missing a blob"))
                     }
                     Err(e) => {

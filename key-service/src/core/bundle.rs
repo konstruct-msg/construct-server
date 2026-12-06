@@ -73,10 +73,10 @@ fn warn_if_spk_aging(bundle: &PreKeyBundle) {
             let age_secs = (now - ts).num_seconds();
             if age_secs > SPK_WARN_AGE_SECS {
                 tracing::warn!(
-                    device_id = %bundle.device_id,
+                    device_hash = %construct_config::log_id(&bundle.device_id),
                     age_days = age_secs / 86400,
                     label,
-                    "SPK aging: client will reject in <2 days if key not rotated"
+                    "SPK aging: client will reject in <2 days if key not rotated",
                 );
             }
         }
@@ -88,12 +88,8 @@ fn warn_if_spk_aging(bundle: &PreKeyBundle) {
     // epoch == 0 means the Kyber SPK was never uploaded; the bundle is incomplete.
     // Clients will refuse to initiate a PQ session against such a bundle.
     if bundle.crypto_suite == "0x10" && bundle.kyber_spk_rotation_epoch == 0 {
-        tracing::warn!(
-            device_id = %bundle.device_id,
-            crypto_suite = %bundle.crypto_suite,
-            "PQ device has kyber_spk_rotation_epoch=0 — Kyber SPK was never uploaded; \
-             clients will reject this bundle for PQ session init"
-        );
+        tracing::warn!(device_hash = %construct_config::log_id(&bundle.device_id), crypto_suite = %bundle.crypto_suite, "PQ device has kyber_spk_rotation_epoch=0 — Kyber SPK was never uploaded; \
+             clients will reject this bundle for PQ session init");
     }
 }
 
@@ -306,7 +302,11 @@ async fn attach_kt_proofs(
             bundle.kt_tree_head = proofs.head;
         }
         Err(e) => {
-            tracing::warn!(error = %e, device_id = %bundle.device_id, "KT proof generation failed")
+            tracing::warn!(
+                error = %e,
+                device_hash = %construct_config::log_id(&bundle.device_id),
+                "KT proof generation failed",
+            )
         }
     }
 }

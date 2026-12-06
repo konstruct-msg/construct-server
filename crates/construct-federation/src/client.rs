@@ -188,7 +188,6 @@ impl FederationClient {
         };
 
         tracing::info!(
-            message_id = %message_id,
             target_domain = %target_domain,
             signed = payload.server_signature.is_some(),
             "Forwarding sealed sender message to remote server"
@@ -207,7 +206,6 @@ impl FederationClient {
 
         let response_body: FederatedMessageResponse = response.json().await?;
         tracing::info!(
-            message_id = %message_id,
             status = %response_body.status,
             "Sealed sender message accepted by remote server"
         );

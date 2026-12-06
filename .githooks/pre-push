@@ -76,6 +76,11 @@ scripts/check-redis-timeouts.sh || fail=1
 printf '\n[pre-push] Redis без вытеснения\n'
 scripts/check-redis-eviction.sh || fail=1
 
+printf '\n[pre-push] логи: никого в открытую, с ротацией\n'
+python3 -B scripts/test-log-checks.py -q || fail=1
+python3 scripts/check-log-fields.py || fail=1
+python3 scripts/check-log-retention.py || fail=1
+
 printf '\n[pre-push] координаты veil-front\n'
 "$(git rev-parse --show-toplevel)/.githooks/no-front-coordinates" || fail=1
 

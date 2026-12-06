@@ -125,9 +125,9 @@ impl<'a> TokenManager<'a> {
         self.client.del(&index_key).await?;
 
         tracing::info!(
-            user_id = %user_id,
+            user_hash = %construct_config::log_id(user_id),
             deleted_count = deleted_count,
-            "Revoked all refresh tokens for user"
+            "Revoked all refresh tokens for user",
         );
 
         Ok(())
@@ -171,7 +171,11 @@ impl<'a> TokenManager<'a> {
         let key = revoked_device_key(device_id);
         let ttl = ttl_seconds.max(1) as u64;
         let _: () = self.client.set_ex(&key, "1", ttl).await?;
-        tracing::info!(device_id = %device_id, ttl_seconds = ttl, "Marked device revoked");
+        tracing::info!(
+            device_hash = %construct_config::log_id(device_id),
+            ttl_seconds = ttl,
+            "Marked device revoked",
+        );
         Ok(())
     }
 

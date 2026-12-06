@@ -174,10 +174,16 @@ pub async fn logout_user(
         let remaining = (exp - Utc::now().timestamp()).max(0);
         if remaining > 0 {
             let mut queue = app_context.queue.lock().await;
-            queue.invalidate_access_token(jti, remaining).await.map_err(|e| {
-                tracing::error!(error = %e, "Failed to add access token to blocklist — fail closed");
-                AppError::internal("Cannot complete logout (token blocklist unavailable)")
-            })?;
+            queue
+                .invalidate_access_token(jti, remaining)
+                .await
+                .map_err(|e| {
+                    tracing::error!(
+                        error = %e,
+                        "Failed to add access token to blocklist — fail closed",
+                    );
+                    AppError::internal("Cannot complete logout (token blocklist unavailable)")
+                })?;
         }
     }
 
@@ -324,7 +330,7 @@ pub async fn deactivate_device_unless_primary(
         ));
     }
 
-    tracing::info!(device_id = %device_id, op, "device unregistered");
+    tracing::info!(device_hash = %construct_config::log_id(device_id), op, "device unregistered");
     Ok(DeviceDeactivation::Deactivated)
 }
 

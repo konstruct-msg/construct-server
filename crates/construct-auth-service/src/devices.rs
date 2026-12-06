@@ -162,9 +162,9 @@ pub async fn register_device_core(
     pow_solution: PowSolution,
 ) -> Result<(StatusCode, Json<RegisterDeviceResponse>), AppError> {
     tracing::info!(
-        device_id = %device_id,
+        device_hash = %construct_config::log_id(&device_id),
         has_username = username.is_some(),
-        "Device registration attempt"
+        "Device registration attempt",
     );
 
     check_new_device(&NewDeviceKeys {
@@ -199,8 +199,8 @@ pub async fn register_device_core(
         .unwrap_or(false)
     {
         tracing::warn!(
-            device_id = %device_id,
-            "Attempted to register existing device_id"
+            device_hash = %construct_config::log_id(&device_id),
+            "Attempted to register existing device_id",
         );
         return Err(AppError::Conflict("Device already exists".to_string()));
     }
@@ -221,10 +221,10 @@ pub async fn register_device_core(
 
     if !verify_pow_off_the_runtime(&pow_solution, pow_challenge.difficulty as u32).await? {
         tracing::warn!(
-            device_id = %device_id,
+            device_hash = %construct_config::log_id(&device_id),
             challenge = %pow_solution.challenge,
             nonce = %pow_solution.nonce,
-            "Invalid PoW solution"
+            "Invalid PoW solution",
         );
         return Err(AppError::Validation("Invalid PoW solution".to_string()));
     }
@@ -269,8 +269,8 @@ pub async fn register_device_core(
             db::get_user_by_username_hash(&app_context.db_pool, hash).await
     {
         tracing::warn!(
-            device_id = %device_id,
-            "Registration failed: username already taken"
+            device_hash = %construct_config::log_id(&device_id),
+            "Registration failed: username already taken",
         );
         return Err(AppError::Conflict("Username is already taken".to_string()));
     }
@@ -285,7 +285,11 @@ pub async fn register_device_core(
         // The checks above read; the unique indexes decide. Two registrations of one name or
         // one device that pass the reads together meet here.
         if let Some(conflict) = registration_conflict(&e) {
-            tracing::warn!(device_id = %device_id, conflict, "Registration lost a race");
+            tracing::warn!(
+                device_hash = %construct_config::log_id(&device_id),
+                conflict,
+                "Registration lost a race",
+            );
             return AppError::Conflict(conflict.to_string());
         }
         tracing::error!(error = %e, "Failed to create user with device");
@@ -293,10 +297,10 @@ pub async fn register_device_core(
     })?;
 
     tracing::info!(
-        user_id = %user.id,
-        device_id = %device_id,
+        user_hash = %construct_config::log_id(user.id),
+        device_hash = %construct_config::log_id(&device_id),
         has_username = user.username_hash.is_some(),
-        "User + device registered successfully (passwordless)"
+        "User + device registered successfully (passwordless)",
     );
 
     // 8. Generate tokens with device_id
@@ -451,9 +455,9 @@ pub async fn authenticate_device_core(
     let expires_in = (exp_timestamp - now) as u64;
 
     tracing::info!(
-        device_id = %device_id,
-        user_id = %user_id,
-        "Device authenticated successfully"
+        device_hash = %construct_config::log_id(&device_id),
+        user_hash = %construct_config::log_id(user_id),
+        "Device authenticated successfully",
     );
 
     // 7. Return tokens

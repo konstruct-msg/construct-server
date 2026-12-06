@@ -56,11 +56,11 @@ pub(crate) async fn publish_key_package(
         .map_err(|e| Status::internal(e.to_string()))?;
 
     info!(
-        device_id = %device_id,
-        user_id = %user_id,
+        device_hash = %construct_config::log_id(&device_id),
+        user_hash = %construct_config::log_id(user_id),
         published = req.key_packages.len(),
         total = count,
-        "KeyPackages published"
+        "KeyPackages published",
     );
 
     Ok(Response::new(proto::PublishKeyPackageResponse {
@@ -97,9 +97,9 @@ pub(crate) async fn consume_key_package(
         )),
         Some(consumed) => {
             info!(
-                target_user_id = %user_id,
-                device_id = %consumed.device_id,
-                "KeyPackage consumed"
+                target_hash = %construct_config::log_id(user_id),
+                device_hash = %construct_config::log_id(&consumed.device_id),
+                "KeyPackage consumed",
             );
 
             if let Some(ref notification_client) = svc.notification_client {

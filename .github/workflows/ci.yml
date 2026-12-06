@@ -90,6 +90,11 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash scripts/test-smoke-harness.sh
       - run: sh scripts/check-redis-eviction.sh
+      # What a log line may say about a person, and that every deployed container rotates its
+      # log (vault task 391). The self-test first: a check that cannot fail proves nothing.
+      - run: python3 -B scripts/test-log-checks.py
+      - run: python3 scripts/check-log-fields.py
+      - run: python3 scripts/check-log-retention.py
       - run: bash scripts/test-wait-for-command.sh
       - run: GIT_DIR=.git GIT_WORK_TREE="$PWD" bash scripts/test-mutate-package.sh
 

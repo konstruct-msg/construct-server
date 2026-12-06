@@ -87,17 +87,16 @@ impl InviteService for IdentityGrpcService {
                 Ok(_) => {
                     notification_client.record_success();
                     tracing::info!(
-                        creator = %creator_user_id,
-                        accepter = %accepter_user_id,
-                        "Sent invite_accepted push to inviter"
+                        creator_hash = %construct_config::log_id(creator_user_id),
+                        "Sent invite_accepted push to inviter",
                     );
                 }
                 Err(e) => {
                     notification_client.record_failure();
                     tracing::warn!(
                         error = %e,
-                        to_user = %creator_user_id,
-                        "Failed to send invite_accepted push"
+                        to_user_hash = %construct_config::log_id(creator_user_id),
+                        "Failed to send invite_accepted push",
                     );
                 }
             }

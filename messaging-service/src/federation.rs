@@ -147,9 +147,8 @@ async fn release_federation_message_id(
     if let Err(e) = result {
         tracing::error!(
             error = %e,
-            message_id = %message_id,
             origin = %origin_server,
-            "federation claim release after dispatch failure failed — retry may no-op"
+            "federation claim release after dispatch failure failed — retry may no-op",
         );
     }
 }
@@ -170,7 +169,11 @@ async fn check_origin_rate_limit(
     match sliding_window_check_and_record(&mut conn, &key, max_per_hour as u32, 3600).await {
         Ok(true) => Ok(()),
         Ok(false) => {
-            tracing::warn!(origin = %origin_server, limit = max_per_hour, "Per-origin rate limit exceeded");
+            tracing::warn!(
+                origin = %origin_server,
+                limit = max_per_hour,
+                "Per-origin rate limit exceeded",
+            );
             Err((
                 StatusCode::TOO_MANY_REQUESTS,
                 Json(serde_json::json!({"error": "rate limit exceeded"})),
@@ -178,7 +181,11 @@ async fn check_origin_rate_limit(
         }
         Err(e) => {
             // Fail-open on Redis error — don't block messages due to rate limiter outage
-            tracing::warn!(origin = %origin_server, error = %e, "Rate limit check failed (fail-open)");
+            tracing::warn!(
+                origin = %origin_server,
+                error = %e,
+                "Rate limit check failed (fail-open)",
+            );
             construct_metrics::record_abuse_fail_open("federation_origin");
             Ok(())
         }
@@ -282,9 +289,8 @@ async fn receive_sealed(
     // ── Anti-replay: claim message_id after signature verifies ───────────
     if !claim_federation_message_id(&context, &req.origin_server, &req.message_id).await? {
         info!(
-            message_id = %req.message_id,
             origin = %req.origin_server,
-            "Duplicate federated sealed message_id — idempotent accept"
+            "Duplicate federated sealed message_id — idempotent accept",
         );
         return Ok((
             StatusCode::OK,
@@ -306,11 +312,7 @@ async fn receive_sealed(
 
     match dispatch_sealed_sender(&context, sealed_envelope).await {
         Ok(response) => {
-            info!(
-                message_id = %response.message_id,
-                origin = %req.origin_server,
-                "Inbound sealed sender message delivered locally"
-            );
+            info!(origin = %req.origin_server, "Inbound sealed sender message delivered locally");
             Ok((
                 StatusCode::OK,
                 Json(FederationResponse {
@@ -421,11 +423,7 @@ async fn receive_message(
 
     // ── Anti-replay: claim message_id after signature verifies ───────────
     if !claim_federation_message_id(&context, &req.origin_server, &req.message_id).await? {
-        info!(
-            message_id = %req.message_id,
-            origin = %req.origin_server,
-            "Duplicate federated message_id — idempotent accept"
-        );
+        info!(origin = %req.origin_server, "Duplicate federated message_id — idempotent accept");
         return Ok((
             StatusCode::OK,
             Json(FederationResponse {
@@ -476,13 +474,8 @@ async fn receive_message(
     .await
     {
         Ok(()) => {
-            info!(
-                message_id = %req.message_id,
-                from = %req.from,
-                to = %req.to,
-                origin = %req.origin_server,
-                "Inbound federated message delivered locally"
-            );
+            info!(origin = %req.origin_server, "Inbound federated message delivered locally");
+            tracing::debug!(from = %req.from, to = %req.to, "inbound federated message: addresses");
             Ok((
                 StatusCode::OK,
                 Json(FederationResponse {
@@ -492,11 +485,7 @@ async fn receive_message(
             ))
         }
         Err(e) => {
-            tracing::warn!(
-                error = %e,
-                message_id = %req.message_id,
-                "Inbound federated message dispatch failed"
-            );
+            tracing::warn!(error = %e, "Inbound federated message dispatch failed");
             release_federation_message_id(&context, &req.origin_server, &req.message_id).await;
             Err((
                 StatusCode::INTERNAL_SERVER_ERROR,

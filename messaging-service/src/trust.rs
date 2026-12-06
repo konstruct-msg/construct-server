@@ -268,7 +268,12 @@ pub fn rate_limited_error(
     construct_metrics::MSG_SEND_RATE_LIMITED_TOTAL
         .with_label_values(&[limit])
         .inc();
-    tracing::info!(sender = %sender_id, limit, retry_after_secs = secs, "Send refused by rate limit");
+    tracing::info!(
+        sender_hash = %construct_config::log_id(sender_id),
+        limit,
+        retry_after_secs = secs,
+        "Send refused by rate limit",
+    );
     proto::MessageError {
         message_id: message_id.to_string(),
         error_code: proto::ErrorCode::RateLimit.into(),

@@ -309,7 +309,11 @@ impl SentinelService for SentinelGrpcService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        tracing::info!(device_id = %req.device_id, reason = %req.reason, "admin banned device");
+        tracing::info!(
+            device_hash = %construct_config::log_id(&req.device_id),
+            reason = %req.reason,
+            "admin banned device",
+        );
 
         Ok(Response::new(proto::AdminBanDeviceResponse {
             success: true,
@@ -334,7 +338,10 @@ impl SentinelService for SentinelGrpcService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        tracing::info!(device_id = %req.device_id, "admin unbanned device");
+        tracing::info!(
+            device_hash = %construct_config::log_id(&req.device_id),
+            "admin unbanned device",
+        );
 
         Ok(Response::new(proto::AdminUnbanDeviceResponse {
             success: true,
@@ -359,7 +366,10 @@ impl SentinelService for SentinelGrpcService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
-        tracing::info!(device_id = %req.device_id, "admin cleared flag");
+        tracing::info!(
+            device_hash = %construct_config::log_id(&req.device_id),
+            "admin cleared flag",
+        );
 
         Ok(Response::new(proto::AdminClearFlagResponse {
             success: true,

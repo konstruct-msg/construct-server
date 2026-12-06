@@ -141,12 +141,10 @@ pub async fn accept_invite(
     // Never hardcode INVITE_TTL_SECONDS alone for expiry (INVITE_LIST_REVOKE §4).
     if let Err(e) = invite.validate_with_expiry() {
         tracing::warn!(
-            jti = %invite.jti,
             version = invite.v,
-            device_id = ?invite.device_id,
             ttl = ?invite.ttl,
             error = %e,
-            "Invite validation failed"
+            "Invite validation failed",
         );
         return Err(match e {
             InviteValidationError::Expired => AppError::InviteExpired.into(),
@@ -163,22 +161,15 @@ pub async fn accept_invite(
         });
     }
 
-    tracing::info!(
-        jti = %invite.jti,
+    tracing::debug!(
         version = invite.v,
         device_id = ?invite.device_id,
         canonical = ?invite.canonical_string().ok(),
-        "Processing invite"
+        "Processing invite",
     );
 
     if let Err(e) = verify_invite_signature(&context.db_pool, &invite).await {
-        tracing::warn!(
-            jti = %invite.jti,
-            version = invite.v,
-            device_id = ?invite.device_id,
-            error = %e,
-            "Invite signature verification failed"
-        );
+        tracing::warn!(version = invite.v, error = %e, "Invite signature verification failed");
         return Err(match e {
             InviteSignatureError::DeviceNotFound => AppError::PublicKeyNotFound.into(),
             InviteSignatureError::VerificationFailed => AppError::InviteInvalidSignature.into(),
@@ -202,10 +193,9 @@ pub async fn accept_invite(
         .ok_or(AppError::PublicKeyNotFound)?;
     if !invite_address_matches(creator.recovery_public_key.as_deref(), &invite.addr) {
         tracing::warn!(
-            jti = %invite.jti,
-            creator = %creator_user_id,
+            creator_hash = %construct_config::log_id(creator_user_id),
             has_recovery_key = creator.recovery_public_key.is_some(),
-            "Invite address is not the account's recovery key"
+            "Invite address is not the account's recovery key",
         );
         return Err(AppError::Validation(
             "Invite address does not match the account's recovery key".to_string(),
@@ -224,15 +214,14 @@ pub async fn accept_invite(
     .context("Failed to burn invite jti")?;
 
     if !burned {
-        tracing::warn!(jti = %invite.jti, "Invite already used (replay attack detected)");
+        tracing::warn!("Invite already used (replay attack detected)");
         return Err(AppError::InviteAlreadyUsed.into());
     }
 
+    // One person per line: inviter with accepter is a contact edge (vault task 391).
     tracing::info!(
-        jti = %invite.jti,
-        creator_user_id = %creator_user_id,
-        accepter_user_id = %input.accepter_user_id,
-        "Invite accepted and burned"
+        accepter_hash = %construct_config::log_id(input.accepter_user_id),
+        "Invite accepted and burned",
     );
 
     let secret = &context.config.security.contact_hmac_secret;
@@ -253,10 +242,8 @@ pub async fn accept_invite(
         })?;
 
     tracing::info!(
-        jti = %invite.jti,
-        accepter = %input.accepter_user_id,
-        creator  = %creator_user_id,
-        "Mutual contact links established"
+        accepter_hash = %construct_config::log_id(input.accepter_user_id),
+        "Mutual contact links established",
     );
 
     Ok(AcceptInviteOutput {
@@ -316,13 +303,16 @@ pub async fn revoke_invite(
         .context("Failed to revoke invite")?;
 
     if revoked {
-        tracing::info!(jti = %input.jti, user_id = %input.user_id, "Invite revoked");
+        tracing::info!(user_hash = %construct_config::log_id(input.user_id), "Invite revoked");
         Ok(RevokeInviteOutput {
             success: true,
             message: "Invite revoked".to_string(),
         })
     } else {
-        tracing::warn!(jti = %input.jti, user_id = %input.user_id, "Invite not found or already used");
+        tracing::warn!(
+            user_hash = %construct_config::log_id(input.user_id),
+            "Invite not found or already used",
+        );
         Ok(RevokeInviteOutput {
             success: false,
             message: "Invite not found or already used".to_string(),

@@ -69,8 +69,6 @@ mod auth_tests {
             grpc_keepalive_interval_secs: 45,
             grpc_keepalive_timeout_secs: 5,
             logging: LoggingConfig {
-                enable_message_metadata: false,
-                enable_user_identifiers: false,
                 redactor: construct_config::LogRedactor::new("test-salt"),
             },
             security: SecurityConfig {

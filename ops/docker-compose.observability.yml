@@ -28,8 +28,20 @@
 # never a public hostname.
 # =============================================================================
 
+# Every container's log is rotated: Docker's json-file keeps it whole until the container is
+# recreated otherwise, and nothing else bounds it. Lines at info and above name no one in clear
+# (scripts/check-log-fields.py), but how long they stay is still part of what the server keeps
+# (vault security/server-metadata-per-message-2026-12.md, task 391). At most 3 × 10 MB per
+# container; scripts/check-log-retention.py fails on a service without it.
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   alertmanager:
+    logging: *logging
     image: prom/alertmanager:v0.28.0
     container_name: construct-alertmanager
     restart: unless-stopped
@@ -50,6 +62,7 @@ services:
       - internal
 
   grafana:
+    logging: *logging
     image: grafana/grafana:11.5.2
     container_name: construct-grafana
     restart: unless-stopped

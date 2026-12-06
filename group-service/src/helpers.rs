@@ -67,10 +67,10 @@ pub(crate) async fn verify_admin_proof(
         .verify(message.as_bytes(), &signature)
         .map_err(|e| {
             warn!(
-                device_id = %device_id,
+                device_hash = %construct_config::log_id(device_id),
                 operation = %operation_prefix,
                 error = %e,
-                "Admin proof signature verification failed"
+                "Admin proof signature verification failed",
             );
             Status::permission_denied("Invalid admin proof signature")
         })
