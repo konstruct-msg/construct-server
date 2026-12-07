@@ -1,0 +1,38 @@
+rule_files:
+  - alerts.yml
+
+evaluation_interval: 1m
+
+tests:
+  - name: Only messaging owns a wakeup hub
+    interval: 1m
+    input_series:
+      - series: 'construct_msg_wakeup_hub_connected{job="identity",instance="identity:8081"}'
+        values: '0x9'
+      - series: 'construct_msg_wakeup_hub_connected{job="messaging",instance="messaging:8083"}'
+        # Healthy through minute 4, disconnected from minute 5, back at minute 9.
+        values: '1x4 0x3 1'
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: WakeupHubDisconnected
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: WakeupHubDisconnected
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: WakeupHubDisconnected
+        exp_alerts:
+          - exp_labels:
+              job: messaging
+              instance: messaging:8083
+              severity: warning
+            exp_annotations:
+              summary: 'messaging: stream wakeup connection to Redis is down'
+              description: >
+                messaging has had no subscribed pub/sub connection for 2 minutes. Messages
+                still arrive through the 1 s poll, but late, and live devices get pushes. If Redis
+                is up, `docker logs construct-messaging-1 | grep "wakeup hub"` shows why
+                the reconnect fails.
+      - eval_time: 9m
+        alertname: WakeupHubDisconnected
+        exp_alerts: []
