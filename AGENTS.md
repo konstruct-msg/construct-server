@@ -98,6 +98,7 @@ Send: `XADD delivery:offline:{user}` (legacy, gated by `MSG_MAILBOX_USER_WRITE`)
 - `MSG_STEALTH_TOKEN_POLICY` = `off` | `warn` | `enforce`; enforce → `FAILED_PRECONDITION` `privacy_pass:{label}`. Never downgrade to an identified send.
 - Multi-chunk unit: `SealedInner.token_spend_id` + recipient binding (`pp:unit:…`), empty = per-envelope, cap 256.
 - An empty token wallet may degrade anti-abuse, never delivery or anonymity; no server path reveals the sender on token failure.
+- `MessageStream` refuses sealed send frames with `FAILED_PRECONDITION` before dispatch. Send sealed via unauthenticated `SendSealedMessage`; never retry it as an identified stream send.
 - Sealed path keeps `encrypted_payload` empty (no Redis dual copy). Outer envelope fields (`message_id`, `timestamp`, `conversation_id`, `edits_message_id`) are transport-only; E2E meaning lives in `MessageContent` / `SealedInner`.
 
 ### Services, APNs, Sentinel

@@ -3081,19 +3081,6 @@ async fn stream_send(
     anyhow::Result<()>,
     Option<construct_server_shared::shared::proto::services::v1::message_stream_response::Response>,
 ) {
-    stream_send_from(h, sender, token_device, envelope, "127.0.0.1").await
-}
-
-async fn stream_send_from(
-    h: &TestHarness,
-    sender: uuid::Uuid,
-    token_device: Option<&str>,
-    envelope: core_proto::Envelope,
-    client_ip: &str,
-) -> (
-    anyhow::Result<()>,
-    Option<construct_server_shared::shared::proto::services::v1::message_stream_response::Response>,
-) {
     use construct_server_shared::shared::proto::services::v1 as proto;
     let (tx, mut rx) = tokio::sync::mpsc::channel(8);
     let mut user_id = Some(sender);
@@ -3113,7 +3100,6 @@ async fn stream_send_from(
         token_device,
         &mut queue,
         &mut catchup,
-        client_ip,
     )
     .await;
     drop(tx);
@@ -3168,12 +3154,6 @@ async fn cleanup_sender(conn: &mut redis::aio::ConnectionManager, sender: &uuid:
     .await;
 }
 
-fn sealed_ip_limited(ingress: &str) -> u64 {
-    construct_metrics::MSG_SEALED_IP_LIMITED_TOTAL
-        .with_label_values(&[ingress])
-        .get()
-}
-
 /// An address no other run used, and the Redis key of its window.
 fn fresh_address() -> (String, String) {
     let b = random_bytes32();
@@ -3188,13 +3168,11 @@ fn fresh_address() -> (String, String) {
     (ip, key)
 }
 
-/// Both unauthenticated doors count what the per-address window refuses, each under its own
-/// label, and nothing it lets through. Until todo 335 a refusal was counted nowhere, so whether
-/// people sharing an address were refused could not be asked. Mutations: drop the count; count
-/// an allowed send; swap the labels.
+/// The per-address window counts refusals, not requests it lets through. Until todo 335
+/// refusals were invisible. Mutations: drop the count; count an allowed send; change the label.
 #[tokio::test]
 #[serial]
-async fn g1_each_sealed_door_counts_its_refusals() {
+async fn g1_the_sealed_rpc_counts_per_ip_refusals() {
     use construct_server_shared::shared::proto::services::v1 as proto;
     use proto::messaging_service_server::MessagingService;
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
@@ -3205,7 +3183,8 @@ async fn g1_each_sealed_door_counts_its_refusals() {
     let service = crate::grpc::MessagingGrpcService {
         context: h.ctx.clone(),
     };
-    let before = (sealed_ip_limited("sealed_rpc"), sealed_ip_limited("stream"));
+    let counter = construct_metrics::MSG_SEALED_IP_LIMITED_TOTAL.with_label_values(&["sealed_rpc"]);
+    let before = counter.get();
 
     // An empty request passes the window and is refused right after it, so nothing is delivered.
     let (ip, unary_key) = fresh_address();
@@ -3216,31 +3195,12 @@ async fn g1_each_sealed_door_counts_its_refusals() {
             .insert("x-forwarded-for", ip.parse().unwrap());
         unary.push(service.send_sealed_message(req).await.unwrap_err().code());
     }
-    let after_unary = (sealed_ip_limited("sealed_rpc"), sealed_ip_limited("stream"));
-
-    let (ip, stream_key) = fresh_address();
-    let mut stream_limited = 0;
-    for _ in 0..limit + 3 {
-        let envelope = core_proto::Envelope {
-            sealed_sender: Some(Default::default()),
-            ..Default::default()
-        };
-        let (_, frame) = stream_send_from(&h, uuid::Uuid::new_v4(), None, envelope, &ip).await;
-        if let Some(proto::message_stream_response::Response::Error(e)) = frame
-            && e.error_code == proto::ErrorCode::RateLimit as i32
-        {
-            stream_limited += 1;
-        }
-    }
-    let after_stream = (sealed_ip_limited("sealed_rpc"), sealed_ip_limited("stream"));
-    del(&mut conn, &[unary_key, stream_key]).await;
+    del(&mut conn, &[unary_key]).await;
 
     let mut expected = vec![tonic::Code::InvalidArgument; limit as usize];
     expected.extend([tonic::Code::ResourceExhausted; 2]);
     assert_eq!(unary, expected);
-    assert_eq!(after_unary, (before.0 + 2, before.1));
-    assert_eq!(stream_limited, 3);
-    assert_eq!(after_stream, (before.0 + 2, before.1 + 3));
+    assert_eq!(counter.get() - before, 2);
 }
 
 /// The stream path has the unary path's 64 KiB cap. Until 2026-10-29 it checked only for empty, so

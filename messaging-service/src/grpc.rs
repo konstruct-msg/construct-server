@@ -107,11 +107,6 @@ impl MessagingService for MessagingGrpcService {
                 Some((uid, did)) => (Some(uid), did),
                 None => (None, None),
             };
-        // Capture once at accept. Sealed frames on this stream share the window
-        // with SendSealedMessage (`sealed_ip:{ip}`); rotating X-Forwarded-For
-        // mid-stream is impossible without a new RPC.
-        let client_ip = extract_client_ip(request.metadata());
-
         let in_stream = request.into_inner();
         let context = self.context.clone();
 
@@ -239,14 +234,15 @@ impl MessagingService for MessagingGrpcService {
                                     device_id.as_deref(),
                                     &mut stream_queue,
                                     &mut catchup,
-                                    &client_ip,
                                 ).await {
-                                    tracing::warn!(error = %e, "Error handling stream request");
-                                    let status = if e.is::<construct_queue::InvalidMailboxCursor>() {
-                                        Status::invalid_argument(e.to_string())
-                                    } else {
-                                        Status::internal(e.to_string())
-                                    };
+                                    let status = e.downcast::<Status>().unwrap_or_else(|error| {
+                                        tracing::warn!(%error, "Error handling stream request");
+                                        if error.is::<construct_queue::InvalidMailboxCursor>() {
+                                            Status::invalid_argument(error.to_string())
+                                        } else {
+                                            Status::internal(error.to_string())
+                                        }
+                                    });
                                     let _ = tx.send(Err(status)).await;
                                     break 'stream "handler_error";
                                 }
@@ -418,9 +414,7 @@ impl MessagingService for MessagingGrpcService {
             require_legacy_sealed_sender_auth(authed_user_id)?;
             if self.context.config.messaging.reject_legacy_sealed_sender {
                 construct_metrics::MSG_SEALED_LEGACY_REJECTED_TOTAL.inc();
-                return Err(Status::failed_precondition(
-                    "sealed_sender must use SendSealedMessage",
-                ));
+                return Err(crate::send_checks::sealed_send_requires_unary());
             }
             // The cutover gate (55.1a). Both doors lead to `dispatch_sealed_sender`, so the
             // distinction exists only here — counting inside the dispatch would answer a
@@ -744,9 +738,7 @@ impl MessagingService for MessagingGrpcService {
         request: Request<proto::SendSealedMessageRequest>,
     ) -> Result<Response<proto::SendMessageResponse>, Status> {
         let client_ip = extract_client_ip(request.metadata());
-        if check_sealed_ip_limit(&self.context, &client_ip, "sealed_rpc").await
-            == SealedIpDecision::Limited
-        {
+        if check_sealed_ip_limit(&self.context, &client_ip).await == SealedIpDecision::Limited {
             return Err(Status::resource_exhausted(
                 "sealed-sender rate limit exceeded for this IP",
             ));

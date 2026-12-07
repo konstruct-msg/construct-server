@@ -1,7 +1,4 @@
-//! Per-IP sliding window for unauthenticated sealed-sender ingress.
-//!
-//! Shared by `SendSealedMessage` and MessageStream sealed frames so the stream
-//! door cannot bypass the only IP gate on the unary RPC.
+//! Per-IP sliding window on the unauthenticated `SendSealedMessage` RPC.
 
 use std::sync::LazyLock;
 
@@ -51,18 +48,15 @@ pub(crate) fn extract_client_ip(metadata: &tonic::metadata::MetadataMap) -> Stri
     "unknown".to_string()
 }
 
-/// Check-and-record the per-IP sealed send window, counting a refusal under `ingress`
-/// (a label of `construct_msg_sealed_ip_limited_total`). Counted here so that no door refuses
-/// uncounted.
+/// Check-and-record the per-IP sealed send window and count a refusal for `SendSealedMessage`.
 pub(crate) async fn check_sealed_ip_limit(
     context: &MessagingServiceContext,
     client_ip: &str,
-    ingress: &str,
 ) -> SealedIpDecision {
     let decision = window_decision(context, client_ip).await;
     if decision == SealedIpDecision::Limited {
         construct_metrics::MSG_SEALED_IP_LIMITED_TOTAL
-            .with_label_values(&[ingress])
+            .with_label_values(&["sealed_rpc"])
             .inc();
     }
     decision

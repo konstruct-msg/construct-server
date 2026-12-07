@@ -5,9 +5,9 @@ use tonic::Status;
 
 use crate::context::MessagingServiceContext;
 use crate::core;
-use crate::envelope::{convert_envelope_to_proto, dispatch_sealed_sender};
+use crate::envelope::convert_envelope_to_proto;
 use crate::receipts::build_receipt_response;
-use crate::sealed_ip::{SealedIpDecision, check_sealed_ip_limit};
+use crate::send_checks::sealed_send_requires_unary;
 use construct_server_shared::shared::proto::services::v1 as proto;
 
 /// How long to wait for the client's first `Subscribe` (with optional
@@ -48,7 +48,6 @@ pub(crate) struct StreamCatchupState {
 /// and then runs the offline catch-up poll. The open path must **not** poll
 /// before that — doing so re-delivers the entire offline stream and races the
 /// cursor.
-#[allow(clippy::too_many_arguments)] // sealed IP is the 8th; bundling would hide the gate
 pub(crate) async fn handle_stream_request(
     req: proto::MessageStreamRequest,
     context: &Arc<MessagingServiceContext>,
@@ -57,18 +56,25 @@ pub(crate) async fn handle_stream_request(
     device_id: Option<&str>,
     stream_queue: &mut construct_queue::MessageQueue,
     catchup: &mut StreamCatchupState,
-    client_ip: &str,
 ) -> anyhow::Result<()> {
     use proto::message_stream_request::Request as StreamReq;
 
     match req.request {
         Some(StreamReq::Send(envelope)) => {
+            // Refuse the carrier before inspecting the seal or treating it as identified.
+            if envelope.sealed_sender.is_some() {
+                // Watch for old authenticated clients, not anonymous probe traffic.
+                if user_id.is_some() {
+                    construct_metrics::MSG_SEALED_STREAM_REJECTED_TOTAL.inc();
+                }
+                return Err(sealed_send_requires_unary().into());
+            }
             let attempt_id = req.attempt_id.clone();
 
             // Stream identity is bound only from verified auth metadata at open
             // (or re-checked on unary RPCs). Never trust envelope.sender.user_id
             // for inbox subscription — that was an unauthenticated spoof path.
-            if user_id.is_none() && envelope.sealed_sender.is_none() {
+            if user_id.is_none() {
                 return Err(anyhow::anyhow!(
                     "unauthenticated: MessageStream requires Authorization Bearer token"
                 ));
@@ -80,73 +86,6 @@ pub(crate) async fn handle_stream_request(
                 return Err(anyhow::anyhow!(
                     "sender.user_id does not match authenticated user"
                 ));
-            }
-
-            // ── Sealed Sender path ──────────────────────────────────────────
-            if let Some(sealed) = envelope.sealed_sender {
-                // Same per-IP window as SendSealedMessage. Unauthenticated stream
-                // sealed used to skip this gate entirely.
-                if check_sealed_ip_limit(context, client_ip, "stream").await
-                    == SealedIpDecision::Limited
-                {
-                    let error = proto::MessageError {
-                        message_id: String::new(),
-                        error_code: proto::ErrorCode::RateLimit.into(),
-                        error_message: "sealed-sender rate limit exceeded for this IP".to_string(),
-                        retryable: true,
-                        retry_after_ms: Some(60_000),
-                    };
-                    let response = proto::MessageStreamResponse {
-                        response: Some(proto::message_stream_response::Response::Error(error)),
-                        response_id: Some(req.request_id.clone()),
-                        stream_cursor: None,
-                        attempt_id,
-                    };
-                    tx.send(Ok(response)).await?;
-                    return Ok(());
-                }
-                construct_metrics::MSG_SEALED_INGRESS_TOTAL
-                    .with_label_values(&["stream"])
-                    .inc();
-                let message_id = match dispatch_sealed_sender(context, sealed).await {
-                    Ok(resp) => resp.message_id,
-                    Err(e) => {
-                        // Privacy Pass rejection (enforce) surfaces here as
-                        // error_message "privacy_pass:{label}" via TokenRejected's
-                        // Display — the client parses that prefix on the stream path
-                        // the same way it parses FAILED_PRECONDITION on the unary path.
-                        let error = proto::MessageError {
-                            message_id: String::new(),
-                            error_code: proto::ErrorCode::Internal.into(),
-                            error_message: e.to_string(),
-                            retryable: true,
-                            retry_after_ms: None,
-                        };
-                        let response = proto::MessageStreamResponse {
-                            response: Some(proto::message_stream_response::Response::Error(error)),
-                            response_id: Some(req.request_id.clone()),
-                            stream_cursor: None,
-                            attempt_id,
-                        };
-                        tx.send(Ok(response)).await?;
-                        return Ok(());
-                    }
-                };
-
-                let ack = proto::MessageAck {
-                    message_id,
-                    message_number: 0,
-                    server_timestamp: chrono::Utc::now().timestamp_millis(),
-                    delivery_count: 1,
-                };
-                let response = proto::MessageStreamResponse {
-                    response: Some(proto::message_stream_response::Response::Ack(ack)),
-                    response_id: Some(req.request_id.clone()),
-                    stream_cursor: None,
-                    attempt_id,
-                };
-                tx.send(Ok(response)).await?;
-                return Ok(());
             }
 
             // ── Regular message path ────────────────────────────────────────

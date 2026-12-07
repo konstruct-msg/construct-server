@@ -153,6 +153,19 @@ groups:
   # off quietly is not a control.
   - name: sealed_door
     rules:
+      # Vault todo 393: review on 2026-12-15. Remove this rule and the refusal
+      # counter after seven days at zero on the new build; keep the rejection.
+      - alert: SealedStreamSendRejected
+        expr: increase(construct_msg_sealed_stream_rejected_total{job="messaging"}[10m]) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: "A client attempted a sealed send on MessageStream"
+          description: >
+            An authenticated client used the retired stream send path. The message
+            was not queued. Check for an outdated client; use SendSealedMessage,
+            never an identified send as a fallback.
+
       # The per-IP window now degrades to a per-instance counter rather than
       # switching off. Non-zero means the ceiling is approximate (N processes means
       # N x limit) for as long as this fires.

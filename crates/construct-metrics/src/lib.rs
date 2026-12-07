@@ -476,9 +476,9 @@ pub static MSG_SEALED_INGRESS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Failed to register MSG_SEALED_INGRESS_TOTAL metric")
 });
 
-/// Sealed sends refused by the per-address window (`messaging-service/src/sealed_ip.rs`), by
-/// ingress. Everyone behind one relay front, one QUIC gateway or one carrier NAT shares a window,
-/// so this is the only series that says whether the window refuses people. No address, no bucket.
+/// Sealed sends refused by the per-address window on `SendSealedMessage`. Everyone behind
+/// one relay front, QUIC gateway or carrier NAT shares a window. The `sealed_rpc` ingress label
+/// keeps the series continuous across the removal of stream sends. No address, no bucket.
 pub static MSG_SEALED_IP_LIMITED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         opts!(
@@ -525,6 +525,16 @@ pub static MSG_SEALED_LEGACY_REJECTED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
         "Sealed sends refused on authenticated SendMessage after the transport cutover"
     ))
     .expect("Failed to register MSG_SEALED_LEGACY_REJECTED_TOTAL metric")
+});
+
+/// Authenticated MessageStream send frames refused because they carry a sealed envelope.
+/// This is an attempted use of the retired carrier, not a send accepted for dispatch.
+pub static MSG_SEALED_STREAM_REJECTED_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
+    register_int_counter!(opts!(
+        "construct_msg_sealed_stream_rejected_total",
+        "Sealed sends refused on authenticated MessageStream"
+    ))
+    .expect("Failed to register MSG_SEALED_STREAM_REJECTED_TOTAL metric")
 });
 
 /// Mailbox writes for cutover gates.
@@ -916,17 +926,15 @@ pub fn init_registry() {
     // Left to appear on first use, the gate reads `absent / present` before the flip and
     // `present / absent` long after it, and neither is a number: the same "missing is not zero"
     // trap this function exists for, one level down at the child.
-    for ingress in ["sealed_rpc", "stream", "legacy_send_message"] {
+    for ingress in ["sealed_rpc", "legacy_send_message"] {
         MSG_SEALED_INGRESS_TOTAL.with_label_values(&[ingress]);
     }
-    // The legacy door is authenticated and has no window.
-    for ingress in ["sealed_rpc", "stream"] {
-        MSG_SEALED_IP_LIMITED_TOTAL.with_label_values(&[ingress]);
-    }
+    MSG_SEALED_IP_LIMITED_TOTAL.with_label_values(&["sealed_rpc"]);
     for limit in ["hourly", "fanout"] {
         MSG_SEND_RATE_LIMITED_TOTAL.with_label_values(&[limit]);
     }
     Lazy::force(&MSG_SEALED_LEGACY_REJECTED_TOTAL);
+    Lazy::force(&MSG_SEALED_STREAM_REJECTED_TOTAL);
     for result in ["resolved", "unresolved"] {
         MSG_SEALED_KEY_ADDRESS_TOTAL.with_label_values(&[result]);
     }
@@ -1120,6 +1128,17 @@ mod tests {
                     .join("\n")
             );
         }
+    }
+
+    #[test]
+    fn test_sealed_stream_refusal_is_exported_before_the_first_attempt() {
+        init_registry();
+        assert!(
+            gather_metrics()
+                .unwrap()
+                .lines()
+                .any(|line| line == "construct_msg_sealed_stream_rejected_total 0")
+        );
     }
 
     /// The mailbox cutover gate must read as a number from the first scrape.

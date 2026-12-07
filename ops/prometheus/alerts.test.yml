@@ -36,3 +36,31 @@ tests:
       - eval_time: 9m
         alertname: WakeupHubDisconnected
         exp_alerts: []
+
+  - name: A reported sealed stream refusal alerts only while it is recent
+    interval: 1m
+    input_series:
+      - series: 'construct_msg_sealed_stream_rejected_total{job="identity",instance="identity:8081"}'
+        values: '0 1x15'
+      - series: 'construct_msg_sealed_stream_rejected_total{job="messaging",instance="messaging:8083"}'
+        values: '0x2 1x13'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: SealedStreamSendRejected
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: SealedStreamSendRejected
+        exp_alerts:
+          - exp_labels:
+              job: messaging
+              instance: messaging:8083
+              severity: warning
+            exp_annotations:
+              summary: "A client attempted a sealed send on MessageStream"
+              description: >
+                An authenticated client used the retired stream send path. The message
+                was not queued. Check for an outdated client; use SendSealedMessage,
+                never an identified send as a fallback.
+      - eval_time: 13m
+        alertname: SealedStreamSendRejected
+        exp_alerts: []
