@@ -248,11 +248,8 @@ impl AuthManager {
             .ok_or_else(|| anyhow::anyhow!("Token missing device_id claim"))?;
 
         if header_device_id != claims_device_id {
-            anyhow::bail!(
-                "x-device-id header '{}' does not match token device_id '{}'",
-                header_device_id,
-                claims_device_id
-            );
+            // Neither id in the text: callers log this error at warn (vault 391).
+            anyhow::bail!("x-device-id header does not match the token's device_id");
         }
 
         Ok(header_device_id.to_string())

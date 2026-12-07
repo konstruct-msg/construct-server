@@ -180,7 +180,7 @@ pub async fn get_device_by_id(pool: &DbPool, device_id: &str) -> Result<Option<D
                     index, source
                 )
             }
-            _ => anyhow::anyhow!("Failed to fetch device '{}': {}", device_id, e)
+            _ => anyhow::anyhow!("Failed to fetch device: {}", e)
         }
     })?;
 
@@ -231,7 +231,7 @@ pub async fn get_active_device_ids(pool: &DbPool, user_id: &Uuid) -> Result<Vec<
             error = %e,
             "Database error while fetching user device ids"
         );
-        anyhow::anyhow!("Failed to fetch device ids for user {}: {}", user_id, e)
+        anyhow::anyhow!("Failed to fetch the device ids of a user: {}", e)
     })
 }
 

@@ -332,6 +332,21 @@ groups:
       # handler_panic_isolation.rs) and answers INTERNAL, so nothing else breaks and no
       # client reports it. This counter is the only place it shows; the log line next to
       # it carries the RPC path and the panic message.
+      # Production logs at info: every line that names a message, a call or two people at once is
+      # at debug (vault 391). debug is applied only with LOG_DEBUG_UNTIL at most a day ahead, and
+      # the filter is read once at start, so a process past its deadline is still writing them.
+      - alert: LogDebugPastDeadline
+        expr: construct_log_debug_until_seconds > 0 and construct_log_debug_until_seconds < time()
+        for: 5m
+        labels:
+          severity: warning
+        annotations:
+          summary: "{{ $labels.job }} is still logging at debug past LOG_DEBUG_UNTIL"
+          description: >
+            Debug lines carry message ids and both ends of a message or call. Remove RUST_LOG's
+            debug directives and LOG_DEBUG_UNTIL from the service's environment and recreate it
+            (`up -d --force-recreate <service>`); a restart alone keeps the old environment.
+
       - alert: GrpcHandlerPanicked
         expr: increase(construct_grpc_handler_panics_total[15m]) > 0
         labels:

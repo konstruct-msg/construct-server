@@ -40,6 +40,7 @@ pub async fn metrics_handler() -> axum::response::Response<String> {
                 crate::build_info::GIT_SHA_SHORT,
             ])
             .set(1.0);
+        record_log_debug_until();
     });
     match gather_metrics() {
         Ok(body) => axum::response::Response::builder()
@@ -52,4 +53,10 @@ pub async fn metrics_handler() -> axum::response::Response<String> {
             .body(format!("Failed to gather metrics: {}", e))
             .unwrap(),
     }
+}
+
+/// Exports when this process's production `debug` logging must end (0: it logs at `info`). Called
+/// on the first scrape by [`metrics_handler`]; a binary with its own metrics route calls it itself.
+pub fn record_log_debug_until() {
+    LOG_DEBUG_UNTIL_SECONDS.set(construct_config::log_debug_until().unwrap_or(0) as f64);
 }

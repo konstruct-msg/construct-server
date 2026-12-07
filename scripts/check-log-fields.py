@@ -20,6 +20,14 @@ Rules, for `info!`, `warn!` and `error!` outside test code:
      social graph even when both are hashed. A device of the person named is not a second
      person.
 
+  4. A binary's log filter is `EnvFilter::new(construct_config::log_filter())`, nothing else:
+     that is where production's `debug` is bounded by LOG_DEBUG_UNTIL. `from_default_env` and
+     a literal fallback bypass it (group and signaling fell back to their own `=debug`).
+
+  5. An error's text names no one: `anyhow!`, `bail!`, `ensure!`, and `Status::*`, `AppError::*`,
+     `.context` / `.with_context` built with `format!`, carry no identifier. Callers log errors
+     whole (`error = %e`), so an id in the text is an id in the log, past rules 1–3.
+
 A line that has to break a rule says why on the line above it:
 
     // log-fields: <reason>
@@ -221,11 +229,87 @@ def findings_in(level: str, body: str) -> list[str]:
     return problems
 
 
+ENV_FILTER = re.compile(r"\bEnvFilter::(\w+)\s*\(|\bwith_env_filter\s*\(\s*(?!tracing_subscriber::EnvFilter::|EnvFilter::)")
+SHARED_FILTER = re.compile(r"\s*construct_config::log_filter\(\s*\)\s*,?\s*\)")
+
+
+def filter_findings(src: str) -> list[tuple[int, str]]:
+    """Rule 4: every EnvFilter is built from construct_config::log_filter()."""
+    out = []
+    for m in ENV_FILTER.finditer(src):
+        if m.group(1) == "new" and SHARED_FILTER.match(src, m.end()):
+            continue
+        line = src.count("\n", 0, m.start()) + 1
+        out.append((line, "log filter not built from construct_config::log_filter() (production debug needs LOG_DEBUG_UNTIL)"))
+    return out
+
+
+ERROR_CTOR = re.compile(
+    r"\b(anyhow!|bail!|ensure!|Status::[a-z_]+|AppError::[A-Za-z_]+|\.context|\.with_context)\s*\((?:\s*(?:move\s*)?\|\|)?"
+)
+FORMAT = re.compile(r"\s*format!\s*\(")
+CONSTANT = re.compile(r"^[A-Z][A-Z0-9_]*$")
+
+
+def balanced(src: str, i: int) -> str:
+    """The text from `i` up to the parenthesis that closes the one just before `i`."""
+    depth, j = 1, i
+    while j < len(src) and depth:
+        if src[j] == '"':
+            j = skip_string(src, j)
+            continue
+        depth += src[j] == "("
+        depth -= src[j] == ")"
+        j += 1
+    return src[i:j - 1]
+
+
+def named_in_format(args: str) -> list[str]:
+    """Identifiers a format argument list (`"text {x}", y`) writes into its text."""
+    parts = top_args(args)
+    if not parts:
+        return []
+    names = [n for n in INLINE.findall(parts[0])]
+    for arg in parts[1:]:
+        arg = arg.strip()
+        m = FIELD.match(arg)
+        if m:
+            arg = m.group(2).strip()
+        s = SHORTHAND.match(arg)
+        names.append((s.group(1) if s else arg).split(".")[-1])
+    return sorted({n for n in names if is_identifier(n) and not n.endswith("_hash") and not CONSTANT.match(n)})
+
+
+def error_findings(src: str) -> list[tuple[int, str]]:
+    """Rule 5: no identifier in the text of an error."""
+    out = []
+    for m in ERROR_CTOR.finditer(src):
+        args = balanced(src, m.end())
+        f = FORMAT.match(args)
+        if f:
+            args = balanced(args, f.end())
+        elif m.group(1) not in ("anyhow!", "bail!", "ensure!"):
+            continue
+        elif m.group(1) == "ensure!":
+            # ensure!(condition, "text", args…): the text starts at the second argument.
+            parts = top_args(args)
+            args = ",".join(parts[1:])
+        names = named_in_format(args)
+        if names:
+            line = src.count("\n", 0, m.start()) + 1
+            out.append((line, f"{m.group(1).lstrip('.')}: an error text names {', '.join(names)} (errors are logged whole)"))
+    return out
+
+
 def check_file(path: Path) -> list[str]:
     src = path.read_text(encoding="utf-8", errors="replace")
     src = strip_test_modules(src)
     lines = src.split("\n")
     out = []
+    for line, problem in filter_findings(src) + error_findings(src):
+        if not ALLOW.search(lines[line - 2] if line >= 2 else ""):
+            shown = path.relative_to(ROOT) if ROOT in path.parents else path
+            out.append(f"{shown}:{line}: {problem}")
     for level, line, body in calls(src):
         if level not in LEVELS:
             continue

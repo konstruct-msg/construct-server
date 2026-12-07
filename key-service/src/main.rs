@@ -1566,7 +1566,10 @@ async fn main() -> Result<()> {
     // Initialize tracing
     tracing_subscriber::registry()
         .with(tracing_subscriber::fmt::layer())
-        .with(tracing_subscriber::EnvFilter::from_default_env())
+        // production's debug is bounded by LOG_DEBUG_UNTIL (vault 391)
+        .with(tracing_subscriber::EnvFilter::new(
+            construct_config::log_filter(),
+        ))
         .init();
 
     info!("Starting Key Service v{}", env!("CARGO_PKG_VERSION"));

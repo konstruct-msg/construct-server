@@ -30,7 +30,7 @@ pub async fn rotate_signed_prekey(
         .bind(device_id)
         .fetch_optional(&mut *db)
         .await?
-        .ok_or_else(|| anyhow::anyhow!("Device not found or inactive: {}", device_id))?;
+        .ok_or_else(|| anyhow::anyhow!("Device not found or inactive"))?;
 
     verify_prekey_signature(
         &verifying_key_bytes,

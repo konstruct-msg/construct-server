@@ -91,6 +91,18 @@ pub static BUILD_INFO: Lazy<GaugeVec> = Lazy::new(|| {
     .expect("Failed to register BUILD_INFO metric")
 });
 
+/// Until when this process may log at `debug` in production (Unix seconds); 0 when it does not.
+/// Production applies `debug` only with `LOG_DEBUG_UNTIL` at most a day ahead and reads the filter
+/// once, at start, so a process still exporting a past value is still writing debug lines:
+/// `LogDebugPastDeadline` (ops/prometheus/alerts.yml). construct_config::log_level, vault 391.
+pub static LOG_DEBUG_UNTIL_SECONDS: Lazy<prometheus::Gauge> = Lazy::new(|| {
+    prometheus::register_gauge!(
+        "construct_log_debug_until_seconds",
+        "Unix time at which this process's production debug logging must end; 0 when it logs at info"
+    )
+    .expect("Failed to register LOG_DEBUG_UNTIL_SECONDS metric")
+});
+
 pub static GATEWAY_SERVICE_HEALTH: Lazy<GaugeVec> = Lazy::new(|| {
     register_gauge_vec!(
         opts!(
