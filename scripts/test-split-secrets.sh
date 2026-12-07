@@ -101,6 +101,9 @@ assert "gateway lacks REDIS_URL" slice_lacks gateway REDIS_URL
 assert "identity has USERNAME_HMAC_SECRET" slice_has identity USERNAME_HMAC_SECRET
 assert "identity has REQUEST_ENVELOPE_KEY" slice_has identity REQUEST_ENVELOPE_KEY
 assert "messaging has LOG_HASH_SALT" slice_has messaging LOG_HASH_SALT
+assert "signaling has LOG_HASH_SALT" slice_has signaling LOG_HASH_SALT
+assert "key lacks LOG_HASH_SALT" slice_lacks key LOG_HASH_SALT
+assert "group lacks LOG_HASH_SALT" slice_lacks group LOG_HASH_SALT
 assert "signaling has CONTACT_HMAC_SECRET" slice_has signaling CONTACT_HMAC_SECRET
 assert "quic does not inherit config_common" slice_lacks quic DATABASE_URL
 assert "quic slice has no assignments" test -z "$(keys_of quic)"

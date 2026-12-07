@@ -298,8 +298,8 @@ fn every_service_requires_exactly_its_own_slice() {
         }
         let salt = if actual[5] { SALT } else { "" };
         assert_eq!(
-            cfg.logging.redactor.id("probe"),
-            crate::LogRedactor::new(salt).id("probe")
+            cfg.logging.redactor.id_on("2026-12-07", "probe"),
+            crate::LogRedactor::new(salt).id_on("2026-12-07", "probe")
         );
         return;
     }

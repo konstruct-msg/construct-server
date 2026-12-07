@@ -390,7 +390,7 @@ impl MessageQueue {
         // on, and the caller must not be told the message was accepted. `mark_message_dispatched`
         // runs only after this returns `Ok`, so a retry is not a no-op.
         if writes.user_stream == Some(false) {
-            anyhow::bail!("Failed to write the message to the user stream of recipient {user_id}");
+            anyhow::bail!("Failed to write the message to the recipient's user stream");
         }
 
         // The "nowhere to land" check, in one place. Covers both shapes at once: no devices known
@@ -399,7 +399,7 @@ impl MessageQueue {
         if !write_user && writes.device_streams == 0 {
             anyhow::bail!(
                 "No mailbox to write: user-stream writes are disabled (MSG_MAILBOX_USER_WRITE=0) \
-                 and none of the {} device stream writes for recipient {user_id} landed",
+                 and none of the recipient's {} device stream writes landed",
                 device_ids.len()
             );
         }

@@ -12,6 +12,7 @@ pub mod boot_check;
 mod constants;
 mod database;
 mod federation;
+mod log_level;
 mod logging;
 mod media;
 mod messaging;
@@ -27,6 +28,7 @@ pub use constants::{
 };
 pub use database::DbConfig;
 pub use federation::{ApnsConfig, ApnsEnvironment, ApnsEnvironments, FederationConfig, MtlsConfig};
+pub use log_level::{MAX_DEBUG_WINDOW_SECS, log_debug_until, log_filter};
 pub use logging::{LogRedactor, LoggingConfig, log_id};
 pub use media::MediaConfig;
 pub use messaging::{MessagingConfig, StealthTokenPolicy};
@@ -40,18 +42,6 @@ pub use security::SecurityConfig;
 
 use anyhow::Result;
 use constants::*;
-
-/// The log filter for a service binary: `RUST_LOG`, else `info`, after loading `.env`.
-///
-/// Start logging with it before [`Config::from_env_for`]. The loader warns about what it
-/// falls back on (a required secret replaced by a known development value outside
-/// production, a key file it cannot read), and a warning sent before a subscriber exists
-/// is lost: until 2026-12-04 five binaries loaded their config first and never printed
-/// any of it.
-pub fn log_filter() -> String {
-    dotenvy::dotenv().ok();
-    std::env::var("RUST_LOG").unwrap_or_else(|_| "info".to_string())
-}
 
 /// Borrowed startup settings for the Redis queue, without the service's other secrets.
 pub struct QueueConfig<'a> {

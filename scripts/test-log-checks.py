@@ -2,6 +2,8 @@
 """The two log checks fail on what they exist to refuse and pass what they allow.
 
 check-log-fields.py: what an info/warn/error line may say about a person.
+check-log-fields.py rule 5: an error's text names no one.
+check-log-fields.py rule 4: a log filter comes only from construct_config::log_filter().
 check-log-retention.py: every deployed container rotates its log.
 check-caddy-logs.py: Caddy's log keeps no client address and no request header.
 Vault security/server-metadata-per-message-2026-12.md, task 391.
@@ -90,6 +92,31 @@ class LogFields(unittest.TestCase):
 
     def test_a_string_with_parentheses_does_not_hide_a_field(self):
         self.refused('fn f() { info!("a (b) c", ); info!(user_id = %u, "d)"); }', "parens in strings")
+
+    def test_an_error_text_names_no_one(self):
+        self.refused('fn f() { anyhow::bail!("no device {device_id}"); }', "inline in bail!")
+        self.refused('fn f() { let e = anyhow::anyhow!("user {} gone", user_id); }', "positional in anyhow!")
+        self.refused('fn f() { anyhow::ensure!(ok, "group {}", req.group_id); }', "ensure! with a field path")
+        self.refused('fn f() { Err(Status::not_found(format!("media {media_id}"))) }', "Status with format!")
+        self.refused('fn f() { Err(AppError::Internal(format!("for {}", recipient_id))) }', "AppError with format!")
+        self.refused('fn f() { x.context(format!("caller {caller_id}"))?; }', ".context with format!")
+        self.refused('fn f() { x.with_context(|| format!("peer {}", peer))?; }', ".with_context with format!")
+        self.allowed('fn f() { anyhow::bail!("Device not found or inactive"); }', "no id")
+        self.allowed('fn f() { anyhow::bail!("{} device writes failed: {e}", device_ids.len()); }', "a count, an error")
+        self.allowed('fn f() { anyhow::bail!("set {}", INSECURE_MEDIA_HMAC_DEFAULT); }', "a constant")
+        self.allowed('fn f() { let k = format!("rate:{user_id}"); }', "a Redis key is not an error")
+        self.allowed('fn f() { Err(Status::internal("x")) }', "a plain status")
+        self.allowed('fn f() {\n    // log-fields: sent to the member, not logged\n    Status::unavailable(format!("group {group_id}"));\n}', "a stated reason")
+
+    def test_a_log_filter_comes_only_from_log_filter(self):
+        self.allowed("fn main() { registry().with(tracing_subscriber::EnvFilter::new(\n    construct_config::log_filter(),\n)); }", "shared")
+        self.allowed("fn main() { fmt().with_env_filter(tracing_subscriber::EnvFilter::new(construct_config::log_filter())); }", "veil's shape")
+        self.refused("fn main() { registry().with(tracing_subscriber::EnvFilter::from_default_env()); }", "from_default_env")
+        self.refused('fn main() { registry().with(EnvFilter::try_from_default_env().unwrap_or_else(|_| "x=debug".into())); }', "own fallback")
+        self.refused('fn main() { registry().with(EnvFilter::new("debug")); }', "a literal")
+        self.refused('fn main() { registry().with(EnvFilter::new(std::env::var("RUST_LOG").unwrap())); }', "RUST_LOG read directly")
+        self.refused('fn main() { fmt().with_env_filter("debug").init(); }', "with_env_filter of a string")
+        self.allowed('#[cfg(test)]\nmod tests {\n fn t() { EnvFilter::new("debug"); }\n}\n', "test code")
 
 
 COMPOSE_GOOD = """\

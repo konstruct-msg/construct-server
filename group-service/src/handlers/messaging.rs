@@ -287,6 +287,7 @@ pub(crate) async fn serve_message_stream<S>(
                                 "MessageStream membership check failed: {e:#}",
                             );
                             let _ = tx
+                                // log-fields: sent to this group's member, never logged; one stream serves many groups and the client must know which to refetch
                                 .send(Err(Status::unavailable(format!(
                                     "group {group_id}: membership check failed; FetchGroupMessages from the last sequence_number"
                                 ))))
@@ -309,6 +310,7 @@ pub(crate) async fn serve_message_stream<S>(
                         "MessageStream lagged by {n} events; closing",
                     );
                     let _ = tx
+                        // log-fields: sent to this group's member, never logged; one stream serves many groups and the client must know which to refetch
                         .send(Err(Status::data_loss(format!(
                             "group {group_id}: stream fell behind; FetchGroupMessages from the last sequence_number"
                         ))))

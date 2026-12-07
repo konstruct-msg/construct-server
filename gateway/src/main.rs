@@ -641,6 +641,7 @@ async fn health_check() -> &'static str {
 
 /// Metrics endpoint (Prometheus format)
 async fn metrics_endpoint() -> Result<Response<String>, StatusCode> {
+    metrics::record_log_debug_until();
     match metrics::gather_metrics() {
         Ok(metrics_data) => Ok(Response::builder()
             .status(StatusCode::OK)

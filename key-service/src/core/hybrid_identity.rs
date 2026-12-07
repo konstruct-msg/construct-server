@@ -94,7 +94,7 @@ pub async fn store_hybrid_identity(
     .bind(device_id)
     .fetch_optional(db)
     .await?
-    .ok_or_else(|| anyhow::anyhow!("Device not found or inactive: {}", device_id))?;
+    .ok_or_else(|| anyhow::anyhow!("Device not found or inactive"))?;
 
     // 1. Cross-signature binds the hybrid key to the device identity.
     verify_hybrid_identity_crosssign(

@@ -95,10 +95,11 @@ fn load_contact_hmac_secret() -> anyhow::Result<Vec<u8>> {
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
     tracing_subscriber::registry()
-        .with(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| "signaling_service=debug,tower_http=info".into()),
-        )
+        // Not EnvFilter::from_default_env: its fallback here was `signaling_service=debug`, and
+        // production's debug is bounded by LOG_DEBUG_UNTIL (vault 391).
+        .with(tracing_subscriber::EnvFilter::new(
+            construct_config::log_filter(),
+        ))
         .with(tracing_subscriber::fmt::layer())
         .init();
 
