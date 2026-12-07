@@ -98,6 +98,11 @@ jobs:
       - run: python3 scripts/check-caddy-logs.py
       - run: bash scripts/test-wait-for-command.sh
       - run: GIT_DIR=.git GIT_WORK_TREE="$PWD" bash scripts/test-mutate-package.sh
+      - name: Test Prometheus alert rules
+        run: >-
+          docker run --rm --network=none --entrypoint=/bin/promtool
+          -v "$PWD/ops/prometheus:/rules:ro" -w /rules
+          prom/prometheus:v3.2.1 test rules alerts.test.yml
 
   # Check formatting
   fmt:
