@@ -4,6 +4,11 @@
 
 use tonic::Status;
 
+/// Wire refusal shared by the old authenticated sealed send carriers.
+pub(crate) fn sealed_send_requires_unary() -> Status {
+    Status::failed_precondition("sealed_sender must use SendSealedMessage")
+}
+
 /// Validates that `payload` is non-empty and within the 64 KiB size limit.
 pub(crate) fn validate_payload(payload: &[u8]) -> Result<(), String> {
     if payload.is_empty() {

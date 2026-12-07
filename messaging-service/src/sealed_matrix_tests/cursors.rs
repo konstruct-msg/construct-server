@@ -1,5 +1,5 @@
-//! Actual gRPC readers: unary paging and reconnect through MessageStream's bearer + Subscribe
-//! path. No duplicate dispatcher/merger, no client-side interpretation of the resume token.
+//! Actual gRPC contracts: unary mailbox paging, MessageStream reconnect and the sealed ingress
+//! boundary. No duplicate dispatcher/merger, no client-side interpretation of the resume token.
 
 use super::*;
 use construct_server_shared::shared::proto::services::v1::{
@@ -160,6 +160,115 @@ async fn pending(
 
 fn verify_payload(id: &str, bytes: &[u8]) {
     assert_eq!(bytes, [vec![0, 255, 128], id.as_bytes().to_vec()].concat());
+}
+
+#[tokio::test]
+#[serial]
+async fn sealed_stream_send_does_not_dispatch() {
+    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
+        return;
+    };
+    let mut stand = RpcStand::start(&h).await;
+    let (sender, recipient) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let (token, _, _) = h
+        .ctx
+        .auth_manager
+        .create_token_for_device(&sender, Some(&random_device()))
+        .unwrap();
+    let tag = random_bytes32();
+    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
+    // The presence of an identified payload must not turn a refused sealed send into a send.
+    let mut envelope = direct_envelope(&sender, &recipient, vec![1, 2, 3], None);
+    envelope.sealed_sender = Some(sealed.clone());
+    let (ip, window) = fresh_address();
+    let counter = &construct_metrics::MSG_SEALED_STREAM_REJECTED_TOTAL;
+    let before = counter.get();
+    let mut outcomes = Vec::new();
+    for bearer in [None, Some(token.as_str())] {
+        let (tx, rx) = tokio::sync::mpsc::channel(1);
+        tx.send(proto::MessageStreamRequest {
+            request: Some(proto::message_stream_request::Request::Send(
+                envelope.clone(),
+            )),
+            request_id: "old-sealed-send".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let body = ReceiverStream::new(rx);
+        let mut stream = match bearer {
+            Some(token) => authorized(body, token),
+            None => tonic::Request::new(body),
+        };
+        stream
+            .metadata_mut()
+            .insert("x-forwarded-for", ip.parse().unwrap());
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            let mut responses = stand.client.message_stream(stream).await?.into_inner();
+            loop {
+                match responses.message().await? {
+                    Some(frame)
+                        if matches!(
+                            frame.response,
+                            Some(proto::message_stream_response::Response::HeartbeatAck(_))
+                        ) => {}
+                    other => return Ok(other),
+                }
+            }
+        })
+        .await
+        .expect("MessageStream neither answered the send nor returned a status");
+        drop(tx);
+        outcomes.push((result, counter.get() - before, u64::from(bearer.is_some())));
+    }
+    let mut conn = h.ctx.redis_conn.clone();
+    let mailbox = format!("delivery:offline:{recipient}");
+    let entries_after_stream: i64 = redis::cmd("XLEN")
+        .arg(&mailbox)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    // Positive control: the same seal must write once through the unauthenticated RPC.
+    // This also proves the rejected stream did not consume the delivery tag.
+    let mut unary = tonic::Request::new(proto::SendSealedMessageRequest {
+        sealed_sender: Some(sealed),
+        ..Default::default()
+    });
+    unary
+        .metadata_mut()
+        .insert("x-forwarded-for", ip.parse().unwrap());
+    let unary_result = stand.client.send_sealed_message(unary).await;
+    let entries_after_unary: i64 = redis::cmd("XLEN")
+        .arg(&mailbox)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let tag_hash = hex::encode(Sha256::digest(tag));
+    del(
+        &mut conn,
+        &[
+            mailbox,
+            window,
+            format!("sealed:exact:{tag_hash}"),
+            format!("sealed:seen:{tag_hash}"),
+        ],
+    )
+    .await;
+    cleanup_sender(&mut conn, &sender).await;
+
+    assert_eq!(
+        entries_after_stream, 0,
+        "sealed stream send wrote a mailbox entry"
+    );
+    for (result, counted, expected) in outcomes {
+        let status: tonic::Status = result.expect_err("MessageStream accepted a sealed send");
+        assert_eq!(status.code(), tonic::Code::FailedPrecondition);
+        assert_eq!(status.message(), "sealed_sender must use SendSealedMessage");
+        assert_eq!(counted, expected, "only authenticated attempts are counted");
+    }
+    assert!(unary_result.unwrap().into_inner().success);
+    assert_eq!(entries_after_unary, 1);
 }
 
 #[tokio::test]
