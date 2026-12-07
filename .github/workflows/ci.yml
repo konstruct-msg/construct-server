@@ -173,14 +173,14 @@ jobs:
         # divergence the pin was added to close (clippy 1.98 knows lints 1.92 does not).
         run: rustc --version && cargo --version
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      # Swatinem/rust-cache, not actions/cache keyed on Cargo.lock alone: that key had no
+      # restore-keys, so any lockfile change (one serde_json bump) missed the whole cache and
+      # rebuilt ~480 crates: Test 714–754 s on those runs against 440–540 s on the others
+      # (2026-12-05…07). rust-cache falls back to this job's last cache and keeps ~/.cargo/bin.
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            target
-          key: ${{ runner.os }}-cargo-clippy-v2-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: clippy
 
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
@@ -210,15 +210,14 @@ jobs:
       - name: Install rust-analyzer of the pinned toolchain
         run: rustup component add rust-analyzer && rustc --version && rust-analyzer --version
 
-      - name: Cache cargo registry and deslop-please
-        uses: actions/cache@v4
+      # Swatinem/rust-cache, not actions/cache keyed on Cargo.lock alone: that key had no
+      # restore-keys, so any lockfile change (one serde_json bump) missed the whole cache and
+      # rebuilt ~480 crates: Test 714–754 s on those runs against 440–540 s on the others
+      # (2026-12-05…07). rust-cache falls back to this job's last cache and keeps ~/.cargo/bin.
+      - name: Cache cargo and deslop-please
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/bin/deslop-please
-            target
-          key: ${{ runner.os }}-cargo-architecture-v1-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: architecture
 
       - name: Install deslop-please
         run: |
@@ -233,7 +232,8 @@ jobs:
     name: Test
     runs-on: ubuntu-latest
     timeout-minutes: 40
-    needs: [security-audit]
+    # No `needs`: it waited for the audit (~3 min) only to start, while the deploy is what must
+    # wait for both. Measured 2026-12-07: audit 150–210 s on the critical path of every run.
     services:
       postgres:
         image: postgres:16
@@ -302,15 +302,14 @@ jobs:
         # See the same step in the fmt and clippy jobs.
         run: rustc --version && cargo --version
 
-      - name: Cache cargo registry
-        uses: actions/cache@v4
+      # Swatinem/rust-cache, not actions/cache keyed on Cargo.lock alone: that key had no
+      # restore-keys, so any lockfile change (one serde_json bump) missed the whole cache and
+      # rebuilt ~480 crates: Test 714–754 s on those runs against 440–540 s on the others
+      # (2026-12-05…07). rust-cache falls back to this job's last cache and keeps ~/.cargo/bin.
+      - name: Cache cargo and sqlx-cli
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            ~/.cargo/bin/sqlx
-            target
-          key: ${{ runner.os }}-cargo-test-v2-${{ hashFiles('**/Cargo.lock') }}
+          shared-key: test
 
       - name: Setup test environment
         run: cp .env.test.example .env.test
@@ -393,7 +392,9 @@ jobs:
     name: Smoke Tests
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    needs: [test, docker]
+    # The image only: the deploy is what waits for the tests. Before 2026-12-07 the image was
+    # built after the tests, so this ran on test's time too.
+    needs: [docker]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     steps:
       - uses: actions/checkout@v4
@@ -412,7 +413,7 @@ jobs:
           chmod +x /usr/local/bin/grpcurl
 
       - name: Pull image built from this commit
-        run: docker pull ghcr.io/${{ github.repository_owner }}/construct-server:${{ needs.docker.outputs.version }}
+        run: docker pull ghcr.io/${{ github.repository_owner }}/construct-server:${{ needs.docker.outputs.image_tag }}
 
       - name: Generate smoke test PASETO Ed25519 keypair
         run: |
@@ -430,7 +431,7 @@ jobs:
         run: |
           docker compose -f ops/docker-compose.smoke.yml up -d postgres redis
           sleep 5
-          IMAGE_TAG=${{ needs.docker.outputs.version }} docker compose -f ops/docker-compose.smoke.yml up -d \
+          IMAGE_TAG=${{ needs.docker.outputs.image_tag }} docker compose -f ops/docker-compose.smoke.yml up -d \
             identity messaging-service key-service gateway signaling-service
 
       - name: Wait for services to be healthy
@@ -476,13 +477,19 @@ jobs:
         if: always()
         run: docker compose -f ops/docker-compose.smoke.yml down -v
 
-  # Build and push Docker image to ghcr.io (only on push to main)
+  # Build and push Docker image to ghcr.io (only on push to main).
+  #
+  # In parallel with the checks, not after them: built after the tests, the image put its
+  # ~7 min on top of theirs (2026-12-07: audit → test → image → smoke → deploy, 18–24 min).
+  # It is pushed under its commit tag only. The shared tags (`:VERSION`, `:latest`) move in
+  # the deploy job, after every check has passed, so a commit that fails its tests never
+  # becomes either of them.
   docker:
     name: Build & Push Docker Image
     runs-on: ubuntu-latest
     timeout-minutes: 60
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [security-audit, proto-sync, fmt, clippy, test]
+    needs: [proto-sync]
     permissions:
       contents: read
       packages: write
@@ -532,8 +539,6 @@ jobs:
             RUST_VERSION=${{ steps.version.outputs.RUST_VERSION }}
           tags: |
             ghcr.io/${{ github.repository_owner }}/construct-server:${{ steps.version.outputs.IMAGE_TAG }}
-            ghcr.io/${{ github.repository_owner }}/construct-server:${{ steps.version.outputs.VERSION }}
-            ghcr.io/${{ github.repository_owner }}/construct-server:latest
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
@@ -563,7 +568,7 @@ jobs:
           chmod +x /usr/local/bin/grpcurl
 
       - name: Boot the relay from its templates
-        run: scripts/relay-smoke.sh ghcr.io/${{ github.repository_owner }}/construct-server ${{ needs.docker.outputs.version }}
+        run: scripts/relay-smoke.sh ghcr.io/${{ github.repository_owner }}/construct-server ${{ needs.docker.outputs.image_tag }}
 
   # Deploy to VPS - only on push to main branch
   deploy:
@@ -571,8 +576,28 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-    needs: [docker, smoke]
+    # Every check, named: the image no longer waits for them, so this is the one place that does.
+    needs: [security-audit, proto-sync, fmt, clippy, test, docker, smoke]
+    permissions:
+      contents: read
+      packages: write
     steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # The commit passed everything: now, and only now, it becomes `:VERSION` and `:latest`.
+      # A manifest copy, no rebuild.
+      - name: Promote the image to the shared tags
+        run: |
+          IMG=ghcr.io/${{ github.repository_owner }}/construct-server
+          docker buildx imagetools create \
+            -t "$IMG:${{ needs.docker.outputs.version }}" -t "$IMG:latest" \
+            "$IMG:${{ needs.docker.outputs.image_tag }}"
+
       - name: Deploy via SSH
         uses: appleboy/ssh-action@v1.2.0
         env:

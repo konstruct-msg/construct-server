@@ -6,7 +6,7 @@
 # dependency declared rust-version 1.96 (construct-server-trust). By hand:
 #   docker build -f ops/Dockerfile --build-arg RUST_VERSION=$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml) .
 ARG RUST_VERSION
-FROM rust:${RUST_VERSION}-slim-bookworm AS builder
+FROM rust:${RUST_VERSION}-slim-bookworm AS chef
 
 WORKDIR /app
 
@@ -33,8 +33,35 @@ RUN apt-get update && apt-get install -y \
     libprotobuf-dev \
     && rm -rf /var/lib/apt/lists/*
 
+# Dependencies in a layer of their own (cargo-chef). Until 2026-12-07 every commit copied the
+# sources and ran one `cargo build`, so the layer cache could never keep the ~480 crates the
+# workspace depends on: 376–493 s per image on every main run. The recipe is the workspace's
+# manifests and lockfile only, so the cooked layer is rebuilt when those change, not on every
+# commit.
+RUN cargo install cargo-chef --version 0.1.78 --locked
+
 # sqlx offline mode — no DATABASE_URL needed at build time
 ENV SQLX_OFFLINE=true
+
+# The workspace, as the build sees it: the planner and the builder copy the same paths.
+FROM chef AS planner
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+COPY shared ./shared
+COPY messaging-service ./messaging-service
+COPY identity-service ./identity-service
+COPY gateway ./gateway
+COPY media-service ./media-service
+COPY key-service ./key-service
+COPY group-service ./group-service
+COPY signaling-service ./signaling-service
+COPY veil-service ./veil-service
+RUN cargo chef prepare --recipe-path recipe.json
+
+FROM chef AS builder
+COPY --from=planner /app/recipe.json recipe.json
+# Compiles every dependency of the release bins, none of the workspace's own code.
+RUN cargo chef cook --release --workspace --bins --recipe-path recipe.json
 
 # Copy workspace files
 COPY Cargo.toml Cargo.lock ./
