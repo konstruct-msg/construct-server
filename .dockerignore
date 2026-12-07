@@ -1,0 +1,5 @@
+# The build context is the repository. Without this a local `docker build` sends target/ (tens of
+# GB) to the daemon; CI checks out fresh and has none, so the image is the same either way.
+target
+.git
+**/target
