@@ -63,24 +63,19 @@ pub enum PushAudience {
     Account,
     /// The devices one dispatched envelope has to wake.
     Wake(WakePush),
-    /// A delayed wake is never widened when the token-to-device lookup fails.
-    QueuedWake(WakePush),
 }
 
 impl PushAudience {
-    /// `device_ids`: the account's token rows by device. An inline wake keeps its legacy
-    /// fail-open behavior; a delayed wake cannot widen its recorded audience.
+    /// `device_ids`: the account's token rows by device, `None` when they could not be read — then
+    /// nothing is held back (fail open).
     fn takes(
         &self,
         device_ids: Option<&std::collections::HashMap<Vec<u8>, String>>,
         token: &[u8],
     ) -> bool {
         match (self, device_ids) {
-            (Self::Account, _) | (Self::Wake(_), None) => true,
-            (Self::Wake(wake) | Self::QueuedWake(wake), Some(ids)) => {
-                wake.reaches(ids.get(token).map(String::as_str))
-            }
-            (Self::QueuedWake(_), None) => false,
+            (Self::Account, _) | (_, None) => true,
+            (Self::Wake(wake), Some(ids)) => wake.reaches(ids.get(token).map(String::as_str)),
         }
     }
 }
@@ -423,12 +418,9 @@ pub async fn send_blind_notification(
             })
             .collect()
     })
-    .map_err(|e| tracing::warn!(error = %e, "token rows' device ids unavailable"))
+    .map_err(|e| tracing::warn!(error = %e, "token rows' device ids unavailable — pushing all"))
+    // Fail open: without the ids nothing is held back and every device gets its push.
     .ok();
-    anyhow::ensure!(
-        device_ids.is_some() || !matches!(input.audience, PushAudience::QueuedWake(_)),
-        "cannot safely route a queued wake without token device IDs"
-    );
 
     let mut sent_count = 0;
     for token_row in &device_tokens {

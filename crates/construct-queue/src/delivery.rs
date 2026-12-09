@@ -7,9 +7,12 @@
 use anyhow::{Context, Result};
 use construct_redis::{RedisClient, StreamReadOptions};
 use sha2::{Digest, Sha256};
-use std::{borrow::Cow, collections::HashMap, num::NonZeroUsize, sync::LazyLock};
+use std::{borrow::Cow, collections::HashMap, sync::LazyLock};
 
-use crate::{MESSAGE_DEDUP_TTL_SECS, MessageDedupKey};
+use crate::{
+    MESSAGE_DEDUP_TTL_SECS, MessageDedupKey,
+    dedup::{PUSH_OWED, SETTLED},
+};
 
 type MailboxEntries = Vec<(String, Option<construct_message::types::MessageEnvelope>)>;
 
@@ -18,6 +21,7 @@ type MailboxEntries = Vec<(String, Option<construct_message::types::MessageEnvel
 /// Counts are of writes that **landed**, not of writes attempted: the caller's "nowhere to land"
 /// decision (no user stream, no device stream) turns on at least one mailbox holding the message,
 /// and a count of attempts would call a refused write a delivery.
+#[derive(Debug)]
 pub struct MailboxWrites {
     /// The legacy user-stream write, when it was made at all.
     pub user_stream: Option<bool>,
@@ -29,8 +33,8 @@ pub struct MailboxWrites {
     pub written_devices: Vec<String>,
     /// The original server-assigned ID when completing a previously partial sealed send.
     pub resumed_message_id: Option<String>,
-    /// The wake outbox accepted this delivery; do not also wake inline.
-    pub wake_queued: bool,
+    /// The receipt says a push is owed: call [`MailboxReceipt::settle`] once it was attempted.
+    pub push_owed: bool,
     /// Who held a `MessageStream` when the fan-out ran. Read in the same pipeline, so it is
     /// observed after the writes rather than racing them.
     pub live: LiveStreams,
@@ -50,50 +54,16 @@ pub struct LiveStreams {
     pub account: bool,
 }
 
-/// Storage settings shared by the mailbox writer and the in-process APNs wake reader.
-#[derive(Debug, Clone)]
-pub struct WakeOutbox {
-    stream: String,
-    capacity: NonZeroUsize,
-}
-
-impl WakeOutbox {
-    /// Use a separate stream per delivery namespace. Full outboxes fall back to inline wakeups.
-    pub fn new(delivery_prefix: &str, capacity: NonZeroUsize) -> Self {
-        Self {
-            stream: format!("{delivery_prefix}:push-wake:v1"),
-            capacity,
-        }
-    }
-
-    /// The Redis stream read by the notification worker.
-    pub fn stream(&self) -> &str {
-        &self.stream
-    }
-
-    /// Add a wake job to this commit, using the existing banner policy.
-    pub fn enqueue(&self, banner: WakeBanner) -> WakeEnqueue<'_> {
-        WakeEnqueue {
-            outbox: self,
-            banner,
-        }
-    }
-}
-
-/// Whether an outbox wake may show a banner (subject to the recipient's preferences).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum WakeBanner {
-    /// Ordinary incoming message wake.
-    Allow,
-    /// A sender's copy to its own devices must not ring.
-    Suppress,
-}
-
-/// One commit's request to enqueue its APNs wake, if the recipient requires it.
-#[derive(Debug, Clone, Copy)]
-pub struct WakeEnqueue<'outbox> {
-    outbox: &'outbox WakeOutbox,
-    banner: WakeBanner,
+/// What a scoped commit found or did.
+#[derive(Debug)]
+pub enum MailboxCommit {
+    /// This call wrote the delivery, or the copies an earlier attempt could not.
+    Written(MailboxWrites),
+    /// An earlier call wrote it. Nothing was appended.
+    Replay {
+        /// Nobody confirmed the push of that call: its process lost the reply, or died.
+        push_owed: bool,
+    },
 }
 
 /// The channel every stream of an account is woken through.
@@ -151,7 +121,7 @@ fn live_streams(reply: Option<&redis::Value>, device_ids: &[String]) -> Option<L
     })
 }
 
-/// Refresh the subscription snapshot before handing a queued wake to APNs.
+/// Who holds a `MessageStream` now, for a push owed by an earlier commit.
 ///
 /// # Errors
 ///
@@ -255,31 +225,70 @@ impl std::fmt::Debug for SealedMailboxScope {
     }
 }
 
-#[derive(Clone, Copy)]
-pub(crate) enum ReceiptScope<'a> {
-    Identified(&'a MessageDedupKey),
+/// The operation one mailbox commit is the receipt of.
+#[derive(Clone, Debug)]
+pub enum MailboxReceipt {
+    /// Sender, recipient and message id.
+    Identified(MessageDedupKey),
+    /// A sealed delivery tag. Names no sender.
     Sealed(SealedMailboxScope),
+}
+
+impl From<MessageDedupKey> for MailboxReceipt {
+    fn from(key: MessageDedupKey) -> Self {
+        Self::Identified(key)
+    }
+}
+
+impl MailboxReceipt {
+    pub(crate) fn key(&self) -> Cow<'_, str> {
+        match self {
+            Self::Identified(key) => Cow::Borrowed(key.as_str()),
+            Self::Sealed(sealed) => {
+                Cow::Owned(format!("sealed:seen:{}", hex::encode(sealed.tag_hash)))
+            }
+        }
+    }
+
+    /// Record that the push this receipt owed was attempted, so that a retry does not repeat it.
+    ///
+    /// Not calling this costs at most another push on a retry; the delivery is unaffected.
+    ///
+    /// # Errors
+    ///
+    /// Fails if Redis cannot answer.
+    pub async fn settle(&self, conn: &mut redis::aio::ConnectionManager) -> Result<()> {
+        // Never create or prolong a receipt here.
+        let _: Option<String> = redis::cmd("SET")
+            .arg(self.key().as_ref())
+            .arg(SETTLED)
+            .arg("XX")
+            .arg("KEEPTTL")
+            .query_async(conn)
+            .await?;
+        Ok(())
+    }
 }
 
 async fn commit_mailbox(
     conn: &mut redis::aio::ConnectionManager,
     keys: MailboxWriteKeys<'_>,
-    receipt: ReceiptScope<'_>,
+    receipt: &MailboxReceipt,
     entry: &MailboxEntry<'_>,
 ) -> redis::RedisResult<redis::Value> {
     let mut script = COMMIT_MAILBOX.prepare_invoke();
     let sealed_hash;
-    let (scope, ttl, recent_ttl, binding): (_, _, _, &[u8]) = match &receipt {
-        ReceiptScope::Identified(key) => {
+    let (scope, ttl, recent_ttl, binding): (_, _, _, &[u8]) = match receipt {
+        MailboxReceipt::Identified(key) => {
             script.key(key.as_str()).key(key.as_str());
             (key.scope_hex(), MESSAGE_DEDUP_TTL_SECS, 0, &[])
         }
-        ReceiptScope::Sealed(sealed) => {
+        MailboxReceipt::Sealed(sealed) => {
             const RECENT_TTL_SECS: u64 = 5 * 60;
             const SEEN_TTL_SECS: u64 = 24 * 60 * 60;
             sealed_hash = hex::encode(sealed.tag_hash);
             script
-                .key(format!("sealed:seen:{sealed_hash}"))
+                .key(receipt.key().as_ref())
                 .key(format!("sealed:exact:{sealed_hash}"));
             (
                 sealed_hash.as_str(),
@@ -290,11 +299,10 @@ async fn commit_mailbox(
         }
     };
     let namespace = match receipt {
-        ReceiptScope::Identified(_) => "msg:partial:v1",
-        ReceiptScope::Sealed(_) => "sealed:partial:v1",
+        MailboxReceipt::Identified(_) => "msg:partial:v1",
+        MailboxReceipt::Sealed(_) => "sealed:partial:v1",
     };
     script.key(format!("{namespace}:{scope}"));
-    script.key(entry.wake.map_or(keys.user, |wake| wake.outbox.stream()));
     let mut fingerprints =
         Vec::with_capacity(entry.device_ids.len() + usize::from(entry.write_user));
     let mut add_stream = |stream: &str| {
@@ -324,15 +332,8 @@ async fn commit_mailbox(
         .arg(entry.payload)
         .arg(keys.wakeup)
         .arg(binding)
-        .arg(entry.user_id)
-        .arg(entry.wake.map_or(0, |wake| wake.outbox.capacity.get()))
-        .arg(u8::from(
-            entry
-                .wake
-                .is_some_and(|wake| wake.banner == WakeBanner::Allow),
-        ))
-        .arg(keys.live)
-        .arg(entry.device_ids);
+        .arg(if entry.owe_push { PUSH_OWED } else { "" })
+        .arg(keys.live);
     for fingerprint in &fingerprints {
         script.arg(fingerprint.as_slice());
     }
@@ -340,8 +341,7 @@ async fn commit_mailbox(
 }
 
 struct MailboxEntry<'a> {
-    user_id: &'a str,
-    wake: Option<WakeEnqueue<'a>>,
+    owe_push: bool,
     device_ids: &'a [String],
     write_user: bool,
     max_len: i64,
@@ -634,9 +634,9 @@ impl<'a> DeliveryManager<'a> {
         device_ids: &[String],
         write_user: bool,
         envelope: &construct_message::types::MessageEnvelope,
-        receipt: Option<ReceiptScope<'_>>,
-        wake: Option<WakeEnqueue<'_>>,
-    ) -> Result<Option<MailboxWrites>> {
+        receipt: Option<&MailboxReceipt>,
+        owe_push: bool,
+    ) -> Result<MailboxCommit> {
         let mut envelope = Cow::Borrowed(envelope);
         // Recipient-stream retention — one cap for every writer. Sender trust must never feed
         // MAXLEN: Redis trims the whole inbox, not "this sender's entries". New-account volume is
@@ -679,8 +679,7 @@ impl<'a> DeliveryManager<'a> {
                 keys,
                 receipt,
                 &MailboxEntry {
-                    user_id,
-                    wake,
+                    owe_push,
                     device_ids,
                     write_user,
                     max_len,
@@ -692,9 +691,10 @@ impl<'a> DeliveryManager<'a> {
             .context("Failed to write the message to its mailboxes")?;
             match reply {
                 redis::Value::Array(slots) => break slots,
-                redis::Value::Nil => return Ok(None),
+                redis::Value::Nil => return Ok(MailboxCommit::Replay { push_owed: false }),
+                redis::Value::Int(_) => return Ok(MailboxCommit::Replay { push_owed: true }),
                 redis::Value::BulkString(id)
-                    if matches!(receipt, ReceiptScope::Sealed(_))
+                    if matches!(receipt, MailboxReceipt::Sealed(_))
                         && matches!(envelope, Cow::Borrowed(_)) =>
                 {
                     let id =
@@ -779,14 +779,9 @@ impl<'a> DeliveryManager<'a> {
             "Wrote message to per-device streams"
         );
 
-        let wake_reply = wake.and_then(|_| replies.get(presence_slot + 1));
-        if let Some(error) = command_refusal(wake_reply) {
-            tracing::warn!(%error, "Wake outbox could not record the job; falling back to inline wake");
-        }
-        let wake_queued = matches!(wake_reply, Some(redis::Value::BulkString(_)));
-        Ok(Some(MailboxWrites {
+        Ok(MailboxCommit::Written(MailboxWrites {
             user_stream,
-            wake_queued,
+            push_owed: matches!(replies.get(presence_slot + 1), Some(redis::Value::Int(1))),
             appended_user: user_slot.is_some_and(appended),
             appended_devices: (first_device_slot..presence_slot)
                 .filter(|slot| appended(*slot))

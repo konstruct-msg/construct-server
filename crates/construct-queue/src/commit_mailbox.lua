@@ -1,14 +1,20 @@
 #!lua
--- KEYS: committed marker, recent replay marker (or committed key again), partial
--- journal, wake outbox (or committed key again), user stream if enabled, then devices.
--- ARGV: commit TTL, replay TTL (0 for identified), user enabled, maxlen, message
--- id, payload, wakeup, sealed binding, recipient, outbox capacity (0 disables),
--- banner flag, then device presence channels, device IDs and stream fingerprints.
+-- KEYS: receipt, recent replay marker (or the receipt again), partial journal, user stream if
+-- enabled, then device streams.
+-- ARGV: receipt TTL, replay TTL (0 for identified), user enabled, maxlen, message id, payload,
+-- wakeup channel, sealed binding, receipt value while a push is owed ('' to owe none), then
+-- device presence channels and stream fingerprints.
+-- Returns false for a replay, 1 for a replay whose push is still owed, the original message id
+-- to resume a partial sealed send under, or the outcome of every write, the presence counts and
+-- whether a push is owed.
 local ttl, recent, user, maxlen = ARGV[1], ARGV[2] ~= '0', ARGV[3] == '1', ARGV[4]
-local id, payload, wakeup, binding = ARGV[5], ARGV[6], ARGV[7], ARGV[8]
-local first_device = user and 6 or 5
+local id, payload, wakeup, binding, owes_push = ARGV[5], ARGV[6], ARGV[7], ARGV[8], ARGV[9]
+local first_device = user and 5 or 4
 local devices = #KEYS - first_device + 1
-if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then return false end
+if redis.call('EXISTS', KEYS[1], KEYS[2]) ~= 0 then
+  if owes_push ~= '' and redis.pcall('GET', KEYS[1]) == owes_push then return 1 end
+  return false
+end
 
 -- Redis does not roll back earlier commands when one fails. Detect a broken
 -- journal or missing permission to record success before appending anything.
@@ -41,8 +47,8 @@ end
 
 local slots, added = {}, {}
 local device_landed = false
-for i = 5, #KEYS do
-  local hash = ARGV[7 + 2 * devices + i]
+for i = 4, #KEYS do
+  local hash = ARGV[6 + devices + i]
   if recorded[hash] then
     slots[#slots + 1] = 1 -- Landed on a previous call.
   else
@@ -57,9 +63,17 @@ for i = 5, #KEYS do
   if i >= first_device and type(slots[#slots]) ~= 'table' then device_landed = true end
 end
 
+-- After the writes, so that a device which connected in time to read them is not pushed.
+local presence = redis.pcall('PUBSUB', 'NUMSUB', wakeup, unpack(ARGV, 10, 9 + devices))
+local owed = false
+if owes_push ~= '' then
+  -- Someone may have nothing listening. The caller decides who; a failed read counts as nobody.
+  for n = 2, 2 * devices + 2, 2 do owed = owed or (presence[n] or 0) == 0 end
+end
+
 local accepted = (user and type(slots[1]) ~= 'table') or (not user and device_landed)
 if accepted then
-  redis.call('SETEX', KEYS[1], ttl, '1')
+  redis.call('SETEX', KEYS[1], ttl, owed and owes_push or '1')
   if recent then redis.call('SETEX', KEYS[2], ARGV[2], '1') end
   redis.call('DEL', KEYS[3])
 elseif #added > 0 then
@@ -67,34 +81,8 @@ elseif #added > 0 then
   for _, hash in ipairs(added) do redis.call('HSET', KEYS[3], hash, '1') end
   redis.call('EXPIRE', KEYS[3], ttl, 'NX')
 end
-
-local presence = redis.pcall('PUBSUB', 'NUMSUB', wakeup, unpack(ARGV, 12, 11 + devices))
-slots[#slots + 1] = outcome(presence)
 if #added > 0 then redis.pcall('PUBLISH', wakeup, '1') end
 
-local capacity = tonumber(ARGV[10])
-if accepted and capacity > 0 then
-  local offline = {}
-  for n = 1, devices do
-    local slot = (user and 1 or 0) + n
-    if type(slots[slot]) ~= 'table' and (presence[n * 2 + 2] or 0) == 0 then
-      offline[#offline + 1] = ARGV[11 + devices + n]
-    end
-  end
-  local unaddressed = (presence[2] or 0) == 0
-  if unaddressed or #offline > 0 then
-    local depth = redis.pcall('XLEN', KEYS[4])
-    if type(depth) == 'number' and depth >= capacity then
-      slots[#slots + 1] = {'wake outbox at capacity'}
-    elseif type(depth) ~= 'number' then
-      slots[#slots + 1] = outcome(depth)
-    else
-      -- No sender, tag, message ID, token or payload in the wake job. Do not trim
-      -- unacknowledged jobs to make room: fall back to the existing wake on a reply.
-      slots[#slots + 1] = outcome(redis.pcall('XADD', KEYS[4], '*',
-          'recipient', ARGV[9], 'devices', cmsgpack.pack(offline),
-          'legacy', unaddressed and '1' or '0', 'announce', ARGV[11]))
-    end
-  end
-end
+slots[#slots + 1] = outcome(presence)
+slots[#slots + 1] = owed and 1 or 0
 return slots

@@ -4,7 +4,7 @@
 use construct_apns::{ApnsClient, DeviceTokenEncryption};
 use construct_config::Config;
 use construct_db::DbPool;
-use construct_queue::{MessageQueue, WakeOutbox};
+use construct_queue::MessageQueue;
 use std::sync::Arc;
 use tokio::sync::Mutex;
 
@@ -19,20 +19,9 @@ pub struct NotificationServiceContext {
     pub apns_sandbox_client: Arc<ApnsClient>,
     pub token_encryption: Arc<DeviceTokenEncryption>,
     pub config: Arc<Config>,
-    /// If present, a scoped mailbox commit may hand its wake to the in-process reader.
-    pub wake_outbox: Option<WakeOutbox>,
+    /// Receives each device token instead of Apple.
     #[cfg(test)]
-    pub(crate) apns_probe: Option<ApnsProbe>,
-}
-
-/// Replace only the provider call. The actual wake selection and storage remain on the test stand.
-#[cfg(test)]
-#[derive(Clone)]
-pub(crate) struct ApnsProbe {
-    pub(crate) recorder: tokio::sync::mpsc::UnboundedSender<String>,
-    pub(crate) gate: Option<Arc<tokio::sync::Semaphore>>,
-    pub(crate) delay: std::time::Duration,
-    pub(crate) slow_token: Option<(String, std::time::Duration)>,
+    pub(crate) apns_probe: Option<tokio::sync::mpsc::UnboundedSender<String>>,
 }
 
 impl NotificationServiceContext {
@@ -48,22 +37,8 @@ impl NotificationServiceContext {
         #[cfg(test)]
         if let Some(probe) = &self.apns_probe {
             probe
-                .recorder
                 .send(device_token.to_owned())
                 .map_err(|_| anyhow::anyhow!("test APNs recorder was dropped"))?;
-            let delay = match &probe.slow_token {
-                Some((token, delay)) if token == device_token => *delay,
-                _ => probe.delay,
-            };
-            if !delay.is_zero() {
-                tokio::time::sleep(delay).await;
-            }
-            if let Some(gate) = &probe.gate {
-                gate.acquire()
-                    .await
-                    .map_err(|_| anyhow::anyhow!("test APNs gate closed"))?
-                    .forget();
-            }
             return Ok(());
         }
         let client = match environment {

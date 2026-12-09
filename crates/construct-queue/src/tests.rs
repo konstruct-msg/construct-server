@@ -1304,11 +1304,19 @@ async fn push_outstanding_marks_once_until_cleared() {
     queue.clear_push_outstanding(&device).await.unwrap();
 }
 
-/// A lock-free dedup read remains EXISTS, not GET: any stored value marks a retry, and reads
-/// neither create a marker for a new message nor refresh one. Mutation: return false, or use GET.
+fn written(commit: MailboxCommit) -> MailboxWrites {
+    match commit {
+        MailboxCommit::Written(writes) => writes,
+        MailboxCommit::Replay { .. } => panic!("expected a write, not a replay"),
+    }
+}
+
+/// A lock-free dedup read answers "nothing left to do": any stored value except an owed push,
+/// whichever build stored it. It neither creates a marker nor refreshes one. Mutation: compare
+/// the value with "1" — the empty row flips; drop the comparison — the owed row flips.
 #[tokio::test]
 #[ignore = "requires Redis"]
-async fn dedup_read_without_the_queue_preserves_exists_semantics() {
+async fn dedup_read_without_the_queue_sends_only_an_owed_push_on_to_the_commit() {
     let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
     let mut conn = queue.clone_redis_connection();
     let key = MessageDedupKey::new(
@@ -1317,55 +1325,151 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
         None,
         "message",
     );
-    let _: () = redis::cmd("DEL")
-        .arg(key.as_str())
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    assert!(!is_message_duplicate(&mut conn, &key).await.unwrap());
-    assert!(!queue.is_message_duplicate(&key).await.unwrap());
-
-    for (command, args) in [
-        ("SET", vec![""]),
-        ("SET", vec!["1"]),
-        ("HSET", vec!["field", "value"]),
-        ("LPUSH", vec!["value"]),
+    for (stored, duplicate) in [
+        (None, false),
+        (Some(""), true),
+        (Some("1"), true),
+        (Some(dedup::PUSH_OWED), false),
     ] {
         let _: () = redis::cmd("DEL")
             .arg(key.as_str())
             .query_async(&mut conn)
             .await
             .unwrap();
-        let _: redis::Value = redis::cmd(command)
-            .arg(key.as_str())
-            .arg(args)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        let _: bool = redis::cmd("EXPIRE")
-            .arg(key.as_str())
-            .arg(60)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        assert!(
+        if let Some(value) = stored {
+            let _: () = redis::cmd("SET")
+                .arg(key.as_str())
+                .arg(value)
+                .arg("EX")
+                .arg(60)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
             is_message_duplicate(&mut conn, &key).await.unwrap(),
-            "{command}"
+            duplicate,
+            "{stored:?}"
         );
-        assert!(queue.is_message_duplicate(&key).await.unwrap(), "{command}");
+        assert_eq!(
+            queue.is_message_duplicate(&key).await.unwrap(),
+            duplicate,
+            "{stored:?}"
+        );
         let ttl: i64 = redis::cmd("TTL")
             .arg(key.as_str())
             .query_async(&mut conn)
             .await
             .unwrap();
-        assert!(ttl > 0 && ttl <= 60, "a read must not change retention");
+        assert_eq!(ttl > 0, stored.is_some(), "a read must not create a marker");
+        assert!(ttl <= 60, "a read must not change retention");
     }
-    let _: () = redis::cmd("DEL")
-        .arg(key.as_str())
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    assert!(!is_message_duplicate(&mut conn, &key).await.unwrap());
+    queue.delete(key.as_str()).await.unwrap();
+}
+
+/// A receipt owes a push only where somebody has nothing listening, keeps owing it on every
+/// replay until it is settled, and settling neither prolongs the receipt nor creates one.
+/// Both kinds of receipt. An older build's EXISTS reads every state here as a replay.
+#[tokio::test]
+#[ignore = "requires Redis"]
+async fn a_receipt_owes_its_push_until_settled() {
+    let mut queue = mailbox_queue(true).await;
+    let mut conn = queue.clone_redis_connection();
+    for sealed in [false, true] {
+        for (listening, owe_push, owed) in [
+            (vec![], true, true),
+            (vec!["phone"], true, true),
+            (vec!["phone", "desktop"], true, false),
+            (vec![], false, false),
+        ] {
+            let case = format!("sealed={sealed} listening={listening:?} owe_push={owe_push}");
+            let user = format!(
+                "test_owed_push_{}_{sealed}_{}_{owe_push}",
+                std::process::id(),
+                listening.len()
+            );
+            let devices = ["phone".to_string(), "desktop".to_string()];
+            let mut env =
+                construct_message::MessageEnvelope::new_key_sync("sender".into(), user.clone());
+            let receipt: MailboxReceipt = if sealed {
+                env.sealed_inner = Some(vec![1]);
+                SealedMailboxScope::new(user.as_bytes(), [7; 32])
+                    .map(MailboxReceipt::Sealed)
+                    .unwrap()
+            } else {
+                MessageDedupKey::new("sender", &user, None, &env.message_id).into()
+            };
+            let key = receipt.key().into_owned();
+
+            receipt.settle(&mut conn).await.unwrap();
+            let created: bool = redis::cmd("EXISTS")
+                .arg(&key)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            assert!(!created, "{case}: settling must not create a receipt");
+
+            let mut subscriber = redis::Client::open(test_queue_config().redis_url)
+                .unwrap()
+                .get_async_pubsub()
+                .await
+                .unwrap();
+            if !listening.is_empty() {
+                subscriber.subscribe(wakeup_channel(&user)).await.unwrap();
+            }
+            for device in &listening {
+                subscriber
+                    .subscribe(live_channel(&user, device))
+                    .await
+                    .unwrap();
+            }
+            let writes = written(
+                queue
+                    .commit_to_device_streams(&user, &devices, &env, &receipt, owe_push)
+                    .await
+                    .unwrap(),
+            );
+            assert_eq!(writes.push_owed, owed, "{case}");
+            let _: () = redis::cmd("EXPIRE")
+                .arg(&key)
+                .arg(60)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            // Asking is not answering: the second replay, too, learns that nobody was pushed.
+            for (settled, expected) in [(false, owed), (false, owed), (true, false)] {
+                if settled {
+                    receipt.settle(&mut conn).await.unwrap();
+                }
+                let replay = queue
+                    .commit_to_device_streams(&user, &devices, &env, &receipt, owe_push)
+                    .await
+                    .unwrap();
+                assert!(
+                    matches!(replay, MailboxCommit::Replay { push_owed } if push_owed == expected),
+                    "{case} settled={settled}: {replay:?}"
+                );
+            }
+            let ttl: i64 = redis::cmd("TTL")
+                .arg(&key)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            let copies: u64 = redis::cmd("XLEN")
+                .arg(format!("delivery:offline:{user}:phone"))
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            clear_mailbox(&mut queue, &user, &["phone", "desktop"]).await;
+            queue.delete(&key).await.unwrap();
+            queue
+                .delete(&key.replace("sealed:seen:", "sealed:exact:"))
+                .await
+                .unwrap();
+            assert!(ttl > 0 && ttl <= 60, "{case}: settling must keep the TTL");
+            assert_eq!(copies, 1, "{case}: a replay appends nothing");
+        }
+    }
 }
 
 /// The device-only policy must not turn a failed lookup into a successful retry.
@@ -1378,16 +1482,17 @@ async fn mailbox_commit_leaves_no_receipt_if_device_only_has_no_destination() {
     let key = MessageDedupKey::new("sender", &user, None, &env.message_id);
     assert!(
         queue
-            .commit_message_to_device_streams(&user, &[], &env, &key, None)
+            .commit_to_device_streams(&user, &[], &env, &key.clone().into(), false)
             .await
             .is_err()
     );
     assert!(!queue.is_message_duplicate(&key).await.unwrap());
-    let retry = queue
-        .commit_message_to_device_streams(&user, &["phone".into()], &env, &key, None)
-        .await
-        .unwrap()
-        .expect("writes after device lookup returns");
+    let retry = written(
+        queue
+            .commit_to_device_streams(&user, &["phone".into()], &env, &key.clone().into(), false)
+            .await
+            .unwrap(),
+    );
     assert_eq!(retry.written_devices, ["phone"]);
     clear_mailbox(&mut queue, &user, &["phone"]).await;
     queue.delete(key.as_str()).await.unwrap();
@@ -1411,14 +1516,12 @@ async fn mailbox_commit_accepts_a_landed_device_when_another_device_write_is_ref
         .unwrap();
     let devices = ["bad".into(), "good".into()];
     let result = queue
-        .commit_message_to_device_streams(&user, &devices, &env, &key, None)
+        .commit_to_device_streams(&user, &devices, &env, &key.clone().into(), false)
         .await;
     let committed = queue.is_message_duplicate(&key).await.unwrap();
     clear_mailbox(&mut queue, &user, &["good", "bad"]).await;
     queue.delete(key.as_str()).await.unwrap();
-    let writes = result
-        .expect("a refusal on one slot must not hide a successful copy")
-        .expect("first commit, not replay");
+    let writes = written(result.expect("a refusal on one slot must not hide a successful copy"));
     assert!(committed);
     assert_eq!(writes.written_devices, ["good"]);
 }
@@ -1455,13 +1558,17 @@ async fn mailbox_commit_serializes_two_writers_and_preserves_wakeup_and_presence
             .unwrap();
         let mut wakeups = subscriber.on_message();
 
+        let receipt = key.clone().into();
         let (one, two) = tokio::join!(
-            a.commit_message_to_device_streams(&user, &devices, &envelope, &key, None),
-            b.commit_message_to_device_streams(&user, &devices, &envelope, &key, None),
+            a.commit_to_device_streams(&user, &devices, &envelope, &receipt, false),
+            b.commit_to_device_streams(&user, &devices, &envelope, &receipt, false),
         );
         let writes = match (one.unwrap(), two.unwrap()) {
-            (Some(writes), None) | (None, Some(writes)) => writes,
-            _ => panic!("expected one commit and one replay"),
+            (MailboxCommit::Written(writes), MailboxCommit::Replay { push_owed: false })
+            | (MailboxCommit::Replay { push_owed: false }, MailboxCommit::Written(writes)) => {
+                writes
+            }
+            other => panic!("expected one commit and one replay: {other:?}"),
         };
         assert_eq!(writes.appended_user, legacy_user_write);
         assert_eq!(writes.appended_devices, 2);
@@ -1522,11 +1629,12 @@ async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
     let envelope =
         construct_message::MessageEnvelope::new_key_sync("sender".into(), recipient.clone());
     let key = MessageDedupKey::new("sender", &recipient, None, &envelope.message_id);
-    queue
-        .commit_message_to_device_streams(&recipient, &[], &envelope, &key, None)
-        .await
-        .unwrap()
-        .expect("first write");
+    written(
+        queue
+            .commit_to_device_streams(&recipient, &[], &envelope, &key.clone().into(), false)
+            .await
+            .unwrap(),
+    );
     queue.delete_mailbox(&recipient).await.unwrap();
     let ttl: i64 = redis::cmd("TTL")
         .arg(key.as_str())

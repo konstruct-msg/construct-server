@@ -6,11 +6,11 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Context, Result, ensure};
+use anyhow::{Result, ensure};
 use construct_config::LogRedactor;
 use construct_config::{Config, QueueConfig, SecretNeeds};
 use construct_message::MessageEnvelope;
-use construct_queue::{MailboxCursor, MessageDedupKey, MessageQueue};
+use construct_queue::{MailboxCommit, MailboxCursor, MessageDedupKey, MessageQueue};
 
 use construct_measure::{AllocationDelta, AllocationSample, CountingAllocator};
 
@@ -138,12 +138,18 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
                         None,
                         &message.message_id,
                     );
-                    let writes = queue
-                        .commit_message_to_device_streams(
-                            &recipient, &devices, &message, &key, None,
+                    let commit = queue
+                        .commit_to_device_streams(
+                            &recipient,
+                            &devices,
+                            &message,
+                            &key.into(),
+                            false,
                         )
-                        .await?
-                        .context("fresh profile message was treated as a replay")?;
+                        .await?;
+                    let MailboxCommit::Written(writes) = commit else {
+                        anyhow::bail!("fresh profile message was treated as a replay");
+                    };
                     ensure!(
                         writes.appended_user && writes.appended_devices == devices.len(),
                         "fan-out was incomplete"

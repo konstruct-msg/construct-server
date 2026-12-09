@@ -11,7 +11,7 @@ use construct_metrics::{
     MESSAGE_DELIVERY_TIME, MESSAGES_SENT_TOTAL, MSG_DELIVERY_ROUTING_TOTAL,
     MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL, record_abuse_fail_open,
 };
-use construct_queue::{SealedMailboxScope, WakeBanner};
+use construct_queue::{LiveStreams, MailboxCommit, MailboxReceipt, SealedMailboxScope};
 
 /// The wake push for one dispatched envelope, or `None` when nobody needs one.
 ///
@@ -302,8 +302,9 @@ async fn dispatch(
         message_id,
     );
 
-    // Dedup EXISTS is a fast path only. Redis checks again while committing the
-    // mailbox write, so concurrent dispatches don't rely on this read.
+    // A fast path only. Redis checks again while committing the mailbox write, so concurrent
+    // dispatches don't rely on this read; a written message that still owes a push is not a
+    // duplicate here.
     if is_user_message {
         let mut conn = app_context.redis_conn.clone();
         match construct_queue::is_message_duplicate(&mut conn, &dedup_key).await {
@@ -364,55 +365,66 @@ async fn dispatch(
         );
     }
     let announce = push_announces(sender_id, recipient_id);
-    let enqueue_wake = notification_context
-        .as_ref()
-        .and_then(|ctx| ctx.wake_outbox.as_ref())
-        .map(|outbox| {
-            outbox.enqueue(if announce {
-                WakeBanner::Allow
-            } else {
-                WakeBanner::Suppress
-            })
-        });
+    let receipt = match sealed_scope {
+        Some(scope) => Some(MailboxReceipt::Sealed(scope)),
+        None => is_user_message.then_some(MailboxReceipt::Identified(dedup_key)),
+    };
     let t_lock = std::time::Instant::now();
     let mut queue = app_context.queue.lock().await;
-    let writes = if let Some(scope) = sealed_scope {
-        queue
-            .commit_sealed_to_device_streams(
-                recipient_id,
-                &device_ids,
-                &envelope,
-                scope,
-                enqueue_wake,
-            )
-            .await
-    } else if is_user_message {
-        queue
-            .commit_message_to_device_streams(
-                recipient_id,
-                &device_ids,
-                &envelope,
-                &dedup_key,
-                enqueue_wake,
-            )
-            .await
-    } else {
-        queue
+    let commit = match &receipt {
+        Some(receipt) => {
+            queue
+                .commit_to_device_streams(
+                    recipient_id,
+                    &device_ids,
+                    &envelope,
+                    receipt,
+                    notification_context.is_some(),
+                )
+                .await
+        }
+        None => queue
             .write_message_to_device_streams(recipient_id, &device_ids, &envelope)
             .await
-            .map(Some)
+            .map(MailboxCommit::Written),
+    }
+    .map_err(|e| AppError::Internal(format!("Failed to deliver message: {e}")))?;
+    drop(queue);
+    let push = |wake, owed_by| {
+        push_wake(
+            app_context,
+            notification_context,
+            recipient_id,
+            announce,
+            wake,
+            owed_by,
+        );
     };
-    let Some(writes) =
-        writes.map_err(|e| AppError::Internal(format!("Failed to deliver message: {e}")))?
-    else {
-        if sealed_scope.is_some() {
-            tracing::debug!("sealed sender: delivery_tag replay — dropping silently");
-        } else {
-            construct_metrics::MSG_DEDUP_HIT_TOTAL
-                .with_label_values(&["dispatch"])
-                .inc();
+    let writes = match commit {
+        MailboxCommit::Written(writes) => writes,
+        MailboxCommit::Replay { push_owed } => {
+            if sealed_scope.is_some() {
+                tracing::debug!("sealed sender: delivery_tag replay — dropping silently");
+            } else {
+                construct_metrics::MSG_DEDUP_HIT_TOTAL
+                    .with_label_values(&["dispatch"])
+                    .inc();
+            }
+            if push_owed {
+                // The call that wrote the message never confirmed its push: Redis lost the reply,
+                // or the process died. Who is listening is asked again, not remembered.
+                tracing::info!("Retry of a written message whose push was not confirmed");
+                let mut conn = app_context.redis_conn.clone();
+                let live = construct_queue::read_live_streams(&mut conn, recipient_id, &device_ids)
+                    .await
+                    .unwrap_or_else(|e| {
+                        tracing::warn!(error = %e, "Presence unreadable — pushing as offline");
+                        LiveStreams::default()
+                    });
+                push(wake_push(&active_devices, &device_ids, &live), receipt);
+            }
+            return Ok(envelope.message_id);
         }
-        return Ok(envelope.message_id);
     };
     let message_id = writes.resumed_message_id.as_deref().unwrap_or(message_id);
     if writes.appended_user {
@@ -427,7 +439,6 @@ async fn dispatch(
     // Presence is read inside the fan-out pipeline, after the writes, so it observes the
     // subscription an active MessageStream holds on this (or another) instance. A failed read is
     // offline: fail-open, the wake push is still sent.
-    drop(queue);
     tracing::debug!(
         redis_ms = t_lock.elapsed().as_millis(),
         "dispatch redis batch done"
@@ -449,45 +460,66 @@ async fn dispatch(
     // ── Non-critical background tasks ─────────────────────────────────────────
     // APNs only for the devices this envelope was written to and that hold no live MessageStream.
     // Online devices are woken via inbox:wakeup; pushing them causes reconnect storms.
-    if !writes.wake_queued
-        && let Some(notif_ctx) = notification_context
-    {
-        if let Some(wake) = wake_push(&active_devices, &writes.written_devices, &writes.live) {
-            let ctx = notif_ctx;
-            let recipient = recipient_id.clone();
-            tokio::spawn(async move {
-                let Ok(recipient_uuid) = Uuid::parse_str(&recipient) else {
-                    return;
-                };
-                let input = crate::notification_core::SendBlindNotificationInput {
-                    user_id: recipient_uuid,
-                    badge_count: None,
-                    activity_type: Some("new_message".to_string()),
-                    conversation_id: None,
-                    announce,
-                    audience: crate::notification_core::PushAudience::Wake(wake),
-                };
-                match crate::notification_core::send_blind_notification(&ctx, input).await {
-                    Ok(_) => tracing::debug!("Blind notification sent via embedded APNs"),
-                    Err(e) => {
-                        tracing::warn!(
-                            error = %e,
-                            "Failed to send blind notification (non-critical)"
-                        )
-                    }
-                }
-            });
-        } else {
-            MSG_PUSH_SKIPPED_ONLINE_TOTAL.inc();
-            tracing::debug!(
-                recipient_hash = %redactor.id(recipient_id),
-                message_id = %message_id,
-                "Skipping push — every device written to has a live MessageStream"
-            );
-        }
+    let wake = wake_push(&active_devices, &writes.written_devices, &writes.live);
+    if wake.is_none() {
+        MSG_PUSH_SKIPPED_ONLINE_TOTAL.inc();
+        tracing::debug!(
+            recipient_hash = %redactor.id(recipient_id),
+            message_id = %message_id,
+            "Skipping push — every device written to has a live MessageStream"
+        );
     }
+    push(wake, receipt.filter(|_| writes.push_owed));
 
     Ok(writes.resumed_message_id.unwrap_or(envelope.message_id))
+}
+
+/// Push the devices that have to be woken, in the background, and settle the receipt that says
+/// so. A push that could not be attempted leaves its receipt owing: the sender's retry, if there
+/// is one, pushes again.
+fn push_wake(
+    app_context: &MessagingServiceContext,
+    notification_context: Option<Arc<NotificationServiceContext>>,
+    recipient_id: &str,
+    announce: bool,
+    wake: Option<WakePush>,
+    owed_by: Option<MailboxReceipt>,
+) {
+    let Some(ctx) = notification_context else {
+        return;
+    };
+    if wake.is_none() && owed_by.is_none() {
+        return;
+    }
+    let recipient = recipient_id.to_owned();
+    let mut conn = app_context.redis_conn.clone();
+    tokio::spawn(async move {
+        if let Some(wake) = wake {
+            let Ok(user_id) = Uuid::parse_str(&recipient) else {
+                return;
+            };
+            let input = crate::notification_core::SendBlindNotificationInput {
+                user_id,
+                badge_count: None,
+                activity_type: Some("new_message".to_string()),
+                conversation_id: None,
+                announce,
+                audience: crate::notification_core::PushAudience::Wake(wake),
+            };
+            match crate::notification_core::send_blind_notification(&ctx, input).await {
+                Ok(_) => tracing::debug!("Blind notification sent via embedded APNs"),
+                Err(e) => {
+                    tracing::warn!(error = %e, "Failed to send blind notification (non-critical)");
+                    return;
+                }
+            }
+        }
+        if let Some(receipt) = owed_by
+            && let Err(e) = receipt.settle(&mut conn).await
+        {
+            tracing::warn!(error = %e, "Push not confirmed on its receipt — a retry pushes again");
+        }
+    });
 }
 
 /// Whether a message's push may show a banner. An envelope from an account to itself is a copy

@@ -16,10 +16,9 @@ mod tokens;
 use cursor::StreamPosition;
 pub use cursor::{InvalidMailboxCursor, MailboxCursor};
 pub use dedup::{MessageDedupKey, is_message_duplicate};
-use delivery::ReceiptScope;
 pub use delivery::{
-    LiveStreams, MailboxWrites, SealedMailboxScope, WakeBanner, WakeEnqueue, WakeOutbox,
-    live_channel, read_live_streams, wakeup_channel,
+    LiveStreams, MailboxCommit, MailboxReceipt, MailboxWrites, SealedMailboxScope, live_channel,
+    read_live_streams, wakeup_channel,
 };
 pub use gap::MailboxGap;
 pub use intake_generation::intake_generation_key;
@@ -55,7 +54,7 @@ pub const MAILBOX_MAX_AGE_DAYS: u64 = 7;
 /// second stream entry and sent a second push. Derived, not set: a shorter window reopens that,
 /// and a separate knob would let it drift from the sweep.
 ///
-/// Not the same thing as `sealed:seen` (messaging-service `spent_tag.rs`): a sealed copy's id is
+/// Not the same thing as `sealed:seen` (`MailboxReceipt::Sealed`): a sealed copy's id is
 /// the server's, and a client's sealed retry is resealed with a new delivery tag, so neither
 /// window sees it; that cache only refuses the same sealed bytes twice.
 pub const MESSAGE_DEDUP_TTL_SECS: u64 =
@@ -383,62 +382,41 @@ impl MessageQueue {
         device_ids: &[String],
         envelope: &construct_message::types::MessageEnvelope,
     ) -> Result<delivery::MailboxWrites> {
-        self.write_fanout(user_id, device_ids, envelope, None, None)
+        match self
+            .write_fanout(user_id, device_ids, envelope, None, false)
             .await?
-            .ok_or_else(|| anyhow::anyhow!("unscoped mailbox write did not return its outcome"))
+        {
+            MailboxCommit::Written(writes) => Ok(writes),
+            MailboxCommit::Replay { .. } => {
+                anyhow::bail!("unscoped mailbox write did not return its outcome")
+            }
+        }
     }
 
-    /// Append the delivery and commit its scoped receipt in the same Redis execution.
+    /// Append the delivery and commit its receipt in the same Redis execution.
     ///
-    /// Returns `None` if it was already committed. A failed reply can be retried with the same
-    /// key: a partially written attempt has no receipt, and already-landed copies aren't appended.
+    /// A failed reply can be retried under the same receipt: what was already accepted is a
+    /// [`MailboxCommit::Replay`], a partially written attempt has no receipt, and copies that
+    /// already landed are not appended again. A partial sealed send resumes its original
+    /// server-assigned message id; no sender identity takes part in a sealed receipt.
+    ///
+    /// With `owe_push`, the receipt also remembers a delivery somebody may have to be pushed
+    /// for, until [`MailboxReceipt::settle`]. A caller that cannot push passes `false`.
     ///
     /// # Errors
     ///
-    /// Fails if Redis cannot execute or answer the write, or the required mailbox did not land.
-    pub async fn commit_message_to_device_streams(
+    /// Fails if Redis cannot execute or answer the write, a partial sealed retry changes its
+    /// binding, or the required mailbox did not land.
+    pub async fn commit_to_device_streams(
         &mut self,
         user_id: &str,
         device_ids: &[String],
         envelope: &construct_message::types::MessageEnvelope,
-        receipt: &MessageDedupKey,
-        wake: Option<WakeEnqueue<'_>>,
-    ) -> Result<Option<MailboxWrites>> {
-        self.write_fanout(
-            user_id,
-            device_ids,
-            envelope,
-            Some(ReceiptScope::Identified(receipt)),
-            wake,
-        )
-        .await
-    }
-
-    /// Append anonymous ciphertext and commit the existing delivery-tag replay markers.
-    ///
-    /// Returns `None` when the tag was already accepted. A partial retry resumes the
-    /// original server-assigned message ID; no sender identity participates in the receipt.
-    ///
-    /// # Errors
-    ///
-    /// Fails if Redis cannot execute or answer the write, a partial retry changes its binding,
-    /// or the required mailbox did not land.
-    pub async fn commit_sealed_to_device_streams(
-        &mut self,
-        user_id: &str,
-        device_ids: &[String],
-        envelope: &construct_message::types::MessageEnvelope,
-        scope: SealedMailboxScope,
-        wake: Option<WakeEnqueue<'_>>,
-    ) -> Result<Option<MailboxWrites>> {
-        self.write_fanout(
-            user_id,
-            device_ids,
-            envelope,
-            Some(ReceiptScope::Sealed(scope)),
-            wake,
-        )
-        .await
+        receipt: &MailboxReceipt,
+        owe_push: bool,
+    ) -> Result<MailboxCommit> {
+        self.write_fanout(user_id, device_ids, envelope, Some(receipt), owe_push)
+            .await
     }
 
     async fn write_fanout(
@@ -446,16 +424,18 @@ impl MessageQueue {
         user_id: &str,
         device_ids: &[String],
         envelope: &construct_message::types::MessageEnvelope,
-        receipt: Option<ReceiptScope<'_>>,
-        wake: Option<WakeEnqueue<'_>>,
-    ) -> Result<Option<MailboxWrites>> {
+        receipt: Option<&MailboxReceipt>,
+        owe_push: bool,
+    ) -> Result<MailboxCommit> {
         let write_user = self.mailbox_user_write;
-        let Some(writes) = self
+        let commit = self
             .delivery()
-            .write_message_to_mailboxes(user_id, device_ids, write_user, envelope, receipt, wake)
-            .await?
-        else {
-            return Ok(None);
+            .write_message_to_mailboxes(
+                user_id, device_ids, write_user, envelope, receipt, owe_push,
+            )
+            .await?;
+        let MailboxCommit::Written(writes) = &commit else {
+            return Ok(commit);
         };
 
         // While legacy writes are enabled, a failed user write fails the send even if
@@ -475,7 +455,7 @@ impl MessageQueue {
             );
         }
 
-        Ok(Some(writes))
+        Ok(commit)
     }
 
     /// Whether legacy user-stream XADD is enabled (`MSG_MAILBOX_USER_WRITE`).

@@ -1,13 +1,10 @@
-//! A committed retry must still wake the offline device, without re-appending its copy.
+//! A retry of a message whose first call never learned that it was written pushes the offline
+//! device, once, without writing the message again.
 use super::*;
-use crate::notification_context::{ApnsProbe, NotificationServiceContext};
+use crate::notification_context::NotificationServiceContext;
 use construct_apns::{ApnsClient, DeviceTokenEncryption};
-use std::{num::NonZeroUsize, time::Duration};
+use std::time::Duration;
 use tokio::sync::mpsc;
-
-mod load_profile;
-
-const STAND_CAPACITY: NonZeroUsize = NonZeroUsize::new(16).unwrap();
 
 #[derive(Clone, Copy)]
 enum SendDoor {
@@ -16,6 +13,16 @@ enum SendDoor {
 }
 
 impl SendDoor {
+    fn receipt_key(self, identified: &construct_queue::MessageDedupKey, tag: &[u8]) -> String {
+        match self {
+            Self::Identified => identified.as_str().into(),
+            Self::Sealed => {
+                let [_, seen] = delivery_tag_keys(tag);
+                seen
+            }
+        }
+    }
+
     async fn send(
         self,
         test: &TestHarness,
@@ -51,12 +58,7 @@ async fn lost_reply_retry_wakes_only_the_offline_device(door: SendDoor) {
     };
     let (recipient, targets) = account_with_two_devices(&h.ctx.db_pool, &random_bytes32()).await;
     let (live, offline) = (&targets[0], &targets[1]);
-    let mut pushes = record_blind_pushes(&mut h, STAND_CAPACITY);
-    let ctx = h.ctx.notification_context.clone().unwrap();
-    let stream_key = ctx.wake_outbox.as_ref().unwrap().stream().to_owned();
-    let worker = tokio::spawn(async move {
-        crate::wake_outbox::run(ctx, &redis_url(), NonZeroUsize::new(2).unwrap()).await
-    });
+    let mut pushes = record_blind_pushes(&mut h);
     let offline_token = install_silent_token(&h, recipient, Some(offline)).await;
     install_silent_token(&h, recipient, Some(live)).await;
     let recipient_str = recipient.to_string();
@@ -99,10 +101,26 @@ async fn lost_reply_retry_wakes_only_the_offline_device(door: SendDoor) {
         "normal delivery must reach the APNs recorder for the offline token"
     );
     assert!(
+        wait_until_settled(&mut conn, &door.receipt_key(&key, &tag)).await,
+        "an ordinary send settles its own push"
+    );
+    assert!(
         tokio::time::timeout(Duration::from_millis(100), pushes.recv())
             .await
             .is_err(),
         "live device must not get APNs on the control send"
+    );
+    assert!(
+        door.send(&h, (sender, &sender_device), &ip, &direct, &sealed)
+            .await
+            .unwrap()
+            .success
+    );
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), pushes.recv())
+            .await
+            .is_err(),
+        "a retry of a pushed message must not push again"
     );
     del(&mut conn, &mailboxes).await;
     del(&mut conn, &[key.as_str().into()]).await;
@@ -136,16 +154,16 @@ async fn lost_reply_retry_wakes_only_the_offline_device(door: SendDoor) {
         tonic::Code::Internal,
         "this work does not change RPC status mapping"
     );
-    // A replay cannot be a prerequisite for waking the offline recipient.
-    let attempt = tokio::time::timeout(Duration::from_secs(2), pushes.recv()).await;
     proxy.recover();
+    let receipt = door.receipt_key(&key, &tag);
+    let owed = receipt_value(&mut conn, &receipt).await;
+    let unasked = tokio::time::timeout(Duration::from_millis(150), pushes.recv()).await;
     assert!(send().await.unwrap().success);
+    let pushed = tokio::time::timeout(Duration::from_secs(2), pushes.recv()).await;
+    let settled = wait_until_settled(&mut conn, &receipt).await;
     let after_retry = mailbox_lengths(&mut conn, &mailboxes).await;
     assert!(send().await.unwrap().success);
     let extra = tokio::time::timeout(Duration::from_millis(150), pushes.recv()).await;
-    worker.abort();
-    let _ = worker.await;
-    del(&mut conn, &[stream_key]).await;
     forget_account(&h, recipient, &targets).await;
     cleanup_sender(&mut conn, &sender).await;
     del(&mut conn, &[window, key.as_str().into()]).await;
@@ -154,108 +172,35 @@ async fn lost_reply_retry_wakes_only_the_offline_device(door: SendDoor) {
     assert_eq!(after_commit, [1, 1, 1], "Redis committed before replying");
     assert_eq!(
         after_retry, after_commit,
-        "recovering the wake must not re-append the message"
+        "pushing again must not write the message again"
+    );
+    assert_eq!(owed.as_deref(), Some("push-owed"));
+    assert!(
+        unasked.is_err(),
+        "the fixture must reproduce a first call that pushes nobody"
     );
     assert!(
-        attempt.ok().flatten().as_deref() == Some(offline_token.as_str()),
-        "the offline device was not woken independently of the RPC retry"
+        pushed.ok().flatten().as_deref() == Some(offline_token.as_str()),
+        "the retry must push the offline device"
     );
+    assert!(settled, "an attempted push must be settled on its receipt");
     assert!(
         extra.is_err(),
-        "no wake for the live device, and a second retry must not push again"
+        "no push for the live device, and a second retry must not push again"
     );
 }
 
+/// Between the write and the retry the device came online: it reads its mailbox and is not pushed,
+/// and the receipt stops owing. A message that was never written owes nothing.
 #[tokio::test]
 #[serial]
-async fn wake_reader_resumes_a_pending_job_after_losing_the_read_reply() {
-    use crate::wake_outbox::{GROUP, ensure_group, read_one};
-    let Some(mut h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
-    };
-    let (recipient, targets) = account_with_two_devices(&h.ctx.db_pool, &random_bytes32()).await;
-    let mut pushes = record_blind_pushes(&mut h, STAND_CAPACITY);
-    let token = install_silent_token(&h, recipient, Some(&targets[0])).await;
-    let sender = uuid::Uuid::new_v4();
-    let sender_device = random_device();
-    let env = direct_envelope(&sender, &recipient, vec![7], None);
-    let key = dedup_key(&env, sender, recipient);
-    let ctx = h.ctx.notification_context.clone().unwrap();
-    let stream = ctx.wake_outbox.as_ref().unwrap().stream();
-    let mut conn = h.ctx.redis_conn.clone();
-    ensure_group(stream, &mut conn).await.unwrap();
-    assert!(
-        unary_send(&h, sender, &sender_device, env)
-            .await
-            .unwrap()
-            .success
-    );
-    assert_eq!(mailbox_lengths(&mut conn, &[stream.into()]).await, [1]);
-    assert!(
-        pushes.try_recv().is_err(),
-        "queued wake must not also go inline"
-    );
-
-    let proxy = FaultyRedis::start(&redis_url()).await;
-    let mut proxied = construct_redis::connect_manager(&proxy.url).await.unwrap();
-    proxy.hold_replies();
-    let reading = read_one(stream, &mut proxied, "messaging:1", false);
-    tokio::pin!(reading);
-    tokio::select! {
-        reply = &mut reading => panic!("the XREADGROUP answer wasn't held: {reply:?}"),
-        () = async {
-            loop {
-                let pending: redis::streams::StreamPendingReply = redis::cmd("XPENDING")
-                    .arg(stream).arg(GROUP).query_async(&mut conn).await.unwrap();
-                if pending.count() == 1 { break }
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
-        } => {}
-    }
-    proxy.drop_held_replies();
-    assert!(reading.await.is_err());
-
-    let runner = ctx.clone();
-    let worker = tokio::spawn(async move {
-        crate::wake_outbox::run(runner, &redis_url(), NonZeroUsize::new(2).unwrap()).await
-    });
-    let delivered = tokio::time::timeout(Duration::from_secs(2), pushes.recv()).await;
-    wait_until_wake_drained(&mut conn, stream).await;
-    let pending: redis::streams::StreamPendingReply = redis::cmd("XPENDING")
-        .arg(stream)
-        .arg(GROUP)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(
-        pending.count(),
-        0,
-        "successful wake must leave no PEL entry"
-    );
-    assert!(
-        pushes.try_recv().is_err(),
-        "one job must not call APNs twice"
-    );
-    worker.abort();
-    let _ = worker.await;
-    del(&mut conn, &[stream.into(), key.as_str().into()]).await;
-    forget_account(&h, recipient, &targets).await;
-    cleanup_sender(&mut conn, &sender).await;
-    assert!(
-        delivered.ok().flatten().as_deref() == Some(token.as_str()),
-        "the pending job must reach APNs"
-    );
-}
-
-#[tokio::test]
-#[serial]
-async fn wake_requires_a_commit_and_rechecks_the_target_after_it_connects() {
+async fn a_device_that_connected_before_the_retry_is_not_pushed() {
     let Some(mut h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
     let (recipient, targets) = account_with_two_devices(&h.ctx.db_pool, &random_bytes32()).await;
     let target = &targets[0];
-    let mut pushes = record_blind_pushes(&mut h, STAND_CAPACITY);
+    let mut pushes = record_blind_pushes(&mut h);
     for device in &targets {
         install_silent_token(&h, recipient, Some(device)).await;
     }
@@ -267,8 +212,6 @@ async fn wake_requires_a_commit_and_rechecks_the_target_after_it_connects() {
         ..Default::default()
     });
     let key = dedup_key(&env, sender, recipient);
-    let ctx = h.ctx.notification_context.clone().unwrap();
-    let stream = ctx.wake_outbox.as_ref().unwrap().stream();
     let mut conn = h.ctx.redis_conn.clone();
     let blocked = mailbox_keys(recipient, std::slice::from_ref(target));
     for key in &blocked {
@@ -279,28 +222,30 @@ async fn wake_requires_a_commit_and_rechecks_the_target_after_it_connects() {
             .await
             .unwrap();
     }
-    assert_eq!(
-        unary_send(&h, sender, &sender_device, env.clone())
-            .await
-            .unwrap_err()
-            .code(),
-        tonic::Code::Internal
-    );
-    assert_eq!(
-        mailbox_lengths(&mut conn, &[stream.into()]).await,
-        [0],
-        "a send with no XADD must not create a wake"
-    );
+    let refused = unary_send(&h, sender, &sender_device, env.clone())
+        .await
+        .unwrap_err();
+    let unwritten = receipt_value(&mut conn, key.as_str()).await;
     del(&mut conn, &blocked).await;
-    assert!(
-        unary_send(&h, sender, &sender_device, env)
-            .await
-            .unwrap()
-            .success
-    );
-    assert_eq!(mailbox_lengths(&mut conn, &[stream.into()]).await, [1]);
 
-    // The target went live after the commit. The other active (offline) device was not a target.
+    // The write whose reply was lost: the same commit, with nobody to act on its outcome.
+    let envelope =
+        construct_message::MessageEnvelope::new_key_sync(sender.to_string(), recipient.to_string());
+    h.ctx
+        .queue
+        .lock()
+        .await
+        .commit_to_device_streams(
+            &recipient.to_string(),
+            std::slice::from_ref(target),
+            &envelope,
+            &key.clone().into(),
+            true,
+        )
+        .await
+        .unwrap();
+    let owed = receipt_value(&mut conn, key.as_str()).await;
+
     let mut live = redis::Client::open(redis_url())
         .unwrap()
         .get_async_pubsub()
@@ -315,238 +260,42 @@ async fn wake_requires_a_commit_and_rechecks_the_target_after_it_connects() {
     ))
     .await
     .unwrap();
-    let runner = ctx.clone();
-    let worker = tokio::spawn(async move {
-        crate::wake_outbox::run(runner, &redis_url(), NonZeroUsize::MIN).await
-    });
-    wait_until_wake_drained(&mut conn, stream).await;
-    worker.abort();
-    let _ = worker.await;
-    del(&mut conn, &[stream.into(), key.as_str().into()]).await;
+    let retry = unary_send(&h, sender, &sender_device, env).await;
+    let settled = wait_until_settled(&mut conn, key.as_str()).await;
+    let pushed = pushes.try_recv();
+    del(&mut conn, &[key.as_str().into()]).await;
     forget_account(&h, recipient, &targets).await;
     cleanup_sender(&mut conn, &sender).await;
+
+    assert_eq!(refused.code(), tonic::Code::Internal);
+    assert_eq!(
+        unwritten, None,
+        "a message that was not written owes nothing"
+    );
+    assert_eq!(owed.as_deref(), Some("push-owed"));
+    assert!(retry.unwrap().success);
+    assert!(settled, "nobody is left to push");
     assert!(
-        pushes.try_recv().is_err(),
+        pushed.is_err(),
         "neither the now-live target nor an unrelated sibling should be pushed"
     );
 }
 
-#[tokio::test]
-#[serial]
-async fn wake_reader_retries_refused_or_ambiguous_ack_without_repeating_apns() {
-    use crate::wake_outbox::GROUP;
-    let Some(mut h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
-    };
-    let (recipient, targets) = account_with_two_devices(&h.ctx.db_pool, &random_bytes32()).await;
-    let mut pushes = record_blind_pushes(&mut h, STAND_CAPACITY);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let ctx = Arc::get_mut(&mut h.ctx).unwrap();
-    Arc::get_mut(ctx.notification_context.as_mut().unwrap())
-        .unwrap()
-        .apns_probe
-        .as_mut()
-        .unwrap()
-        .gate = Some(gate.clone());
-    let token = install_silent_token(&h, recipient, Some(&targets[0])).await;
-    let ctx = h.ctx.notification_context.clone().unwrap();
-    let stream = ctx.wake_outbox.as_ref().unwrap().stream();
-    let proxy = FaultyRedis::start(&redis_url()).await;
-    let proxy_url = proxy.url.clone();
-    let runner = ctx.clone();
-    let worker = tokio::spawn(async move {
-        crate::wake_outbox::run(runner, &proxy_url, NonZeroUsize::MIN).await
-    });
-    let sender = uuid::Uuid::new_v4();
-    let device = random_device();
-    let mut cleanup = vec![stream.into()];
-    let mut conn = h.ctx.redis_conn.clone();
-
-    for ordinal in 0..3 {
-        let env = direct_envelope(&sender, &recipient, vec![ordinal], None);
-        cleanup.push(dedup_key(&env, sender, recipient).as_str().into());
-        assert!(unary_send(&h, sender, &device, env).await.unwrap().success);
-        let observed = tokio::time::timeout(Duration::from_secs(3), pushes.recv()).await;
-        assert!(
-            observed.ok().flatten().as_deref() == Some(token.as_str()),
-            "attempt {ordinal} must reach APNs"
-        );
-        match ordinal {
-            0 => {
-                // The worker is blocked in the fake APNs response: its next command
-                // naming this stream is ACK, not XREADGROUP or a presence read.
-                proxy.fail_commands_naming(stream);
-                gate.add_permits(1);
-                tokio::time::timeout(Duration::from_secs(2), proxy.wait_for_rejection())
-                    .await
-                    .expect("Redis must refuse the ACK before executing it");
-                let pending: redis::streams::StreamPendingReply = redis::cmd("XPENDING")
-                    .arg(stream)
-                    .arg(GROUP)
-                    .query_async(&mut conn)
-                    .await
-                    .unwrap();
-                assert_eq!(pending.count(), 1);
-                proxy.recover();
-                wait_until_wake_drained(&mut conn, stream).await;
-            }
-            1 => {
-                // The ACK now executes, but its actual reply never reaches the worker.
-                proxy.hold_replies();
-                gate.add_permits(1);
-                wait_until_wake_drained(&mut conn, stream).await;
-                proxy.drop_held_replies();
-                // The third send proves the reader moved on after the completed ACK.
-            }
-            _ => {
-                gate.add_permits(1);
-                wait_until_wake_drained(&mut conn, stream).await;
-            }
-        }
-        assert!(
-            pushes.try_recv().is_err(),
-            "an ACK retry must never call APNs a second time"
-        );
-    }
-    worker.abort();
-    let _ = worker.await;
-    del(&mut conn, &cleanup).await;
-    forget_account(&h, recipient, &targets).await;
-    cleanup_sender(&mut conn, &sender).await;
+async fn receipt_value(conn: &mut redis::aio::ConnectionManager, key: &str) -> Option<String> {
+    redis::cmd("GET").arg(key).query_async(conn).await.unwrap()
 }
 
-#[tokio::test]
-#[serial]
-async fn a_slow_apns_response_does_not_hold_up_an_unrelated_recipient() {
-    let Some(mut h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
-    };
-    let mut pushes = record_blind_pushes(&mut h, STAND_CAPACITY);
-    let gate = Arc::new(tokio::sync::Semaphore::new(0));
-    let ctx = Arc::get_mut(&mut h.ctx).unwrap();
-    let notifications = Arc::get_mut(ctx.notification_context.as_mut().unwrap()).unwrap();
-    notifications.apns_probe.as_mut().unwrap().gate = Some(gate.clone());
-    let stream = notifications
-        .wake_outbox
-        .as_ref()
-        .unwrap()
-        .stream()
-        .to_owned();
-    let mut routes = Vec::new();
-    for _ in 0..2 {
-        let (recipient, devices) =
-            account_with_two_devices(&h.ctx.db_pool, &random_bytes32()).await;
-        let token = install_silent_token(&h, recipient, Some(&devices[0])).await;
-        routes.push((recipient, devices, token));
-    }
-    let runner = h.ctx.notification_context.clone().unwrap();
-    let worker = tokio::spawn(async move {
-        crate::wake_outbox::run(runner, &redis_url(), NonZeroUsize::new(2).unwrap()).await
-    });
-    let sender = uuid::Uuid::new_v4();
-    let device = random_device();
-    let (first, second) = (&routes[0], &routes[1]);
-    let mut cleanup = vec![stream.clone()];
-    for (recipient, _, _) in [first, second] {
-        let env = direct_envelope(&sender, recipient, vec![1], None);
-        cleanup.push(dedup_key(&env, sender, *recipient).as_str().into());
-        assert!(unary_send(&h, sender, &device, env).await.unwrap().success);
-        if *recipient == first.0 {
-            let push = tokio::time::timeout(Duration::from_secs(2), pushes.recv()).await;
-            assert!(
-                push.ok().flatten().as_deref() == Some(first.2.as_str()),
-                "the first recipient must enter APNs and wait for its response"
-            );
-        }
-    }
-    // Do not open the first call's response gate until the independent wake had a chance to start.
-    let second_started = tokio::time::timeout(Duration::from_secs(1), pushes.recv()).await;
-    gate.add_permits(2);
-    let mut conn = h.ctx.redis_conn.clone();
-    wait_until_wake_drained(&mut conn, &stream).await;
-    worker.abort();
-    let _ = worker.await;
-    for (recipient, devices, _) in routes.iter() {
-        assert_eq!(
-            mailbox_lengths(&mut conn, &mailbox_keys(*recipient, devices)).await,
-            [1, 1, 1]
-        );
-        forget_account(&h, *recipient, devices).await;
-    }
-    del(&mut conn, &cleanup).await;
-    cleanup_sender(&mut conn, &sender).await;
-    assert!(
-        second_started.ok().flatten().as_deref() == Some(second.2.as_str()),
-        "a slow APNs response blocked a different recipient"
-    );
-    assert!(
-        pushes.try_recv().is_err(),
-        "queue must not duplicate either wake"
-    );
-}
-
-#[tokio::test]
-#[serial]
-async fn full_wake_queue_preserves_pending_work_and_falls_back_to_inline() {
-    let Some(mut h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
-    };
-    let recipient: uuid::Uuid =
-        sqlx::query_scalar("INSERT INTO users (id) VALUES (gen_random_uuid()) RETURNING id")
-            .fetch_one(&*h.ctx.db_pool)
-            .await
-            .unwrap();
-    let mut pushes = record_blind_pushes(&mut h, NonZeroUsize::MIN);
-    let token = install_silent_token(&h, recipient, None).await;
-    let sender = uuid::Uuid::new_v4();
-    let device = random_device();
-    let ctx = h.ctx.notification_context.clone().unwrap();
-    let stream = ctx.wake_outbox.as_ref().unwrap().stream();
-    let mut conn = h.ctx.redis_conn.clone();
-    let mut keys = vec![stream.into()];
-    for message in [vec![1], vec![2]] {
-        let env = direct_envelope(&sender, &recipient, message, None);
-        keys.push(dedup_key(&env, sender, recipient).as_str().into());
-        assert!(unary_send(&h, sender, &device, env).await.unwrap().success);
-        assert_eq!(mailbox_lengths(&mut conn, &[stream.into()]).await, [1]);
-    }
-    let fallback = tokio::time::timeout(Duration::from_secs(2), pushes.recv()).await;
-    assert!(
-        fallback.ok().flatten().as_deref() == Some(token.as_str()),
-        "the second send fell back to inline wake without making room by deleting the first"
-    );
-    assert_eq!(stream_len(&mut conn, &recipient).await, 2);
-    let runner = ctx.clone();
-    let worker = tokio::spawn(async move {
-        crate::wake_outbox::run(runner, &redis_url(), NonZeroUsize::MIN).await
-    });
-    let queued = tokio::time::timeout(Duration::from_secs(2), pushes.recv()).await;
-    wait_until_wake_drained(&mut conn, stream).await;
-    assert!(
-        queued.ok().flatten().as_deref() == Some(token.as_str()),
-        "a legacy-only job still reaches the unaddressed APNs token"
-    );
-    worker.abort();
-    let _ = worker.await;
-    del(&mut conn, &keys).await;
-    forget_account(&h, recipient, &[]).await;
-    cleanup_sender(&mut conn, &sender).await;
-}
-
-async fn wait_until_wake_drained(conn: &mut redis::aio::ConnectionManager, stream: &str) {
+async fn wait_until_settled(conn: &mut redis::aio::ConnectionManager, key: &str) -> bool {
     tokio::time::timeout(Duration::from_secs(2), async {
-        while mailbox_lengths(conn, &[stream.into()]).await != [0] {
+        while receipt_value(conn, key).await.as_deref() != Some("1") {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
-    .expect("the wake reader must acknowledge and remove the job");
+    .is_ok()
 }
 
-fn record_blind_pushes(
-    h: &mut TestHarness,
-    capacity: NonZeroUsize,
-) -> mpsc::UnboundedReceiver<String> {
+fn record_blind_pushes(h: &mut TestHarness) -> mpsc::UnboundedReceiver<String> {
     let (recorder, pushes) = mpsc::unbounded_channel();
     let context = Arc::get_mut(&mut h.ctx).expect("test owns its messaging context");
     let mut disabled = context.config.apns.clone();
@@ -559,16 +308,7 @@ fn record_blind_pushes(
         apns_sandbox_client: client,
         token_encryption: Arc::new(DeviceTokenEncryption::new(&random_bytes32()).unwrap()),
         config: context.config.clone(),
-        wake_outbox: Some(construct_queue::WakeOutbox::new(
-            &format!("lab:wake-{}", uuid::Uuid::new_v4()),
-            capacity,
-        )),
-        apns_probe: Some(ApnsProbe {
-            recorder,
-            gate: None,
-            delay: Duration::ZERO,
-            slow_token: None,
-        }),
+        apns_probe: Some(recorder),
     }));
     pushes
 }

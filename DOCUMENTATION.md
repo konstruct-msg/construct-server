@@ -268,7 +268,7 @@ Client sends SealedSenderEnvelope
         │    - enforce rejection → FAILED_PRECONDITION "privacy_pass:{label}"
         │      (labels: missing_token/invalid_token/double_spent/decrypt_failed/
         │       redis_error/not_configured; client retries once, never de-anonymizes)
-        ├─ delivery_tag replay guard (spent_tag.rs — sealed:exact/sealed:seen Redis keys)
+        ├─ delivery_tag replay guard (sealed:exact/sealed:seen Redis keys, set with the mailbox write)
         └─ local delivery → mailbox
 ```
 

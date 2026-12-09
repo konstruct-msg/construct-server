@@ -68,7 +68,13 @@ impl MessageDedupKey {
     }
 }
 
-/// Whether this scoped delivery has a committed marker, without taking the mailbox mutex.
+/// Value of a receipt whose delivery is written but whose push nobody has confirmed sending.
+/// Any other value is a settled delivery, whichever build wrote it.
+pub(crate) const PUSH_OWED: &str = "push-owed";
+pub(crate) const SETTLED: &str = "1";
+
+/// Whether this scoped delivery was committed and owes nobody a push, without taking the
+/// mailbox mutex.
 ///
 /// A fast path only: the mailbox checks again while committing its writes. Read errors
 /// are returned so ingress can proceed to that authoritative check.
@@ -76,10 +82,11 @@ pub async fn is_message_duplicate(
     conn: &mut redis::aio::ConnectionManager,
     key: &MessageDedupKey,
 ) -> anyhow::Result<bool> {
-    Ok(redis::cmd("EXISTS")
+    let receipt: Option<String> = redis::cmd("GET")
         .arg(key.as_str())
         .query_async(conn)
-        .await?)
+        .await?;
+    Ok(receipt.is_some_and(|value| value != PUSH_OWED))
 }
 
 #[cfg(test)]

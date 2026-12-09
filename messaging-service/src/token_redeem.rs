@@ -13,7 +13,7 @@
 //   2. Verify the token against the server's VOPRF issuer scalar `k` and the
 //      plaintext `token_nonce`.
 //   3. Double-spend check: `SET spent:{sha256(nonce)} 1 NX EX 30d`. A single
-//      key (unlike the two-layer delivery-tag cache in `spent_tag.rs`) is
+//      key (unlike the two-layer delivery-tag markers, `MailboxReceipt::Sealed`) is
 //      sufficient — this isn't a replay *window* problem, it's spend-once-ever
 //      within the TTL.
 //
