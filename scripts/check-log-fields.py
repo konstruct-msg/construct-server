@@ -25,8 +25,9 @@ Rules, for `info!`, `warn!` and `error!` outside test code:
      a literal fallback bypass it (group and signaling fell back to their own `=debug`).
 
   5. An error's text names no one: `anyhow!`, `bail!`, `ensure!`, and `Status::*`, `AppError::*`,
-     `.context` / `.with_context` built with `format!`, carry no identifier. Callers log errors
-     whole (`error = %e`), so an id in the text is an id in the log, past rules 1–3.
+     `.context` / `.with_context` built with `format!`, carry no identifier and no key of
+     rule 2. Callers log errors whole (`error = %e`), so an id in the text is an id in the
+     log, past rules 1–3. (2026-12-07, production: "Call <id> not found" beside a user_hash.)
 
 A line that has to break a rule says why on the line above it:
 
@@ -277,7 +278,8 @@ def named_in_format(args: str) -> list[str]:
             arg = m.group(2).strip()
         s = SHORTHAND.match(arg)
         names.append((s.group(1) if s else arg).split(".")[-1])
-    return sorted({n for n in names if is_identifier(n) and not n.endswith("_hash") and not CONSTANT.match(n)})
+    return sorted({n for n in names
+                   if (is_identifier(n) or n in LINK_KEYS) and not n.endswith("_hash") and not CONSTANT.match(n)})
 
 
 def error_findings(src: str) -> list[tuple[int, str]]:

@@ -49,11 +49,10 @@ fn hashed(slot: Option<&Option<LogRedactor>>, id: &str) -> String {
 }
 
 /// What a log line at `info` and above may say about a person, device, group or address: a
-/// short salted hash of the id and the UTC day, or `-` where this process has no salt (key,
-/// group and media are not given `LOG_HASH_SALT`; see `ops/secrets-allowlist.ini`). Within a
-/// day a person's lines join; across days they do not, so the log holds no pseudonym that
-/// outlives a day. To find someone's lines, compute the hash for that day
-/// (`scripts/log-hash.py`).
+/// short salted hash of the id and the UTC day, or `-` where this process has no
+/// `LOG_HASH_SALT`. Within a day a person's lines join; across days they do not, so the log
+/// holds no pseudonym that outlives a day. To find someone's lines, compute the hash for that
+/// day (`scripts/log-hash.py`).
 ///
 /// A raw id at these levels is refused by `scripts/check-log-fields.py`; this is the way past
 /// it. Vault `security/server-metadata-per-message-2026-12.md`, task 391.

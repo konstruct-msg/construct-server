@@ -815,7 +815,9 @@ impl CallRegistry {
         let state = self
             .load_call_state(call_id)
             .await
-            .ok_or_else(|| Status::not_found(format!("Call {} not found", call_id)))?;
+            // Not which call: the caller of this logs the error whole, beside a user_hash, and a
+            // call id there would join the two ends of the call (vault 391).
+            .ok_or_else(|| Status::not_found("Call not found"))?;
 
         let (target_user_id, target_device_id) = if state.caller_user_id == from_user_id {
             (
