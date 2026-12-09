@@ -2,8 +2,9 @@ use std::sync::Arc;
 
 use crate::context::MessagingServiceContext;
 use crate::core;
-use crate::spent_tag::{DeliveryTagStatus, check_and_mark_delivery_tag, unmark_delivery_tag};
+use construct_queue::SealedMailboxScope;
 use construct_server_shared::shared::proto::services::v1 as proto;
+use sha2::{Digest, Sha256};
 
 /// Privacy Pass redemption rejected under `enforce` mode.
 ///
@@ -442,84 +443,27 @@ pub(crate) async fn dispatch_sealed_sender(
         active_devices,
     );
 
-    // ── Delivery-tag anti-replay (two-layer) ───────────────────────────────
-    // SealedInner.delivery_tag is a per-message random nonce (32 bytes).
-    // We check it against:
-    //   • exact cache (5 min)  — no false positives, catches recent replays
-    //   • seen cache  (24 h)   — long-term dedup (exact keys, not probabilistic)
-    //
-    // If the tag was already seen we return success without re-delivering —
-    // this is intentional: legitimate retries get an idempotent "OK" and
-    // replay attackers learn nothing (same response either way).
-    //
-    // Fail-open on Redis error so a Redis outage cannot silently drop messages.
-    if !sealed_inner.delivery_tag.is_empty() {
-        let mut conn = context.redis_conn.clone();
-        match check_and_mark_delivery_tag(&mut conn, &sealed_inner.delivery_tag).await {
-            Ok(DeliveryTagStatus::New) => {
-                // First time we see this tag — proceed to delivery.
-            }
-            Ok(status) => {
-                tracing::warn!(
-                    tag_prefix = %hex::encode(&sealed_inner.delivery_tag[..4.min(sealed_inner.delivery_tag.len())]),
-                    status = ?status,
-                    "sealed sender: delivery_tag replay — dropping silently"
-                );
-                return Ok(proto::SendMessageResponse {
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    message_number: 0,
-                    server_timestamp: chrono::Utc::now().timestamp_millis(),
-                    success: true,
-                    error: None,
-                    attempt_id: None,
-                    // Same answer as the first send of this envelope got: a replay must read
-                    // exactly like a delivery.
-                    intake_verdict: intake_verdict as i32,
-                    recipient_active_devices,
-                });
-            }
-            Err(e) => {
-                // Fail-open: Redis unavailable → deliver the message, log the error.
-                tracing::error!(
-                    error = %e,
-                    "delivery_tag cache unavailable — delivering without replay check"
-                );
-                construct_metrics::record_abuse_fail_open("delivery_tag");
-            }
-        }
-    } else {
+    // The existing replay windows are committed by Redis after the required mailbox write.
+    // Admission, including spending a fresh token on an unvouched retry, still comes first.
+    let scope = if sealed_inner.delivery_tag.is_empty() {
         construct_metrics::MSG_SEALED_DELIVERY_TAG_MISSING_TOTAL.inc();
-    }
+        None
+    } else {
+        SealedMailboxScope::new(
+            &sealed_inner.delivery_tag,
+            sealed_retry_binding(&sealed_inner, &recipient_id, recipient_device.as_deref()),
+        )
+    };
 
     // Keep the exact received bytes; the decoded view is only for routing and checks.
     let msg_envelope = MessageEnvelope::from_sealed_sender(
-        message_id.clone(),
+        message_id,
         recipient_id,
         recipient_device,
         sealed.sealed_inner,
     );
-
-    if let Err(e) = core::dispatch_envelope(
-        context,
-        msg_envelope,
-        context.notification_context.clone(),
-        dispatch_targets,
-    )
-    .await
-    {
-        if !sealed_inner.delivery_tag.is_empty() {
-            let mut conn = context.redis_conn.clone();
-            if let Err(unmark_err) =
-                unmark_delivery_tag(&mut conn, &sealed_inner.delivery_tag).await
-            {
-                tracing::error!(
-                    error = %unmark_err,
-                    "delivery_tag unmark after dispatch failure failed — retry may no-op"
-                );
-            }
-        }
-        return Err(anyhow::anyhow!("{}", e));
-    }
+    let message_id =
+        core::dispatch_sealed_envelope(context, msg_envelope, dispatch_targets, scope).await?;
 
     Ok(proto::SendMessageResponse {
         message_id,
@@ -531,6 +475,30 @@ pub(crate) async fn dispatch_sealed_sender(
         intake_verdict: intake_verdict as i32,
         recipient_active_devices,
     })
+}
+
+/// Name the recipient and the opaque E2E carriers of a partial send, not its renewable
+/// admission proof. A fresh token must be able to finish the same delivery, without
+/// letting another ciphertext reuse its partial writes or their server-assigned ID.
+fn sealed_retry_binding(
+    inner: &construct_server_shared::shared::proto::core::v1::SealedInner,
+    recipient: &str,
+    recipient_device: Option<&str>,
+) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    for bytes in [
+        inner.delivery_tag.as_slice(), // Not a cross-send ciphertext fingerprint.
+        recipient.as_bytes(),
+        recipient_device.unwrap_or("").as_bytes(),
+        &inner.sender_cert_ciphertext,
+        &inner.encrypted_payload,
+        &inner.session_envelope,
+        &inner.first_flight,
+    ] {
+        hash.update((bytes.len() as u64).to_be_bytes());
+        hash.update(bytes);
+    }
+    hash.finalize().into()
 }
 
 #[cfg(test)]

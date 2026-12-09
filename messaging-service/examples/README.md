@@ -61,6 +61,23 @@ are outside this probe. In particular, a single-thread runtime and a heap guard
 are **not** OS CPU/RAM quotas. A constrained Linux/VPS load stand remains necessary
 before sizing groups or tuning concurrency/retention limits.
 
+## Local APNs wake load comparison (#390)
+
+Run against **disposable loopback Redis and PostgreSQL**, with their URLs supplied as
+`REDIS_URL` and `DATABASE_URL`. This replaces only the provider call; it does not call Apple.
+
+```sh
+PROFILE_LOCAL_REDIS=1 cargo test -p messaging-service --bin messaging-service \
+  profile_local_wake_with_slow_apns -- --ignored --test-threads=1 --nocapture
+```
+
+Set `PROFILE_WAKE_REVERSE=1` for the reverse case order. Each case offers 120 calls
+to the real `SendMessage` handler at 60/s, with one offline silent token per recipient.
+It verifies the mailbox copies and wake attempts; it reports the RPC latency, the
+latency to **start** the APNs attempt, and sampled outbox depth (including pending).
+Eight slots and fake APNs response times are fixtures, not a production pool size
+or APNs delivery guarantee.
+
 ## Service-backed sealed dispatch baseline (P2)
 
 This separate, opt-in test uses the same allocation counters and calls the production

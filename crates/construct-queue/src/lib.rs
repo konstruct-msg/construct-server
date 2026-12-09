@@ -16,7 +16,11 @@ mod tokens;
 use cursor::StreamPosition;
 pub use cursor::{InvalidMailboxCursor, MailboxCursor};
 pub use dedup::{MessageDedupKey, is_message_duplicate};
-pub use delivery::{LiveStreams, MailboxWrites, live_channel, wakeup_channel};
+use delivery::ReceiptScope;
+pub use delivery::{
+    LiveStreams, MailboxWrites, SealedMailboxScope, WakeBanner, WakeEnqueue, WakeOutbox,
+    live_channel, read_live_streams, wakeup_channel,
+};
 pub use gap::MailboxGap;
 pub use intake_generation::intake_generation_key;
 pub use pow::PowChallengeRecord;
@@ -379,16 +383,83 @@ impl MessageQueue {
         device_ids: &[String],
         envelope: &construct_message::types::MessageEnvelope,
     ) -> Result<delivery::MailboxWrites> {
-        let write_user = self.mailbox_user_write;
-        let writes = self
-            .delivery()
-            .write_message_to_mailboxes(user_id, device_ids, write_user, envelope)
-            .await?;
+        self.write_fanout(user_id, device_ids, envelope, None, None)
+            .await?
+            .ok_or_else(|| anyhow::anyhow!("unscoped mailbox write did not return its outcome"))
+    }
 
-        // A failed legacy write fails the send, as it always has: while
-        // `MSG_MAILBOX_USER_WRITE` is on the user stream is the copy the dual-read still leans
-        // on, and the caller must not be told the message was accepted. `mark_message_dispatched`
-        // runs only after this returns `Ok`, so a retry is not a no-op.
+    /// Append the delivery and commit its scoped receipt in the same Redis execution.
+    ///
+    /// Returns `None` if it was already committed. A failed reply can be retried with the same
+    /// key: a partially written attempt has no receipt, and already-landed copies aren't appended.
+    ///
+    /// # Errors
+    ///
+    /// Fails if Redis cannot execute or answer the write, or the required mailbox did not land.
+    pub async fn commit_message_to_device_streams(
+        &mut self,
+        user_id: &str,
+        device_ids: &[String],
+        envelope: &construct_message::types::MessageEnvelope,
+        receipt: &MessageDedupKey,
+        wake: Option<WakeEnqueue<'_>>,
+    ) -> Result<Option<MailboxWrites>> {
+        self.write_fanout(
+            user_id,
+            device_ids,
+            envelope,
+            Some(ReceiptScope::Identified(receipt)),
+            wake,
+        )
+        .await
+    }
+
+    /// Append anonymous ciphertext and commit the existing delivery-tag replay markers.
+    ///
+    /// Returns `None` when the tag was already accepted. A partial retry resumes the
+    /// original server-assigned message ID; no sender identity participates in the receipt.
+    ///
+    /// # Errors
+    ///
+    /// Fails if Redis cannot execute or answer the write, a partial retry changes its binding,
+    /// or the required mailbox did not land.
+    pub async fn commit_sealed_to_device_streams(
+        &mut self,
+        user_id: &str,
+        device_ids: &[String],
+        envelope: &construct_message::types::MessageEnvelope,
+        scope: SealedMailboxScope,
+        wake: Option<WakeEnqueue<'_>>,
+    ) -> Result<Option<MailboxWrites>> {
+        self.write_fanout(
+            user_id,
+            device_ids,
+            envelope,
+            Some(ReceiptScope::Sealed(scope)),
+            wake,
+        )
+        .await
+    }
+
+    async fn write_fanout(
+        &mut self,
+        user_id: &str,
+        device_ids: &[String],
+        envelope: &construct_message::types::MessageEnvelope,
+        receipt: Option<ReceiptScope<'_>>,
+        wake: Option<WakeEnqueue<'_>>,
+    ) -> Result<Option<MailboxWrites>> {
+        let write_user = self.mailbox_user_write;
+        let Some(writes) = self
+            .delivery()
+            .write_message_to_mailboxes(user_id, device_ids, write_user, envelope, receipt, wake)
+            .await?
+        else {
+            return Ok(None);
+        };
+
+        // While legacy writes are enabled, a failed user write fails the send even if
+        // some device copies landed. Redis only commits the receipt on the same condition.
         if writes.user_stream == Some(false) {
             anyhow::bail!("Failed to write the message to the recipient's user stream");
         }
@@ -396,7 +467,7 @@ impl MessageQueue {
         // The "nowhere to land" check, in one place. Covers both shapes at once: no devices known
         // (a failed lookup and a user with none are indistinguishable here) and every device write
         // refused by Redis.
-        if !write_user && writes.device_streams == 0 {
+        if !write_user && writes.written_devices.is_empty() {
             anyhow::bail!(
                 "No mailbox to write: user-stream writes are disabled (MSG_MAILBOX_USER_WRITE=0) \
                  and none of the recipient's {} device stream writes landed",
@@ -404,7 +475,7 @@ impl MessageQueue {
             );
         }
 
-        Ok(writes)
+        Ok(Some(writes))
     }
 
     /// Whether legacy user-stream XADD is enabled (`MSG_MAILBOX_USER_WRITE`).
@@ -602,11 +673,6 @@ impl MessageQueue {
     /// Returns true if this scoped delivery was already dispatched (duplicate retry).
     pub async fn is_message_duplicate(&mut self, key: &MessageDedupKey) -> Result<bool> {
         is_message_duplicate(self.client.connection_mut(), key).await
-    }
-
-    /// Mark a scoped delivery as dispatched (idempotency key, `MESSAGE_DEDUP_TTL_SECS`).
-    pub async fn mark_message_dispatched(&mut self, key: &MessageDedupKey) -> Result<()> {
-        self.delivery().mark_message_dispatched(key).await
     }
 
     /// Clone the internal Redis ConnectionManager for rate-limiting / caching operations.

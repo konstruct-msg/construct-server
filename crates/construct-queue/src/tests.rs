@@ -246,7 +246,7 @@ async fn mailbox_clone_preserves_config_snapshot_and_namespace() {
         writes.user_stream, None,
         "the clone must not enable legacy writes"
     );
-    assert_eq!(writes.device_streams, 1);
+    assert_eq!(writes.written_devices, ["device"]);
     assert_eq!(
         stream_len(&mut cloned, &format!("{prefix}:offline:account:device")).await,
         1,
@@ -1368,23 +1368,166 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
     assert!(!is_message_duplicate(&mut conn, &key).await.unwrap());
 }
 
+/// The device-only policy must not turn a failed lookup into a successful retry.
+#[tokio::test]
+#[ignore = "requires Redis"]
+async fn mailbox_commit_leaves_no_receipt_if_device_only_has_no_destination() {
+    let mut queue = mailbox_queue(false).await;
+    let user = format!("test_empty_mailbox_commit_{}", std::process::id());
+    let env = construct_message::MessageEnvelope::new_key_sync("sender".into(), user.clone());
+    let key = MessageDedupKey::new("sender", &user, None, &env.message_id);
+    assert!(
+        queue
+            .commit_message_to_device_streams(&user, &[], &env, &key, None)
+            .await
+            .is_err()
+    );
+    assert!(!queue.is_message_duplicate(&key).await.unwrap());
+    let retry = queue
+        .commit_message_to_device_streams(&user, &["phone".into()], &env, &key, None)
+        .await
+        .unwrap()
+        .expect("writes after device lookup returns");
+    assert_eq!(retry.written_devices, ["phone"]);
+    clear_mailbox(&mut queue, &user, &["phone"]).await;
+    queue.delete(key.as_str()).await.unwrap();
+}
+
+/// A command refusal in the script reply is data, not an error on the whole Redis call.
+#[tokio::test]
+#[ignore = "requires Redis"]
+async fn mailbox_commit_accepts_a_landed_device_when_another_device_write_is_refused() {
+    let mut queue = mailbox_queue(false).await;
+    let user = format!("test_mailbox_commit_one_refusal_{}", std::process::id());
+    let env = construct_message::MessageEnvelope::new_key_sync("sender".into(), user.clone());
+    let key = MessageDedupKey::new("sender", &user, None, &env.message_id);
+    let mut conn = queue.clone_redis_connection();
+    clear_mailbox(&mut queue, &user, &["good", "bad"]).await;
+    let _: () = redis::cmd("SET")
+        .arg(format!("delivery:offline:{user}:bad"))
+        .arg("not a stream")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let devices = ["bad".into(), "good".into()];
+    let result = queue
+        .commit_message_to_device_streams(&user, &devices, &env, &key, None)
+        .await;
+    let committed = queue.is_message_duplicate(&key).await.unwrap();
+    clear_mailbox(&mut queue, &user, &["good", "bad"]).await;
+    queue.delete(key.as_str()).await.unwrap();
+    let writes = result
+        .expect("a refusal on one slot must not hide a successful copy")
+        .expect("first commit, not replay");
+    assert!(committed);
+    assert_eq!(writes.written_devices, ["good"]);
+}
+
+/// Two writers that have both missed the ingress fast path still commit once.
+#[tokio::test]
+#[ignore = "requires Redis"]
+async fn mailbox_commit_serializes_two_writers_and_preserves_wakeup_and_presence() {
+    use tokio_stream::StreamExt;
+
+    for legacy_user_write in [false, true] {
+        let user = format!(
+            "test_mailbox_commit_{}_{legacy_user_write}",
+            std::process::id()
+        );
+        let devices = ["phone".into(), "desktop".into()];
+        let envelope =
+            construct_message::MessageEnvelope::new_key_sync("sender".into(), user.clone());
+        let key = MessageDedupKey::new("sender", &user, None, &envelope.message_id);
+        let mut a = mailbox_queue(legacy_user_write).await;
+        let mut b = mailbox_queue(legacy_user_write).await;
+        clear_mailbox(&mut a, &user, &["phone", "desktop"]).await;
+        let mut conn = a.clone_redis_connection();
+        let mut subscriber = redis::Client::open(test_queue_config().redis_url)
+            .unwrap()
+            .get_async_pubsub()
+            .await
+            .unwrap();
+        let wakeup = wakeup_channel(&user);
+        subscriber.subscribe(&wakeup).await.unwrap();
+        subscriber
+            .subscribe(live_channel(&user, "phone"))
+            .await
+            .unwrap();
+        let mut wakeups = subscriber.on_message();
+
+        let (one, two) = tokio::join!(
+            a.commit_message_to_device_streams(&user, &devices, &envelope, &key, None),
+            b.commit_message_to_device_streams(&user, &devices, &envelope, &key, None),
+        );
+        let writes = match (one.unwrap(), two.unwrap()) {
+            (Some(writes), None) | (None, Some(writes)) => writes,
+            _ => panic!("expected one commit and one replay"),
+        };
+        assert_eq!(writes.appended_user, legacy_user_write);
+        assert_eq!(writes.appended_devices, 2);
+        assert_eq!(writes.written_devices, devices);
+        assert_eq!(
+            writes.live,
+            LiveStreams {
+                devices: vec!["phone".into()],
+                account: true
+            }
+        );
+        let wake = tokio::time::timeout(std::time::Duration::from_secs(2), wakeups.next())
+            .await
+            .expect("publish after writing")
+            .expect("subscriber still connected");
+        assert_eq!(wake.get_channel_name(), wakeup);
+        for (stream, expected) in [
+            (
+                format!("delivery:offline:{user}"),
+                u64::from(legacy_user_write),
+            ),
+            (format!("delivery:offline:{user}:phone"), 1),
+            (format!("delivery:offline:{user}:desktop"), 1),
+        ] {
+            let count: u64 = redis::cmd("XLEN")
+                .arg(stream)
+                .query_async(&mut conn)
+                .await
+                .unwrap();
+            assert_eq!(count, expected);
+        }
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), wakeups.next())
+                .await
+                .is_err(),
+            "a replay must not publish a second wakeup"
+        );
+        let _: () = redis::cmd("DEL")
+            .arg(key.as_str())
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        clear_mailbox(&mut a, &user, &["phone", "desktop"]).await;
+    }
+}
+
 /// A dispatched delivery's marker outlives the mailbox copy it stands for: the age sweep
 /// (`trim_streams_by_age(MAILBOX_MAX_AGE_DAYS * SECONDS_PER_DAY)` in messaging-service) removes
 /// the copy first, so a retry of an accepted send is a no-op for as long as the copy can be read.
 /// Until todo 019 the marker lived 24 h and a next-day retry wrote a second copy.
-/// Mutation: a 24 h literal in `mark_message_dispatched`, or in `MESSAGE_DEDUP_TTL_SECS`.
+/// Mutation: use a 24 h literal as the mailbox script's receipt TTL.
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
     let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
     let mut conn = queue.clone_redis_connection();
-    let key = MessageDedupKey::new(
-        &format!("test_dedup_window_{}", std::process::id()),
-        "recipient",
-        Some("device"),
-        "message",
-    );
-    queue.mark_message_dispatched(&key).await.unwrap();
+    let recipient = format!("test_dedup_window_mailbox_{}", std::process::id());
+    let envelope =
+        construct_message::MessageEnvelope::new_key_sync("sender".into(), recipient.clone());
+    let key = MessageDedupKey::new("sender", &recipient, None, &envelope.message_id);
+    queue
+        .commit_message_to_device_streams(&recipient, &[], &envelope, &key, None)
+        .await
+        .unwrap()
+        .expect("first write");
+    queue.delete_mailbox(&recipient).await.unwrap();
     let ttl: i64 = redis::cmd("TTL")
         .arg(key.as_str())
         .query_async(&mut conn)
@@ -1535,7 +1678,11 @@ async fn mailbox_a_refused_device_stream_costs_only_that_copy() {
         .await
         .expect("a refused copy is not the message's failure");
 
-    assert_eq!(writes.device_streams, 1, "only the healthy device's write");
+    assert_eq!(
+        writes.written_devices,
+        [good],
+        "only the healthy device's write"
+    );
     assert_eq!(
         writes.user_stream,
         Some(true),

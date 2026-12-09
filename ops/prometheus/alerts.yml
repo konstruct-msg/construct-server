@@ -193,20 +193,6 @@ groups:
             50k distinct /64s inside one minute while Redis is also down. Treat as an
             abuse campaign timed to an outage rather than as a coincidence.
 
-      # Second fail-open on the same path, same outage, different consequence:
-      # replays are delivered again instead of being dropped.
-      - alert: DeliveryTagReplayCheckFailOpen
-        expr: increase(construct_msg_abuse_fail_open_total{control="delivery_tag"}[10m]) > 0
-        for: 0m
-        labels:
-          severity: warning
-        annotations:
-          summary: "Sealed-sender replay check is not being applied"
-          description: >
-            The delivery-tag cache is unavailable, so a captured envelope replayed now
-            is delivered a second time. Deliberately fail-open: a Redis outage must not
-            drop messages. Bounded by how long this fires.
-
       # The token gate could not run. Replaces AnonymousDoorRefusingEverything
       # (2026-09-13): `redis_error` used to be a rejection under enforce, which made one
       # Redis outage a total messaging outage and handed anyone who could degrade Redis a

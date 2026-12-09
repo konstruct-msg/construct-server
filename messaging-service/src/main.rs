@@ -12,10 +12,10 @@ mod receipts;
 mod sealed_ip;
 mod send_checks;
 mod sentinel;
-mod spent_tag;
 mod stream;
 mod token_redeem;
 mod trust;
+mod wake_outbox;
 mod wakeups;
 
 #[cfg(test)]
@@ -188,6 +188,15 @@ async fn main() -> Result<()> {
         apns_sandbox_client,
         token_encryption,
         config: config.clone(),
+        // Provisional bound for the #390 stand; not a production sizing result.
+        wake_outbox: config.apns.enabled.then(|| {
+            construct_queue::WakeOutbox::new(
+                config.queue_config().delivery_queue_prefix,
+                std::num::NonZeroUsize::new(1024).expect("positive wake outbox stand bound"),
+            )
+        }),
+        #[cfg(test)]
+        apns_probe: None,
     });
     tracing::info!("Notification service context initialized (embedded in messaging-service)");
 
@@ -230,6 +239,15 @@ async fn main() -> Result<()> {
         token_enc_static_secret,
         wakeups,
     });
+
+    if let Some(notifications) = context.notification_context.clone() {
+        let redis_url = config.redis_url.clone();
+        // #390 stand comparison at 60 sends/s with 100 ms fake APNs; not a prod sizing decision.
+        const STAND_WAKE_SLOTS: std::num::NonZeroUsize = std::num::NonZeroUsize::new(8).unwrap();
+        tokio::spawn(
+            async move { wake_outbox::run(notifications, &redis_url, STAND_WAKE_SLOTS).await },
+        );
+    }
 
     // handlers module is local (messaging-service/src/handlers.rs)
 

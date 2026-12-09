@@ -36,6 +36,7 @@ use crate::envelope::TokenRejected;
 use crate::token_redeem::{TokenRedeemResult, redeem_token_checked};
 
 mod cursors;
+mod redis_send_probe;
 
 #[cfg(all(unix, feature = "allocation-profile"))]
 mod allocation_profile;
@@ -293,6 +294,14 @@ async fn build_harness_on(
         token_issuer_key,
         token_enc_secret,
     })
+}
+
+fn delivery_tag_keys(tag: &[u8]) -> [String; 2] {
+    let hash = hex::encode(Sha256::digest(tag));
+    [
+        format!("sealed:exact:{hash}"),
+        format!("sealed:seen:{hash}"),
+    ]
 }
 
 fn random_bytes32() -> [u8; 32] {
@@ -1463,10 +1472,9 @@ async fn d1_a_message_is_marked_dispatched_only_once_its_stream_entry_exists() {
     del(&mut conn, &[stream_key, dedup_key]).await;
 }
 
-/// A sealed envelope's `delivery_tag` is remembered for 5 minutes exactly and 24 hours as seen,
-/// and forgotten again when the mailbox write fails — or the client's retry is answered as a
-/// replay with nothing in the stream. Mutation: drop `unmark_delivery_tag` — the retry succeeds
-/// and the stream stays empty.
+/// A sealed delivery's existing 5 min and 24 h replay markers are only written if the
+/// required mailbox copy landed. An acknowledged marker without a write would return
+/// a replay success on retry, leaving the stream empty.
 #[tokio::test]
 #[serial]
 async fn t1_a_delivery_tag_is_kept_5_min_and_24_h_and_released_when_the_write_fails() {
@@ -1786,9 +1794,7 @@ async fn n3_intake_epoch_reads_keep_send_verdicts_and_token_spend() {
                 verdict != IntakeVerdict::Accepted,
                 "only a confirmed match spares the token"
             );
-            crate::spent_tag::unmark_delivery_tag(&mut conn, &delivery_tag)
-                .await
-                .unwrap();
+            del(&mut conn, &delivery_tag_keys(&delivery_tag)).await;
             del(&mut conn, &[spent]).await;
         }
         del(&mut conn, &keys).await;
@@ -2082,10 +2088,9 @@ async fn n1_under_enforce_only_a_published_intake_tag_spares_the_token() {
     .await;
 }
 
-/// The anti-abuse store down degrades anti-abuse, never delivery: with the delivery-tag cache and
-/// the spent-token store unreachable, a sealed message carrying a token is delivered under
-/// `enforce` and both bypasses are counted. Mutation: refuse on the delivery-tag `Err` arm, or
-/// map `RedisError` to `Reject` — the send fails.
+/// With the spent-token store unreachable, a sealed message under `enforce` is delivered
+/// and the token bypass is counted. The mailbox still commits replay markers on its own
+/// connection: this admission outage must not deliver an identical sealed tag twice.
 #[tokio::test]
 #[serial]
 async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered() {
@@ -2099,28 +2104,35 @@ async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered()
             .with_label_values(&[control])
             .get()
     };
-    let (tag_before, token_before) = (fail_open("delivery_tag"), fail_open("stealth_token"));
+    let token_before = fail_open("stealth_token");
     let recipient = uuid::Uuid::new_v4();
+    let tag = random_bytes32();
     let nonce = random_bytes32();
     let token = issue_client_token(&h.token_issuer_key, &nonce);
     let sealed = build_sealed_envelope(
         &recipient,
-        &random_bytes32(),
+        &tag,
         Some(&nonce),
         Some(&seal_token_for_server(&token, &h.token_enc_secret)),
     );
 
     proxy.cut();
-    let resp = dispatch_sealed_sender(&h.ctx, &sealed)
-        .await
-        .expect("delivered without the anti-abuse checks");
-    assert!(resp.success);
+    for _ in 0..2 {
+        let resp = dispatch_sealed_sender(&h.ctx, &sealed)
+            .await
+            .expect("accepted without the token store");
+        assert!(resp.success);
+    }
     let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
-    assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
-    assert_eq!(fail_open("delivery_tag"), tag_before + 1);
-    assert_eq!(fail_open("stealth_token"), token_before + 1);
+    assert_eq!(
+        stream_len(&mut mailbox, &recipient).await,
+        1,
+        "the mailbox still suppresses the replay"
+    );
+    assert_eq!(fail_open("stealth_token"), token_before + 2);
 
     del(&mut mailbox, &[format!("delivery:offline:{recipient}")]).await;
+    del(&mut mailbox, &delivery_tag_keys(&tag)).await;
 }
 
 /// The actual pending RPC keeps its wire result after read batching/merge changes: bytes stay

@@ -6,7 +6,10 @@
 
 use anyhow::{Context, Result};
 use construct_redis::{RedisClient, StreamReadOptions};
-use std::{borrow::Cow, collections::HashMap};
+use sha2::{Digest, Sha256};
+use std::{borrow::Cow, collections::HashMap, num::NonZeroUsize, sync::LazyLock};
+
+use crate::{MESSAGE_DEDUP_TTL_SECS, MessageDedupKey};
 
 type MailboxEntries = Vec<(String, Option<construct_message::types::MessageEnvelope>)>;
 
@@ -18,8 +21,16 @@ type MailboxEntries = Vec<(String, Option<construct_message::types::MessageEnvel
 pub struct MailboxWrites {
     /// The legacy user-stream write, when it was made at all.
     pub user_stream: Option<bool>,
-    /// Device-stream writes that landed.
-    pub device_streams: usize,
+    /// Whether this call appended the user copy (not a journal hit).
+    pub appended_user: bool,
+    /// Number of device copies appended on this call, excluding journal hits.
+    pub appended_devices: usize,
+    /// Devices whose copy landed, including copies from a previous partial attempt.
+    pub written_devices: Vec<String>,
+    /// The original server-assigned ID when completing a previously partial sealed send.
+    pub resumed_message_id: Option<String>,
+    /// The wake outbox accepted this delivery; do not also wake inline.
+    pub wake_queued: bool,
     /// Who held a `MessageStream` when the fan-out ran. Read in the same pipeline, so it is
     /// observed after the writes rather than racing them.
     pub live: LiveStreams,
@@ -37,6 +48,52 @@ pub struct LiveStreams {
     pub devices: Vec<String>,
     /// Any stream of the account, with or without a device in its token.
     pub account: bool,
+}
+
+/// Storage settings shared by the mailbox writer and the in-process APNs wake reader.
+#[derive(Debug, Clone)]
+pub struct WakeOutbox {
+    stream: String,
+    capacity: NonZeroUsize,
+}
+
+impl WakeOutbox {
+    /// Use a separate stream per delivery namespace. Full outboxes fall back to inline wakeups.
+    pub fn new(delivery_prefix: &str, capacity: NonZeroUsize) -> Self {
+        Self {
+            stream: format!("{delivery_prefix}:push-wake:v1"),
+            capacity,
+        }
+    }
+
+    /// The Redis stream read by the notification worker.
+    pub fn stream(&self) -> &str {
+        &self.stream
+    }
+
+    /// Add a wake job to this commit, using the existing banner policy.
+    pub fn enqueue(&self, banner: WakeBanner) -> WakeEnqueue<'_> {
+        WakeEnqueue {
+            outbox: self,
+            banner,
+        }
+    }
+}
+
+/// Whether an outbox wake may show a banner (subject to the recipient's preferences).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WakeBanner {
+    /// Ordinary incoming message wake.
+    Allow,
+    /// A sender's copy to its own devices must not ring.
+    Suppress,
+}
+
+/// One commit's request to enqueue its APNs wake, if the recipient requires it.
+#[derive(Debug, Clone, Copy)]
+pub struct WakeEnqueue<'outbox> {
+    outbox: &'outbox WakeOutbox,
+    banner: WakeBanner,
 }
 
 /// The channel every stream of an account is woken through.
@@ -68,6 +125,52 @@ fn subscriber_counts(reply: Option<&redis::Value>, channels: usize) -> Option<Ve
     (counts.len() == channels).then_some(counts)
 }
 
+fn command_refusal(reply: Option<&redis::Value>) -> Option<Cow<'_, str>> {
+    match reply? {
+        // The unscoped pipeline keeps per-command errors as RESP errors.
+        redis::Value::ServerError(error) => Some(Cow::Owned(error.to_string())),
+        // The commit script must return refusals as data, not nested RESP errors.
+        redis::Value::Array(fields) => match fields.as_slice() {
+            [redis::Value::BulkString(reason)] => Some(String::from_utf8_lossy(reason)),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+fn live_streams(reply: Option<&redis::Value>, device_ids: &[String]) -> Option<LiveStreams> {
+    let counts = subscriber_counts(reply, 1 + device_ids.len())?;
+    Some(LiveStreams {
+        account: counts[0] > 0,
+        devices: device_ids
+            .iter()
+            .zip(&counts[1..])
+            .filter(|(_, streams)| **streams > 0)
+            .map(|(device, _)| device.clone())
+            .collect(),
+    })
+}
+
+/// Refresh the subscription snapshot before handing a queued wake to APNs.
+///
+/// # Errors
+///
+/// Fails if Redis cannot supply the live subscription counts.
+pub async fn read_live_streams(
+    conn: &mut redis::aio::ConnectionManager,
+    user_id: &str,
+    devices: &[String],
+) -> Result<LiveStreams> {
+    let mut command = redis::cmd("PUBSUB");
+    command.arg("NUMSUB").arg(wakeup_channel(user_id));
+    for device in devices {
+        command.arg(live_channel(user_id, device));
+    }
+    let reply: redis::Value = command.query_async(conn).await?;
+    live_streams(Some(&reply), devices).context("invalid live subscription counts")
+}
+
+#[derive(Clone, Copy)]
 struct MailboxWriteKeys<'a> {
     user: &'a str,
     /// One per device, in caller order.
@@ -123,6 +226,127 @@ fn mailbox_write_pipeline(
         .arg(keys.live);
     pipe.cmd("PUBLISH").arg(keys.wakeup).arg("1");
     pipe
+}
+
+static COMMIT_MAILBOX: LazyLock<redis::Script> =
+    LazyLock::new(|| redis::Script::new(include_str!("commit_mailbox.lua")));
+
+/// A sealed delivery tag binds the existing replay windows and the partial-write journal.
+/// The binding separates a retry of the same ciphertext from a different use of that tag.
+#[derive(Clone, Copy)]
+pub struct SealedMailboxScope {
+    tag_hash: [u8; 32],
+    binding: [u8; 32],
+}
+
+impl SealedMailboxScope {
+    /// Returns no scope for legacy clients that do not provide a delivery tag.
+    pub fn new(tag: &[u8], binding: [u8; 32]) -> Option<Self> {
+        (!tag.is_empty()).then(|| Self {
+            tag_hash: Sha256::digest(tag).into(),
+            binding,
+        })
+    }
+}
+
+impl std::fmt::Debug for SealedMailboxScope {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SealedMailboxScope").finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReceiptScope<'a> {
+    Identified(&'a MessageDedupKey),
+    Sealed(SealedMailboxScope),
+}
+
+async fn commit_mailbox(
+    conn: &mut redis::aio::ConnectionManager,
+    keys: MailboxWriteKeys<'_>,
+    receipt: ReceiptScope<'_>,
+    entry: &MailboxEntry<'_>,
+) -> redis::RedisResult<redis::Value> {
+    let mut script = COMMIT_MAILBOX.prepare_invoke();
+    let sealed_hash;
+    let (scope, ttl, recent_ttl, binding): (_, _, _, &[u8]) = match &receipt {
+        ReceiptScope::Identified(key) => {
+            script.key(key.as_str()).key(key.as_str());
+            (key.scope_hex(), MESSAGE_DEDUP_TTL_SECS, 0, &[])
+        }
+        ReceiptScope::Sealed(sealed) => {
+            const RECENT_TTL_SECS: u64 = 5 * 60;
+            const SEEN_TTL_SECS: u64 = 24 * 60 * 60;
+            sealed_hash = hex::encode(sealed.tag_hash);
+            script
+                .key(format!("sealed:seen:{sealed_hash}"))
+                .key(format!("sealed:exact:{sealed_hash}"));
+            (
+                sealed_hash.as_str(),
+                SEEN_TTL_SECS,
+                RECENT_TTL_SECS,
+                &sealed.binding,
+            )
+        }
+    };
+    let namespace = match receipt {
+        ReceiptScope::Identified(_) => "msg:partial:v1",
+        ReceiptScope::Sealed(_) => "sealed:partial:v1",
+    };
+    script.key(format!("{namespace}:{scope}"));
+    script.key(entry.wake.map_or(keys.user, |wake| wake.outbox.stream()));
+    let mut fingerprints =
+        Vec::with_capacity(entry.device_ids.len() + usize::from(entry.write_user));
+    let mut add_stream = |stream: &str| {
+        let mut hash = Sha256::new();
+        hash.update(namespace);
+        hash.update(scope); // fixed-width hash of the operation
+        hash.update(stream);
+        fingerprints.push(<[u8; 32]>::from(hash.finalize()));
+        script.key(stream);
+    };
+    if entry.write_user {
+        add_stream(keys.user);
+    }
+    let mut stream = format!("{}:", keys.user);
+    let base_len = stream.len();
+    for device in entry.device_ids {
+        stream.truncate(base_len);
+        stream.push_str(device);
+        add_stream(&stream);
+    }
+    script
+        .arg(ttl)
+        .arg(recent_ttl)
+        .arg(u8::from(entry.write_user))
+        .arg(entry.max_len)
+        .arg(entry.message_id)
+        .arg(entry.payload)
+        .arg(keys.wakeup)
+        .arg(binding)
+        .arg(entry.user_id)
+        .arg(entry.wake.map_or(0, |wake| wake.outbox.capacity.get()))
+        .arg(u8::from(
+            entry
+                .wake
+                .is_some_and(|wake| wake.banner == WakeBanner::Allow),
+        ))
+        .arg(keys.live)
+        .arg(entry.device_ids);
+    for fingerprint in &fingerprints {
+        script.arg(fingerprint.as_slice());
+    }
+    script.invoke_async(conn).await
+}
+
+struct MailboxEntry<'a> {
+    user_id: &'a str,
+    wake: Option<WakeEnqueue<'a>>,
+    device_ids: &'a [String],
+    write_user: bool,
+    max_len: i64,
+    message_id: &'a str,
+    payload: &'a [u8],
 }
 
 pub(crate) struct DeliveryManager<'a> {
@@ -410,13 +634,10 @@ impl<'a> DeliveryManager<'a> {
         device_ids: &[String],
         write_user: bool,
         envelope: &construct_message::types::MessageEnvelope,
-    ) -> Result<MailboxWrites> {
-        // Serialize once: must match the XREAD path (`to_vec_named`). `rmp_serde::to_vec` uses a
-        // legacy serializer that `from_slice` cannot read back ("wrong msgpack marker Str8") —
-        // messages would be written but never delivered.
-        let payload = rmp_serde::encode::to_vec_named(envelope)
-            .context("Failed to serialize MessageEnvelope to MessagePack")?;
-
+        receipt: Option<ReceiptScope<'_>>,
+        wake: Option<WakeEnqueue<'_>>,
+    ) -> Result<Option<MailboxWrites>> {
+        let mut envelope = Cow::Borrowed(envelope);
         // Recipient-stream retention — one cap for every writer. Sender trust must never feed
         // MAXLEN: Redis trims the whole inbox, not "this sender's entries". New-account volume is
         // hourly_limit_*, not a smaller MAXLEN on someone else's mailbox.
@@ -428,33 +649,81 @@ impl<'a> DeliveryManager<'a> {
             .map(|device| live_channel(user_id, device))
             .collect();
 
-        let pipe = mailbox_write_pipeline(
-            MailboxWriteKeys {
-                user: &user_stream_key,
-                live: &live_channels,
-                wakeup: &wakeup_channel,
-            },
-            device_ids,
-            write_user,
-            max_len,
-            &envelope.message_id,
-            &payload,
-        );
-        // Cmd owns its argument bytes; the serialized source is no longer needed across await.
-        drop(payload);
-        // User first when enabled, then devices in caller order, then presence and wakeup.
+        let keys = MailboxWriteKeys {
+            user: &user_stream_key,
+            live: &live_channels,
+            wakeup: &wakeup_channel,
+        };
+        let conn = self.client.connection_mut();
+        let replies = loop {
+            // Match the reader's MessagePack representation and encode once per attempt.
+            let payload = rmp_serde::encode::to_vec_named(envelope.as_ref())
+                .context("Failed to serialize MessageEnvelope to MessagePack")?;
+            let Some(receipt) = receipt else {
+                let pipe = mailbox_write_pipeline(
+                    keys,
+                    device_ids,
+                    write_user,
+                    max_len,
+                    &envelope.message_id,
+                    &payload,
+                );
+                drop(payload);
+                break pipe
+                    .query_async(conn)
+                    .await
+                    .context("Failed to write the message to its mailboxes")?;
+            };
+            let reply = commit_mailbox(
+                conn,
+                keys,
+                receipt,
+                &MailboxEntry {
+                    user_id,
+                    wake,
+                    device_ids,
+                    write_user,
+                    max_len,
+                    message_id: &envelope.message_id,
+                    payload: &payload,
+                },
+            )
+            .await
+            .context("Failed to write the message to its mailboxes")?;
+            match reply {
+                redis::Value::Array(slots) => break slots,
+                redis::Value::Nil => return Ok(None),
+                redis::Value::BulkString(id)
+                    if matches!(receipt, ReceiptScope::Sealed(_))
+                        && matches!(envelope, Cow::Borrowed(_)) =>
+                {
+                    let id =
+                        String::from_utf8(id).context("Invalid message ID in mailbox journal")?;
+                    let inner = envelope
+                        .sealed_inner
+                        .clone()
+                        .context("No sealed payload to resume")?;
+                    // Recompute the outer hash from the original delivery ID and the new
+                    // admitted carrier. Bytes inside SealedInner remain opaque and intact.
+                    envelope = Cow::Owned(construct_message::MessageEnvelope::from_sealed_sender(
+                        id,
+                        envelope.recipient_id.clone(),
+                        envelope.recipient_device.clone(),
+                        inner,
+                    ));
+                }
+                _ => anyhow::bail!("Unexpected mailbox commit reply"),
+            }
+        };
+        // Both replies name user first when enabled, then devices, then presence.
         let user_slot = write_user.then_some(0usize);
         let first_device_slot = usize::from(write_user);
         let presence_slot = first_device_slot + device_ids.len();
 
-        let replies: Vec<redis::Value> = pipe
-            .query_async(self.client.connection_mut())
-            .await
-            .context("Failed to write the message to its mailboxes")?;
-
         // A reply that is an error, or is missing, is a write that did not land.
-        let landed = |slot: usize| match replies.get(slot) {
-            Some(redis::Value::ServerError(e)) => {
+        let landed = |slot: usize| {
+            let reply = replies.get(slot);
+            if let Some(e) = command_refusal(reply) {
                 // Which kind of mailbox, not its name: the name carries the account and device.
                 let mailbox = if user_slot == Some(slot) {
                     "user"
@@ -467,27 +736,22 @@ impl<'a> DeliveryManager<'a> {
                     user_hash = %construct_config::log_id(user_id),
                     "Failed to write to a mailbox stream — the other copies are unaffected",
                 );
-                false
             }
-            Some(_) => true,
-            None => false,
+            matches!(
+                reply,
+                Some(redis::Value::BulkString(_) | redis::Value::Int(1))
+            )
         };
-
+        let appended = |slot: usize| matches!(replies.get(slot), Some(redis::Value::BulkString(_)));
         let user_stream = user_slot.map(landed);
-        let device_streams = (first_device_slot..presence_slot)
-            .filter(|slot| landed(*slot))
-            .count();
+        let written_devices: Vec<_> = (first_device_slot..presence_slot)
+            .zip(device_ids)
+            .filter(|(slot, _)| landed(*slot))
+            .map(|(_, device)| device.clone())
+            .collect();
 
-        let live = match subscriber_counts(replies.get(presence_slot), 1 + device_ids.len()) {
-            Some(counts) => LiveStreams {
-                account: counts[0] > 0,
-                devices: device_ids
-                    .iter()
-                    .zip(&counts[1..])
-                    .filter(|(_, streams)| **streams > 0)
-                    .map(|(device, _)| device.clone())
-                    .collect(),
-            },
+        let live = match live_streams(replies.get(presence_slot), device_ids) {
+            Some(live) => live,
             None => {
                 tracing::debug!(
                     user_id = %user_id,
@@ -510,16 +774,30 @@ impl<'a> DeliveryManager<'a> {
         tracing::debug!(
             user_id = %user_id,
             message_id = %envelope.message_id,
-            device_streams,
+            device_streams = written_devices.len(),
             devices = device_ids.len(),
             "Wrote message to per-device streams"
         );
 
-        Ok(MailboxWrites {
+        let wake_reply = wake.and_then(|_| replies.get(presence_slot + 1));
+        if let Some(error) = command_refusal(wake_reply) {
+            tracing::warn!(%error, "Wake outbox could not record the job; falling back to inline wake");
+        }
+        let wake_queued = matches!(wake_reply, Some(redis::Value::BulkString(_)));
+        Ok(Some(MailboxWrites {
             user_stream,
-            device_streams,
+            wake_queued,
+            appended_user: user_slot.is_some_and(appended),
+            appended_devices: (first_device_slot..presence_slot)
+                .filter(|slot| appended(*slot))
+                .count(),
+            written_devices,
+            resumed_message_id: match envelope {
+                Cow::Owned(envelope) => Some(envelope.message_id),
+                Cow::Borrowed(_) => None,
+            },
             live,
-        })
+        }))
     }
 
     /// Read messages from a per-device Redis stream.
@@ -547,21 +825,6 @@ impl<'a> DeliveryManager<'a> {
             user_id,
             Some(device_id),
         ))
-    }
-
-    // ── Message deduplication ────────────────────────────────────────────────
-
-    /// Mark the scoped delivery as dispatched to prevent duplicate delivery, for as long as the
-    /// mailbox keeps the copy (`MESSAGE_DEDUP_TTL_SECS`).
-    pub(crate) async fn mark_message_dispatched(
-        &mut self,
-        key: &crate::MessageDedupKey,
-    ) -> Result<()> {
-        self.client
-            .set_ex(key.as_str(), "1", crate::MESSAGE_DEDUP_TTL_SECS)
-            .await
-            .context("Failed to mark message as dispatched")?;
-        Ok(())
     }
 
     /// Delete `user_id`'s user stream and every `{user_id}:{device}` stream.

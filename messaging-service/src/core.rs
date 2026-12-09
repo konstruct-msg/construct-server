@@ -11,6 +11,7 @@ use construct_metrics::{
     MESSAGE_DELIVERY_TIME, MESSAGES_SENT_TOTAL, MSG_DELIVERY_ROUTING_TOTAL,
     MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL, record_abuse_fail_open,
 };
+use construct_queue::{SealedMailboxScope, WakeBanner};
 
 /// The wake push for one dispatched envelope, or `None` when nobody needs one.
 ///
@@ -252,6 +253,35 @@ pub async fn dispatch_envelope(
     notification_context: Option<Arc<NotificationServiceContext>>,
     targets: DeviceTargets,
 ) -> Result<(), AppError> {
+    dispatch(app_context, envelope, notification_context, targets, None)
+        .await
+        .map(|_| ())
+}
+
+/// Dispatch sealed ciphertext after admission, without a sender identity or a separate replay claim.
+pub(crate) async fn dispatch_sealed_envelope(
+    context: &MessagingServiceContext,
+    envelope: MessageEnvelope,
+    targets: DeviceTargets,
+    scope: Option<SealedMailboxScope>,
+) -> Result<String, AppError> {
+    dispatch(
+        context,
+        envelope,
+        context.notification_context.clone(),
+        targets,
+        scope,
+    )
+    .await
+}
+
+async fn dispatch(
+    app_context: &MessagingServiceContext,
+    envelope: MessageEnvelope,
+    notification_context: Option<Arc<NotificationServiceContext>>,
+    targets: DeviceTargets,
+    sealed_scope: Option<SealedMailboxScope>,
+) -> Result<String, AppError> {
     let t_start = std::time::Instant::now();
     let redactor = &app_context.config.logging.redactor;
     let message_id = &envelope.message_id;
@@ -272,9 +302,8 @@ pub async fn dispatch_envelope(
         message_id,
     );
 
-    // Dedup EXISTS is a fast path only. The SETEX that makes a retry a no-op
-    // happens *after* the mailbox XADD — marking first turned a write failure
-    // into an idempotent success (ACK without a stream entry).
+    // Dedup EXISTS is a fast path only. Redis checks again while committing the
+    // mailbox write, so concurrent dispatches don't rely on this read.
     if is_user_message {
         let mut conn = app_context.redis_conn.clone();
         match construct_queue::is_message_duplicate(&mut conn, &dedup_key).await {
@@ -286,7 +315,7 @@ pub async fn dispatch_envelope(
                 construct_metrics::MSG_DEDUP_HIT_TOTAL
                     .with_label_values(&["dispatch"])
                     .inc();
-                return Ok(());
+                return Ok(envelope.message_id);
             }
             Ok(false) => {}
             Err(e) => {
@@ -309,7 +338,7 @@ pub async fn dispatch_envelope(
                     recipient_hash = %redactor.id(recipient_id),
                     "Message silently dropped — sender is blocked by recipient"
                 );
-                return Ok(());
+                return Ok(envelope.message_id);
             }
             Ok(false) => {}
             Err(e) => {
@@ -334,40 +363,70 @@ pub async fn dispatch_envelope(
             "Envelope named a device that is not active for its recipient — delivering to all              devices rather than dropping it",
         );
     }
+    let announce = push_announces(sender_id, recipient_id);
+    let enqueue_wake = notification_context
+        .as_ref()
+        .and_then(|ctx| ctx.wake_outbox.as_ref())
+        .map(|outbox| {
+            outbox.enqueue(if announce {
+                WakeBanner::Allow
+            } else {
+                WakeBanner::Suppress
+            })
+        });
     let t_lock = std::time::Instant::now();
     let mut queue = app_context.queue.lock().await;
-    let write_user = queue.mailbox_user_write_enabled();
-    // One round trip for every mailbox of this recipient, plus the presence read that used to be
-    // a command of its own (see `write_message_to_mailboxes`).
-    let writes = queue
-        .write_message_to_device_streams(recipient_id, &device_ids, &envelope)
-        .await
-        .map_err(|e| AppError::Internal(format!("Failed to deliver message: {e}")))?;
-    if is_user_message {
-        // Commit the idempotency key only after the stream entry exists. A
-        // SETEX failure here can double-deliver on retry — better than
-        // ACK-without-write. Log and proceed: the mailbox is the source of
-        // truth.
-        if let Err(e) = queue.mark_message_dispatched(&dedup_key).await {
-            tracing::warn!(
-                error = %e,
-                "Failed to mark message dispatched after mailbox write — retry may duplicate",
-            );
+    let writes = if let Some(scope) = sealed_scope {
+        queue
+            .commit_sealed_to_device_streams(
+                recipient_id,
+                &device_ids,
+                &envelope,
+                scope,
+                enqueue_wake,
+            )
+            .await
+    } else if is_user_message {
+        queue
+            .commit_message_to_device_streams(
+                recipient_id,
+                &device_ids,
+                &envelope,
+                &dedup_key,
+                enqueue_wake,
+            )
+            .await
+    } else {
+        queue
+            .write_message_to_device_streams(recipient_id, &device_ids, &envelope)
+            .await
+            .map(Some)
+    };
+    let Some(writes) =
+        writes.map_err(|e| AppError::Internal(format!("Failed to deliver message: {e}")))?
+    else {
+        if sealed_scope.is_some() {
+            tracing::debug!("sealed sender: delivery_tag replay — dropping silently");
+        } else {
+            construct_metrics::MSG_DEDUP_HIT_TOTAL
+                .with_label_values(&["dispatch"])
+                .inc();
         }
-    }
-    if write_user {
+        return Ok(envelope.message_id);
+    };
+    let message_id = writes.resumed_message_id.as_deref().unwrap_or(message_id);
+    if writes.appended_user {
         MSG_MAILBOX_WRITE_TOTAL.with_label_values(&["user"]).inc();
     }
-    if !device_ids.is_empty() {
+    if writes.appended_devices != 0 {
         MSG_MAILBOX_WRITE_TOTAL
             .with_label_values(&["device"])
-            .inc_by(device_ids.len() as u64);
+            .inc_by(writes.appended_devices as u64);
     }
 
     // Presence is read inside the fan-out pipeline, after the writes, so it observes the
     // subscription an active MessageStream holds on this (or another) instance. A failed read is
     // offline: fail-open, the wake push is still sent.
-    let wake = wake_push(&active_devices, &device_ids, &writes.live);
     drop(queue);
     tracing::debug!(
         redis_ms = t_lock.elapsed().as_millis(),
@@ -390,11 +449,12 @@ pub async fn dispatch_envelope(
     // ── Non-critical background tasks ─────────────────────────────────────────
     // APNs only for the devices this envelope was written to and that hold no live MessageStream.
     // Online devices are woken via inbox:wakeup; pushing them causes reconnect storms.
-    if let Some(notif_ctx) = notification_context {
-        if let Some(wake) = wake {
+    if !writes.wake_queued
+        && let Some(notif_ctx) = notification_context
+    {
+        if let Some(wake) = wake_push(&active_devices, &writes.written_devices, &writes.live) {
             let ctx = notif_ctx;
             let recipient = recipient_id.clone();
-            let announce = push_announces(sender_id, recipient_id);
             tokio::spawn(async move {
                 let Ok(recipient_uuid) = Uuid::parse_str(&recipient) else {
                     return;
@@ -427,7 +487,7 @@ pub async fn dispatch_envelope(
         }
     }
 
-    Ok(())
+    Ok(writes.resumed_message_id.unwrap_or(envelope.message_id))
 }
 
 /// Whether a message's push may show a banner. An envelope from an account to itself is a copy

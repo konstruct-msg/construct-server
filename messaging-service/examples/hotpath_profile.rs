@@ -6,7 +6,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use construct_config::LogRedactor;
 use construct_config::{Config, QueueConfig, SecretNeeds};
 use construct_message::MessageEnvelope;
@@ -139,13 +139,15 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
                         &message.message_id,
                     );
                     let writes = queue
-                        .write_message_to_device_streams(&recipient, &devices, &message)
-                        .await?;
+                        .commit_message_to_device_streams(
+                            &recipient, &devices, &message, &key, None,
+                        )
+                        .await?
+                        .context("fresh profile message was treated as a replay")?;
                     ensure!(
-                        writes.user_stream == Some(true) && writes.device_streams == devices.len(),
+                        writes.appended_user && writes.appended_devices == devices.len(),
                         "fan-out was incomplete"
                     );
-                    queue.mark_message_dispatched(&key).await?;
                 }
                 Ok::<_, anyhow::Error>(())
             });

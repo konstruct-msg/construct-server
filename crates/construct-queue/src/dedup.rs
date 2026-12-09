@@ -1,5 +1,7 @@
 use sha2::{Digest, Sha256};
 
+const PREFIX: &str = "msg:dedup:v2:";
+
 /// Idempotency for one sender's delivery to one account/device. A client-selected message id
 /// is never a reservation for other senders or for the other ciphertext copies of a message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -15,7 +17,7 @@ impl MessageDedupKey {
         message_id: &str,
     ) -> Self {
         Self(format!(
-            "msg:dedup:v2:{}",
+            "{PREFIX}{}",
             hex::encode(Self::scope_hash(
                 sender_id,
                 recipient_id,
@@ -49,6 +51,12 @@ impl MessageDedupKey {
         &self.0
     }
 
+    pub(crate) fn scope_hex(&self) -> &str {
+        self.0
+            .strip_prefix(PREFIX)
+            .expect("dedup key derives from its scope")
+    }
+
     /// Same scope as the Redis key, without allocating its hex/string carrier for a local merge.
     pub(crate) fn scope_for_envelope(envelope: &construct_message::MessageEnvelope) -> [u8; 32] {
         Self::scope_hash(
@@ -62,8 +70,8 @@ impl MessageDedupKey {
 
 /// Whether this scoped delivery has a committed marker, without taking the mailbox mutex.
 ///
-/// This is only a retry fast path: callers still mark the delivery after successful mailbox
-/// writes. A Redis error is returned so each ingress can retain its existing fail-open policy.
+/// A fast path only: the mailbox checks again while committing its writes. Read errors
+/// are returned so ingress can proceed to that authoritative check.
 pub async fn is_message_duplicate(
     conn: &mut redis::aio::ConnectionManager,
     key: &MessageDedupKey,
