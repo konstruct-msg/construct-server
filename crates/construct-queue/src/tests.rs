@@ -903,10 +903,26 @@ async fn mailbox_cutover_refuses_a_message_with_nowhere_to_land() {
     let env = construct_message::types::MessageEnvelope::new_key_sync("alice".into(), user.into());
     let result = queue.write_message_to_device_streams(user, &[], &env).await;
 
+    let refused = result.expect_err("no user stream and no devices is not a delivered message");
     assert!(
-        result.is_err(),
-        "no user stream and no devices must be an error, not a delivered message"
+        !refused.is::<MailboxUnavailable>(),
+        "nobody to deliver to is not a mailbox to wait for"
     );
+
+    // Its one device refuses the write: that is a mailbox to wait for.
+    let device = format!("{}:offline:{}:refusing", queue.delivery_queue_prefix, user);
+    let _: () = redis::cmd("SET")
+        .arg(&device)
+        .arg("not a stream")
+        .query_async(queue.client.connection_mut())
+        .await
+        .unwrap();
+    let refused = queue
+        .write_message_to_device_streams(user, &["refusing".into()], &env)
+        .await
+        .expect_err("the only write was refused");
+    clear_mailbox(&mut queue, user, &["refusing"]).await;
+    assert!(refused.is::<MailboxUnavailable>());
 
     let user_key = format!("{}:offline:{}", queue.delivery_queue_prefix, user);
     assert_eq!(

@@ -24,13 +24,26 @@ pub(crate) struct MessagingGrpcService {
     pub(crate) context: Arc<MessagingServiceContext>,
 }
 
-/// Map a `dispatch_sealed_sender` failure to a gRPC status. Privacy Pass rejection
+/// Map a failed dispatch, sealed or not, to a gRPC status. Privacy Pass rejection
 /// under enforce becomes FAILED_PRECONDITION "privacy_pass:{label}" (a stable,
-/// client-parseable contract — the client replenishes and retries sealed once);
-/// everything else stays a generic internal error.
-fn map_sealed_dispatch_error(e: anyhow::Error) -> Status {
+/// client-parseable contract — the client replenishes and retries sealed once).
+///
+/// A mailbox that did not confirm the write becomes CANCELLED: a client queues the message on
+/// it and sends it again, where INTERNAL marks it failed (construct-core
+/// `rules/src/send_failure.rs`). UNAVAILABLE queues too, but both phones also read it as a
+/// broken route and may leave a healthy one; that is what keeps this off the obvious code
+/// (vault todo 390).
+///
+/// Everything else stays a generic internal error.
+fn dispatch_status(e: anyhow::Error) -> Status {
     if let Some(rejected) = e.downcast_ref::<TokenRejected>() {
         Status::failed_precondition(rejected.to_string())
+    } else if e.is::<construct_queue::MailboxUnavailable>() {
+        tracing::warn!(
+            error = format!("{e:#}"),
+            "A send reached no mailbox — the client retries"
+        );
+        Status::cancelled("mailbox unavailable")
     } else {
         Status::internal(e.to_string())
     }
@@ -424,7 +437,7 @@ impl MessagingService for MessagingGrpcService {
                 .inc();
             let resp = dispatch_sealed_sender(&self.context, sealed)
                 .await
-                .map_err(map_sealed_dispatch_error)?;
+                .map_err(dispatch_status)?;
             return Ok(Response::new(resp));
         }
 
@@ -707,7 +720,7 @@ impl MessagingService for MessagingGrpcService {
             core::DeviceTargets::LookUp,
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(dispatch_status)?;
 
         let dispatch_inner_ms = t_dispatch.elapsed().as_millis();
         tracing::info!(
@@ -759,7 +772,7 @@ impl MessagingService for MessagingGrpcService {
 
         let mut resp = dispatch_sealed_sender(&self.context, sealed)
             .await
-            .map_err(map_sealed_dispatch_error)?;
+            .map_err(dispatch_status)?;
         resp.attempt_id = attempt_id;
         Ok(Response::new(resp))
     }
@@ -1329,7 +1342,7 @@ mod sealed_dispatch_error_tests {
         let err = anyhow::Error::new(TokenRejected {
             label: "missing_token",
         });
-        let status = map_sealed_dispatch_error(err);
+        let status = dispatch_status(err);
         assert_eq!(status.code(), tonic::Code::FailedPrecondition);
         assert_eq!(status.message(), "privacy_pass:missing_token");
     }
@@ -1346,7 +1359,7 @@ mod sealed_dispatch_error_tests {
             "not_configured",
             "unit_exhausted",
         ] {
-            let status = map_sealed_dispatch_error(anyhow::Error::new(TokenRejected { label }));
+            let status = dispatch_status(anyhow::Error::new(TokenRejected { label }));
             assert_eq!(
                 status.code(),
                 tonic::Code::FailedPrecondition,
@@ -1360,9 +1373,23 @@ mod sealed_dispatch_error_tests {
         }
     }
 
+    /// The client's queue-or-fail decision hangs on this code. Through the context the dispatch
+    /// adds, and only for the mailbox: a fault of ours that a retry cannot cure must not wait
+    /// in a queue for ever.
+    #[test]
+    fn an_unconfirmed_mailbox_write_is_cancelled_and_names_no_cause() {
+        let status = dispatch_status(
+            anyhow::anyhow!("connection refused (127.0.0.1:6379)")
+                .context(construct_queue::MailboxUnavailable)
+                .context("Failed to deliver message"),
+        );
+        assert_eq!(status.code(), tonic::Code::Cancelled);
+        assert_eq!(status.message(), "mailbox unavailable");
+    }
+
     #[test]
     fn other_errors_stay_internal() {
-        let status = map_sealed_dispatch_error(anyhow::anyhow!("redis down"));
+        let status = dispatch_status(anyhow::anyhow!("redis down"));
         assert_eq!(status.code(), tonic::Code::Internal);
         assert_eq!(status.message(), "redis down");
     }
