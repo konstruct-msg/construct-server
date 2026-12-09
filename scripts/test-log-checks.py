@@ -101,6 +101,8 @@ class LogFields(unittest.TestCase):
         self.refused('fn f() { Err(AppError::Internal(format!("for {}", recipient_id))) }', "AppError with format!")
         self.refused('fn f() { x.context(format!("caller {caller_id}"))?; }', ".context with format!")
         self.refused('fn f() { x.with_context(|| format!("peer {}", peer))?; }', ".with_context with format!")
+        self.refused('fn f() { Err(Status::not_found(format!("Call {} not found", call_id))) }', "a joining key")
+        self.refused('fn f() { anyhow::bail!("lost {message_id}"); }', "a joining key, inline")
         self.allowed('fn f() { anyhow::bail!("Device not found or inactive"); }', "no id")
         self.allowed('fn f() { anyhow::bail!("{} device writes failed: {e}", device_ids.len()); }', "a count, an error")
         self.allowed('fn f() { anyhow::bail!("set {}", INSECURE_MEDIA_HMAC_DEFAULT); }', "a constant")
