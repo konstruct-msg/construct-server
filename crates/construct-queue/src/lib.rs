@@ -16,7 +16,7 @@ mod tokens;
 use cursor::StreamPosition;
 pub use cursor::{InvalidMailboxCursor, MailboxCursor};
 pub use dedup::{MessageDedupKey, is_message_duplicate};
-pub use delivery::{LiveStreams, MailboxWrites, live_channel, wakeup_channel};
+pub use delivery::{LiveStreams, MailboxUnavailable, MailboxWrites, live_channel, wakeup_channel};
 pub use gap::MailboxGap;
 pub use intake_generation::intake_generation_key;
 pub use pow::PowChallengeRecord;
@@ -390,17 +390,21 @@ impl MessageQueue {
         // on, and the caller must not be told the message was accepted. `mark_message_dispatched`
         // runs only after this returns `Ok`, so a retry is not a no-op.
         if writes.user_stream == Some(false) {
-            anyhow::bail!("Failed to write the message to the recipient's user stream");
+            return Err(anyhow::Error::new(MailboxUnavailable)
+                .context("Failed to write the message to the recipient's user stream"));
         }
 
         // The "nowhere to land" check, in one place. Covers both shapes at once: no devices known
         // (a failed lookup and a user with none are indistinguishable here) and every device write
         // refused by Redis.
         if !write_user && writes.device_streams == 0 {
+            if !device_ids.is_empty() {
+                return Err(anyhow::Error::new(MailboxUnavailable)
+                    .context("None of the recipient's device streams took the message"));
+            }
             anyhow::bail!(
                 "No mailbox to write: user-stream writes are disabled (MSG_MAILBOX_USER_WRITE=0) \
-                 and none of the recipient's {} device stream writes landed",
-                device_ids.len()
+                 and the recipient has no known device"
             );
         }
 

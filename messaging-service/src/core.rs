@@ -5,7 +5,7 @@ use uuid::Uuid;
 use crate::context::MessagingServiceContext;
 use crate::notification_context::NotificationServiceContext;
 use crate::notification_core::WakePush;
-use construct_error::AppError;
+use anyhow::Context;
 use construct_message::MessageEnvelope;
 use construct_metrics::{
     MESSAGE_DELIVERY_TIME, MESSAGES_SENT_TOTAL, MSG_DELIVERY_ROUTING_TOTAL,
@@ -251,7 +251,7 @@ pub async fn dispatch_envelope(
     envelope: MessageEnvelope,
     notification_context: Option<Arc<NotificationServiceContext>>,
     targets: DeviceTargets,
-) -> Result<(), AppError> {
+) -> anyhow::Result<()> {
     let t_start = std::time::Instant::now();
     let redactor = &app_context.config.logging.redactor;
     let message_id = &envelope.message_id;
@@ -342,7 +342,7 @@ pub async fn dispatch_envelope(
     let writes = queue
         .write_message_to_device_streams(recipient_id, &device_ids, &envelope)
         .await
-        .map_err(|e| AppError::Internal(format!("Failed to deliver message: {e}")))?;
+        .context("Failed to deliver message")?;
     if is_user_message {
         // Commit the idempotency key only after the stream entry exists. A
         // SETEX failure here can double-deliver on retry — better than

@@ -518,7 +518,7 @@ pub(crate) async fn dispatch_sealed_sender(
                 );
             }
         }
-        return Err(anyhow::anyhow!("{}", e));
+        return Err(e);
     }
 
     Ok(proto::SendMessageResponse {

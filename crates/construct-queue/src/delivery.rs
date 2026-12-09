@@ -15,6 +15,7 @@ type MailboxEntries = Vec<(String, Option<construct_message::types::MessageEnvel
 /// Counts are of writes that **landed**, not of writes attempted: the caller's "nowhere to land"
 /// decision (no user stream, no device stream) turns on at least one mailbox holding the message,
 /// and a count of attempts would call a refused write a delivery.
+#[derive(Debug)]
 pub struct MailboxWrites {
     /// The legacy user-stream write, when it was made at all.
     pub user_stream: Option<bool>,
@@ -38,6 +39,22 @@ pub struct LiveStreams {
     /// Any stream of the account, with or without a device in its token.
     pub account: bool,
 }
+
+/// Redis did not confirm a mailbox write: it could not be reached, gave no answer in time, or
+/// refused the write (loading, read-only, out of memory).
+///
+/// Says nothing about the message, and nothing about whether it was written: an answer can be
+/// lost after the write. Sending it again is the way out.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MailboxUnavailable;
+
+impl std::fmt::Display for MailboxUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the mailbox did not confirm the write")
+    }
+}
+
+impl std::error::Error for MailboxUnavailable {}
 
 /// The channel every stream of an account is woken through.
 pub fn wakeup_channel(user_id: &str) -> String {
@@ -450,7 +467,7 @@ impl<'a> DeliveryManager<'a> {
         let replies: Vec<redis::Value> = pipe
             .query_async(self.client.connection_mut())
             .await
-            .context("Failed to write the message to its mailboxes")?;
+            .context(MailboxUnavailable)?;
 
         // A reply that is an error, or is missing, is a write that did not land.
         let landed = |slot: usize| match replies.get(slot) {
