@@ -151,6 +151,8 @@ pub(crate) async fn update_channel(
         return Err(Status::invalid_argument("encrypted_metadata is required"));
     }
 
+    check_channel_owner(svc.db.as_ref(), channel_id, &device_id).await?;
+
     let updated_at = db_channel::update_channel_metadata(
         svc.db.as_ref(),
         channel_id,
@@ -158,7 +160,7 @@ pub(crate) async fn update_channel(
         &device_id,
     )
     .await
-    .map_err(|_| Status::permission_denied("Not the channel owner or channel not found"))?;
+    .map_err(|e| Status::internal(format!("Failed to update channel: {}", e)))?;
 
     Ok(Response::new(proto::UpdateChannelResponse {
         success: true,
@@ -183,9 +185,11 @@ pub(crate) async fn set_channel_visibility(
         _ => return Err(Status::invalid_argument("Invalid channel visibility")),
     };
 
+    check_channel_owner(svc.db.as_ref(), channel_id, &device_id).await?;
+
     db_channel::set_channel_visibility(svc.db.as_ref(), channel_id, visibility, &device_id)
         .await
-        .map_err(|_| Status::permission_denied("Not the channel owner or channel not found"))?;
+        .map_err(|e| Status::internal(format!("Failed to update channel: {}", e)))?;
 
     Ok(Response::new(proto::SetChannelVisibilityResponse {
         success: true,

@@ -441,3 +441,46 @@ async fn test_delete_channel_not_owner() {
     let err = svc.delete_channel(del_req).await.unwrap_err();
     assert_eq!(err.code(), tonic::Code::PermissionDenied);
 }
+
+/// A store that cannot be asked says nothing about who owns the channel.
+#[tokio::test]
+#[ignore = "requires Postgres and Redis"]
+async fn a_store_that_cannot_answer_is_not_a_refusal() {
+    let db = get_test_db().await;
+    let (user_id, device_id, _) = create_test_device(&db).await;
+    let svc = super::test_helpers::make_test_service(db.clone()).await;
+    fn by<T>(user_id: &uuid::Uuid, device_id: &str, body: T) -> Request<T> {
+        Request::from_parts(
+            create_metadata(user_id, device_id),
+            tonic::Extensions::default(),
+            body,
+        )
+    }
+    let channel_id = uuid::Uuid::new_v4().to_string();
+    let answers = async || {
+        let update = proto::UpdateChannelRequest {
+            channel_id: channel_id.clone(),
+            encrypted_metadata: vec![9],
+        };
+        let show = proto::SetChannelVisibilityRequest {
+            channel_id: channel_id.clone(),
+            visibility: proto::ChannelVisibility::Public as i32,
+        };
+        let updated = svc.update_channel(by(&user_id, &device_id, update)).await;
+        let shown = svc
+            .set_channel_visibility(by(&user_id, &device_id, show))
+            .await;
+        [
+            updated.map(|_| ()).map_err(|status| status.code()),
+            shown.map(|_| ()).map_err(|status| status.code()),
+        ]
+    };
+
+    assert_eq!(
+        answers().await,
+        [Err(tonic::Code::PermissionDenied); 2],
+        "the store answers: no such channel of this device's"
+    );
+    db.close().await;
+    assert_eq!(answers().await, [Err(tonic::Code::Internal); 2]);
+}

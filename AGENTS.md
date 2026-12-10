@@ -90,7 +90,7 @@ Send: `XADD delivery:offline:{user}` (legacy, gated by `MSG_MAILBOX_USER_WRITE`)
   which adds that half without changing the address or fingerprint.
   The claim takes the account in one transaction (`recovery::take_account`): cooldown first,
   Redis before the commit, markers last. Nothing is refused after the old devices are gone.
-- messaging gRPC uses `extract_authed_user_id()`: Bearer required, verify + blocklist, fail-closed on Redis error. `x-user-id` / `x-device-id` must match claims; headers alone are never trusted. Caddy injects no `x-user-id`; gateway `:9443` has no token auth. Each service validates with `construct-auth::AuthManager`.
+- messaging gRPC uses `extract_authed_user_id()`: Bearer required, verify + blocklist, fail-closed on Redis error: the caller is not let in and gets `CANCELLED`, never `UNAUTHENTICATED`, which is for a token known to be worth nothing (`AuthRefusal`). `MessageStream` is refused the same way: opened without an identity it heartbeats and delivers nothing. `x-user-id` / `x-device-id` must match claims; headers alone are never trusted. Caddy injects no `x-user-id`; gateway `:9443` has no token auth. Each service validates with `construct-auth::AuthManager`.
 - `ops/Caddyfile`: `flush_interval -1` only for streaming RPCs (`MessageStream`, `SignalingService`); on unary RPCs it emits DATA+END_STREAM and grpc-swift reports "EOS alongside a data frame" instead of `privacy_pass:…`. Caddyfile is a single-file bind mount: `up -d --force-recreate caddy` after edits.
 
 ### Sealed sender and Privacy Pass

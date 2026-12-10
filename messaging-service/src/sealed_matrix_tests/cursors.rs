@@ -954,3 +954,87 @@ async fn a_stalled_redis_does_not_cost_the_connection_its_streams() {
         .unwrap_or_else(|_| panic!("stream {n}: the heartbeat after the stall is answered"));
     }
 }
+
+/// A stream is bound to its account when it opens and never again. Opened while the token could
+/// not be checked, it used to belong to no one: heartbeats came, messages did not, and neither the
+/// client nor Redis coming back ended it. It is refused instead, and the client opens another.
+#[tokio::test]
+#[serial]
+async fn a_stream_opened_while_the_blocklist_is_unreadable_is_refused_and_not_deaf() {
+    let proxy = FaultyRedis::start(&redis_url()).await;
+    let Some(h) = build_harness_on(StealthTokenPolicy::Off, &redis_url(), &proxy.url).await else {
+        return;
+    };
+    let fixture = Fixture::new(&h).await;
+    let mut stand = RpcStand::start(&h).await;
+
+    proxy.fail_commands_naming("invalidated_token:");
+    let (_commands, requests) = tokio::sync::mpsc::channel(1);
+    let refused = stand
+        .client
+        .message_stream(authorized(ReceiverStream::new(requests), &fixture.token))
+        .await
+        .map(|_| ());
+    proxy.recover();
+
+    let (_commands, mut stream) = open_stream(&mut stand, &fixture.token, Some("0-0".into())).await;
+    let mut received = Vec::new();
+    for _ in 0..5 {
+        received.push(next_message(&mut stream).await.0);
+    }
+    fixture.clear(&h).await;
+
+    assert_eq!(
+        refused.expect_err("no one's stream was opened").code(),
+        tonic::Code::Cancelled
+    );
+    assert!(received.contains(&"first".to_string()), "{received:?}");
+}
+
+/// A token known to be worth nothing is not an outage: its stream opens as it always has, and
+/// carries none of the account's messages.
+#[tokio::test]
+#[serial]
+async fn a_stream_of_a_logged_out_token_opens_and_carries_no_message() {
+    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
+        return;
+    };
+    let fixture = Fixture::new(&h).await;
+    let mut stand = RpcStand::start(&h).await;
+    let claims = h.ctx.auth_manager.verify_access(&fixture.token).unwrap();
+    let mut frames = async |window| {
+        let (_commands, mut stream) =
+            open_stream(&mut stand, &fixture.token, Some("0-0".into())).await;
+        let (mut heartbeats, mut messages) = (0, 0);
+        let _ = tokio::time::timeout(window, async {
+            while let Some(frame) = stream.message().await.unwrap() {
+                match frame.response {
+                    Some(proto::message_stream_response::Response::Message(_)) => messages += 1,
+                    Some(proto::message_stream_response::Response::HeartbeatAck(_)) => {
+                        heartbeats += 1
+                    }
+                    other => panic!("unexpected frame {other:?}"),
+                }
+            }
+            panic!("the stream ended");
+        })
+        .await;
+        (heartbeats, messages)
+    };
+
+    let before = frames(Duration::from_secs(3)).await;
+    let marker = construct_queue::invalidated_token_key(&claims.jti);
+    let mut conn = h.ctx.redis_conn.clone();
+    let _: () = redis::cmd("SET")
+        .arg(&[&marker, "1", "EX", "60"])
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let after = frames(Duration::from_secs(3)).await;
+    del(&mut conn, &[marker]).await;
+    fixture.clear(&h).await;
+
+    assert_eq!(before.1, 5, "the window is long enough to see the backlog");
+    assert!(after.0 >= 1, "it is open");
+    assert_eq!(after.1, 0);
+}
