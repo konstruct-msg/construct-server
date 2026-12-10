@@ -287,6 +287,10 @@ async fn open_exclusive_0600(path: &Path) -> Result<fs::File> {
     }
 }
 
+/// One message of a download. A client learns how far it has got only when a whole message has
+/// arrived: at 4 MiB, until 2026-12-10, a photo was one message and showed no progress at all.
+pub const DOWNLOAD_CHUNK_SIZE: usize = 256 * 1024;
+
 /// Read file in chunks for streaming download
 pub struct DownloadStream {
     file: fs::File,
@@ -541,6 +545,27 @@ pub async fn cleanup_expired_media(pool: &sqlx::PgPool, storage_dir: &Path) -> R
 mod tests {
     use super::*;
     use crate::utils::compute_hmac;
+
+    /// A 1.5 MB photo comes in several messages, whole and in order.
+    #[tokio::test]
+    async fn a_photo_is_streamed_in_steps_a_client_can_show() {
+        let bytes: Vec<u8> = (0..1_500_000u32).map(|i| (i % 251) as u8).collect();
+        let path = std::env::temp_dir().join(format!("construct-media-{}", Uuid::new_v4()));
+        tokio::fs::write(&path, &bytes).await.unwrap();
+
+        let mut stream = DownloadStream::new(&path, DOWNLOAD_CHUNK_SIZE)
+            .await
+            .unwrap();
+        let mut messages = Vec::new();
+        while let Some(chunk) = stream.read_chunk().await.unwrap() {
+            messages.push(chunk);
+        }
+        tokio::fs::remove_file(&path).await.unwrap();
+
+        assert!(messages.len() >= 5, "{} message(s)", messages.len());
+        assert!(stream.is_complete());
+        assert!(messages.concat() == bytes, "the pieces are not the photo");
+    }
 
     #[test]
     fn token_roundtrip_binds_user_and_size() {
