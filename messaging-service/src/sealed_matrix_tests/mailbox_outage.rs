@@ -116,3 +116,204 @@ async fn r2_a_write_redis_refuses_queues_the_send() {
         tonic::Code::Cancelled
     );
 }
+
+/// What each call that needs a token answers, through the real handlers.
+async fn answers(
+    h: &TestHarness,
+    user: uuid::Uuid,
+    token: Option<&str>,
+) -> Vec<(&'static str, Result<(), tonic::Code>)> {
+    use construct_server_shared::shared::proto::services::v1::{
+        EditMessageRequest, GetIntakeStateRequest, GetPendingMessagesRequest,
+        PublishIntakeTagsRequest, RequestKeySyncRequest, SendMessageRequest,
+        messaging_service_server::MessagingService,
+    };
+    fn with<T>(body: T, token: Option<&str>) -> tonic::Request<T> {
+        let mut request = tonic::Request::new(body);
+        if let Some(token) = token {
+            request
+                .metadata_mut()
+                .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        }
+        request
+    }
+    fn code<T>(answer: Result<T, tonic::Status>) -> Result<(), tonic::Code> {
+        answer.map(|_| ()).map_err(|status| status.code())
+    }
+    let service = crate::grpc::MessagingGrpcService {
+        context: h.ctx.clone(),
+    };
+    let recipient = uuid::Uuid::new_v4();
+    let direct = SendMessageRequest {
+        message: Some(direct_envelope(&user, &recipient, vec![1], None)),
+        ..Default::default()
+    };
+    let sealed = SendMessageRequest {
+        message: Some(core_proto::Envelope {
+            sealed_sender: Some(build_sealed_envelope(
+                &recipient,
+                &random_bytes32(),
+                None,
+                None,
+            )),
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let key_sync = RequestKeySyncRequest {
+        recipient_user_id: recipient.to_string(),
+    };
+    let answers = vec![
+        (
+            "SendMessage",
+            code(service.send_message(with(direct, token)).await),
+        ),
+        (
+            "SendMessage, sealed",
+            code(service.send_message(with(sealed, token)).await),
+        ),
+        (
+            "GetPendingMessages",
+            code(
+                service
+                    .get_pending_messages(with(GetPendingMessagesRequest::default(), token))
+                    .await,
+            ),
+        ),
+        (
+            "PublishIntakeTags",
+            code(
+                service
+                    .publish_intake_tags(with(PublishIntakeTagsRequest::default(), token))
+                    .await,
+            ),
+        ),
+        (
+            "GetIntakeState",
+            code(
+                service
+                    .get_intake_state(with(GetIntakeStateRequest::default(), token))
+                    .await,
+            ),
+        ),
+        (
+            "EditMessage",
+            code(
+                service
+                    .edit_message(with(EditMessageRequest::default(), token))
+                    .await,
+            ),
+        ),
+        (
+            "RequestKeySync",
+            code(service.request_key_sync(with(key_sync, token)).await),
+        ),
+    ];
+    let mut conn = h.ctx.redis_conn.clone();
+    if answers[0].1.is_ok() {
+        del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
+        cleanup_sender(&mut conn, &user).await;
+    }
+    answers
+}
+
+/// A blocklist that cannot be read says nothing about the token: CANCELLED, on which a client
+/// queues the message and keeps its sign-in. UNAUTHENTICATED stays what it was, the answer to a
+/// token that is worth nothing, or to none.
+#[tokio::test]
+#[serial]
+async fn r3_an_unreadable_blocklist_is_not_a_refused_token() {
+    let proxy = FaultyRedis::start(&redis_url()).await;
+    let Some(h) = build_harness_on(StealthTokenPolicy::Off, &redis_url(), &proxy.url).await else {
+        return;
+    };
+    let user = uuid::Uuid::new_v4();
+    let device = random_device();
+    let token = |device: &str| {
+        h.ctx
+            .auth_manager
+            .create_token_for_device(&user, Some(device))
+            .expect("token")
+            .0
+    };
+    let good = token(&device);
+    let all = |answers: Vec<(&'static str, Result<(), tonic::Code>)>, expected: tonic::Code| {
+        for (rpc, answer) in answers {
+            assert_eq!(answer, Err(expected), "{rpc}");
+        }
+    };
+
+    for (rpc, answer) in answers(&h, user, Some(&good)).await {
+        assert!(
+            !matches!(
+                answer,
+                Err(tonic::Code::Cancelled | tonic::Code::Unauthenticated)
+            ),
+            "before the fault {rpc} got past the token: {answer:?}"
+        );
+    }
+    for marker in ["invalidated_token:", "revoked_device:"] {
+        proxy.fail_commands_naming(marker);
+        let during = answers(&h, user, Some(&good)).await;
+        let without = answers(&h, user, None).await;
+        proxy.recover();
+        all(during, tonic::Code::Cancelled);
+        all(without, tonic::Code::Unauthenticated);
+    }
+
+    let removed = random_device();
+    let (logged_out, jti, _) = h
+        .ctx
+        .auth_manager
+        .create_token_for_device(&user, Some(&device))
+        .expect("token");
+    let mut conn = h.ctx.redis_conn.clone();
+    let markers = [
+        construct_queue::revoked_device_key(&removed),
+        construct_queue::invalidated_token_key(&jti),
+    ];
+    for marker in &markers {
+        let _: () = redis::cmd("SET")
+            .arg(&[marker, "1", "EX", "60"])
+            .query_async(&mut conn)
+            .await
+            .expect("mark");
+    }
+    let of_removed = answers(&h, user, Some(&token(&removed))).await;
+    let of_logged_out = answers(&h, user, Some(&logged_out)).await;
+    del(&mut conn, &markers).await;
+    all(of_removed, tonic::Code::Unauthenticated);
+    all(of_logged_out, tonic::Code::Unauthenticated);
+}
+
+/// The whole of Redis stops answering: the send stops at the token check, before the mailbox that
+/// `r1` silences, and the retry the client makes is delivered.
+#[tokio::test]
+#[serial]
+async fn r4_a_send_while_the_token_check_hangs_is_queued_and_the_retry_delivers() {
+    let proxy = FaultyRedis::start(&redis_url()).await;
+    let Some(h) = build_harness_on(StealthTokenPolicy::Off, &redis_url(), &proxy.url).await else {
+        return;
+    };
+    let mut conn = h.ctx.redis_conn.clone();
+    let (sender, recipient) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let device = random_device();
+    let envelope = direct_envelope(&sender, &recipient, vec![1], None);
+
+    proxy.stall_everything();
+    let during = unary_send(&h, sender, &device, envelope.clone()).await;
+    proxy.recover();
+    let held = stream_len(&mut conn, &recipient).await;
+    let after = unary_send(&h, sender, &device, envelope).await;
+    let copies = stream_len(&mut conn, &recipient).await;
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
+    cleanup_sender(&mut conn, &sender).await;
+
+    assert_eq!(
+        during.expect_err("Redis did not answer").code(),
+        tonic::Code::Cancelled
+    );
+    assert_eq!(held, 0, "a send that was not let through wrote nothing");
+    assert!(after.is_ok(), "{after:?}");
+    assert_eq!(copies, 1);
+}

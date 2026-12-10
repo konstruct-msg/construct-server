@@ -116,7 +116,7 @@ impl MessagingService for MessagingGrpcService {
         request: Request<tonic::Streaming<proto::MessageStreamRequest>>,
     ) -> Result<Response<Self::MessageStreamStream>, Status> {
         let (auth_user_id, auth_device_id) =
-            match extract_authed_identity(request.metadata(), &self.context).await {
+            match authed_identity_if_any(request.metadata(), &self.context).await? {
                 Some((uid, did)) => (Some(uid), did),
                 None => (None, None),
             };
@@ -412,7 +412,7 @@ impl MessagingService for MessagingGrpcService {
         // Legacy sealed sender over SendMessage stays auth-gated until the old
         // transport is fully sunset. The dedicated SendSealedMessage RPC is the
         // only intentional unauthenticated ingress for sealed traffic.
-        let authed = extract_authed_identity(request.metadata(), &self.context).await;
+        let authed = authed_identity_if_any(request.metadata(), &self.context).await?;
         let authed_user_id = authed.as_ref().map(|(uid, _)| *uid);
         let authed_device_id = authed.and_then(|(_, device)| device);
 
@@ -450,8 +450,7 @@ impl MessagingService for MessagingGrpcService {
 
         // Verify that the sender in the envelope matches the authenticated user.
         // Prevents a device from spoofing another user's identity in the message body.
-        let authed_id = authed_user_id
-            .ok_or_else(|| Status::unauthenticated("Missing or invalid authentication"))?;
+        let authed_id = authed_user_id.ok_or(AuthRefusal::Invalid)?;
         if authed_id != sender_id {
             return Err(Status::permission_denied(
                 "sender.user_id does not match authenticated user",
@@ -793,9 +792,7 @@ impl MessagingService for MessagingGrpcService {
         &self,
         request: Request<proto::PublishIntakeTagsRequest>,
     ) -> Result<Response<proto::PublishIntakeTagsResponse>, Status> {
-        let user_id = extract_authed_user_id(request.metadata(), &self.context)
-            .await
-            .ok_or_else(|| Status::unauthenticated("Missing or invalid authentication"))?;
+        let user_id = extract_authed_user_id(request.metadata(), &self.context).await?;
 
         let req = request.into_inner();
         let now_unix = std::time::SystemTime::now()
@@ -846,9 +843,7 @@ impl MessagingService for MessagingGrpcService {
         &self,
         request: Request<proto::GetIntakeStateRequest>,
     ) -> Result<Response<proto::GetIntakeStateResponse>, Status> {
-        let user_id = extract_authed_user_id(request.metadata(), &self.context)
-            .await
-            .ok_or_else(|| Status::unauthenticated("Missing or invalid authentication"))?;
+        let user_id = extract_authed_user_id(request.metadata(), &self.context).await?;
         let now_unix = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
@@ -872,9 +867,7 @@ impl MessagingService for MessagingGrpcService {
         request: Request<proto::EditMessageRequest>,
     ) -> Result<Response<proto::EditMessageResponse>, Status> {
         // Extract authenticated sender_id from x-user-id header or Bearer token (+ blocklist check)
-        let sender_id = extract_authed_user_id(request.metadata(), &self.context)
-            .await
-            .ok_or_else(|| Status::unauthenticated("Missing or invalid authentication"))?;
+        let sender_id = extract_authed_user_id(request.metadata(), &self.context).await?;
 
         let _req = request.into_inner();
 
@@ -918,9 +911,8 @@ impl MessagingService for MessagingGrpcService {
         &self,
         request: Request<proto::GetPendingMessagesRequest>,
     ) -> Result<Response<proto::GetPendingMessagesResponse>, Status> {
-        let (user_uuid, device_id) = extract_authed_identity(request.metadata(), &self.context)
-            .await
-            .ok_or_else(|| Status::unauthenticated("Missing or invalid authentication"))?;
+        let (user_uuid, device_id) =
+            extract_authed_identity(request.metadata(), &self.context).await?;
         let user_id = user_uuid.to_string();
 
         let req = request.into_inner();
@@ -1099,9 +1091,7 @@ impl MessagingService for MessagingGrpcService {
         &self,
         request: Request<proto::RequestKeySyncRequest>,
     ) -> Result<Response<proto::RequestKeySyncResponse>, Status> {
-        let sender_id = extract_authed_user_id(request.metadata(), &self.context)
-            .await
-            .ok_or_else(|| Status::unauthenticated("Missing or invalid authentication"))?;
+        let sender_id = extract_authed_user_id(request.metadata(), &self.context).await?;
 
         let recipient_user_id = request.into_inner().recipient_user_id;
         if recipient_user_id.is_empty() {
@@ -1182,25 +1172,47 @@ pub(crate) fn blocklist_refusal(
     }
 }
 
+/// Why a caller has no identity. The two are told apart because the client acts on the code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AuthRefusal {
+    /// No token, or one that is worth nothing.
+    Invalid,
+    /// The blocklist could not be read, so nothing is known about the token.
+    Unchecked,
+}
+
+impl From<AuthRefusal> for Status {
+    /// `UNAUTHENTICATED` on an outage fails the message for good and starts a sign-in
+    /// (construct-core `rules/src/send_failure.rs`). `CANCELLED` queues it, for the reason in
+    /// [`dispatch_status`] (vault todo 390).
+    fn from(refusal: AuthRefusal) -> Self {
+        match refusal {
+            AuthRefusal::Invalid => Status::unauthenticated("Missing or invalid authentication"),
+            AuthRefusal::Unchecked => Status::cancelled("cannot verify token"),
+        }
+    }
+}
+
 /// Extract the authenticated user UUID from gRPC request metadata.
 ///
 /// Requires a cryptographically verified Bearer access token (PASETO).
 /// Optional `x-user-id` must match `claims.sub` when present (spoof guard).
 /// Always checks the Redis revocation blocklist (fail-closed on Redis error).
 ///
-/// Returns `(user_id, device_id_from_claims)` or `None` when auth is missing,
-/// invalid, revoked, or Redis is down. `device_id` selects the per-device mailbox.
+/// Returns `(user_id, device_id_from_claims)`; `device_id` selects the per-device mailbox.
+/// Refuses with `Invalid` when auth is missing, invalid or revoked, and with `Unchecked` when
+/// Redis did not answer. Neither lets the caller in.
 ///
 /// **Not trusted:** client-supplied `x-user-id` alone (Caddy does not inject
 /// or strip this header — treating it as identity was an auth bypass).
 pub(crate) async fn extract_authed_identity(
     metadata: &tonic::metadata::MetadataMap,
     context: &MessagingServiceContext,
-) -> Option<(uuid::Uuid, Option<String>)> {
+) -> Result<(uuid::Uuid, Option<String>), AuthRefusal> {
     let claims =
         construct_server_shared::auth_utils::verify_access_token(&context.auth_manager, metadata)
-            .ok()?;
-    let user_id = uuid::Uuid::parse_str(&claims.sub).ok()?;
+            .map_err(|_| AuthRefusal::Invalid)?;
+    let user_id = uuid::Uuid::parse_str(&claims.sub).map_err(|_| AuthRefusal::Invalid)?;
 
     // Fail-closed: reject if Redis is unavailable, the JTI is blocklisted, or the device was
     // revoked (covers all outstanding tokens for that device_id).
@@ -1216,29 +1228,46 @@ pub(crate) async fn extract_authed_identity(
             .map_err(|e| e.to_string());
 
     match blocklist_refusal(standing) {
-        None => Some((user_id, claims.device_id.clone())),
+        None => Ok((user_id, claims.device_id.clone())),
         Some(BlocklistRefusal::TokenInvalidated) => {
             tracing::warn!("Rejected revoked access token in gRPC auth");
-            None
+            Err(AuthRefusal::Invalid)
         }
         Some(BlocklistRefusal::DeviceRevoked) => {
             tracing::warn!(
                 device_hash = %construct_config::log_id(claims.device_id.as_deref().unwrap_or("")),
                 "Rejected access token for revoked device",
             );
-            None
+            Err(AuthRefusal::Invalid)
         }
         Some(BlocklistRefusal::Unavailable(error)) => {
-            tracing::warn!(error = %error, "Blocklist check failed — rejecting token");
-            None
+            construct_metrics::AUTH_FAILURES_TOTAL
+                .with_label_values(&["revocation_unavailable"])
+                .inc();
+            tracing::warn!(error = %error, "Blocklist check failed — the caller is told to retry");
+            Err(AuthRefusal::Unchecked)
         }
+    }
+}
+
+/// [`extract_authed_identity`] for a call that decides itself what a caller without a token may
+/// do. An outage is not such a caller: taken for one, it opened `MessageStream`s bound to no
+/// account, which get heartbeats and no messages for as long as they live.
+async fn authed_identity_if_any(
+    metadata: &tonic::metadata::MetadataMap,
+    context: &MessagingServiceContext,
+) -> Result<Option<(uuid::Uuid, Option<String>)>, AuthRefusal> {
+    match extract_authed_identity(metadata, context).await {
+        Ok(identity) => Ok(Some(identity)),
+        Err(AuthRefusal::Invalid) => Ok(None),
+        Err(refusal @ AuthRefusal::Unchecked) => Err(refusal),
     }
 }
 
 async fn extract_authed_user_id(
     metadata: &tonic::metadata::MetadataMap,
     context: &MessagingServiceContext,
-) -> Option<uuid::Uuid> {
+) -> Result<uuid::Uuid, AuthRefusal> {
     extract_authed_identity(metadata, context)
         .await
         .map(|(uid, _)| uid)

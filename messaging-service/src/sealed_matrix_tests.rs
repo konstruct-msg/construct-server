@@ -1328,7 +1328,7 @@ async fn del(conn: &mut redis::aio::ConnectionManager, keys: &[String]) {
 #[tokio::test]
 #[serial]
 async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
-    use crate::grpc::extract_authed_identity;
+    use crate::grpc::{AuthRefusal, extract_authed_identity};
     let proxy = CuttableRedis::start().await;
     // The fault goes on the connection the blocklist is read through, not the mailbox's: the two
     // reads are one `MGET` on `redis_conn` since the auth path left the queue mutex.
@@ -1351,11 +1351,11 @@ async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
 
     assert_eq!(
         extract_authed_identity(&bearer(&plain), &h.ctx).await,
-        Some((user, None))
+        Ok((user, None))
     );
     assert_eq!(
         extract_authed_identity(&bearer(&with_device), &h.ctx).await,
-        Some((user, Some(device.clone())))
+        Ok((user, Some(device.clone())))
     );
     h.ctx
         .queue
@@ -1366,14 +1366,14 @@ async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
         .expect("revoke");
     assert_eq!(
         extract_authed_identity(&bearer(&with_device), &h.ctx).await,
-        None,
+        Err(AuthRefusal::Invalid),
         "a removed device's token is refused"
     );
 
     proxy.cut();
     assert_eq!(
         extract_authed_identity(&bearer(&plain), &h.ctx).await,
-        None,
+        Err(AuthRefusal::Unchecked),
         "with the blocklist unreadable a token is not trusted"
     );
 }
@@ -3533,7 +3533,7 @@ async fn d4_a_device_list_the_caller_read_is_not_asked_for_again() {
 #[tokio::test]
 #[serial]
 async fn a2_auth_fails_closed_when_only_the_device_revocation_cannot_be_read() {
-    use crate::grpc::extract_authed_identity;
+    use crate::grpc::{AuthRefusal, extract_authed_identity};
     let proxy = FaultyRedis::start(&redis_url()).await;
     // Same wiring as `a1`: `FaultyRedis` refuses any command naming the armed fragment, so the
     // device marker's read fails while the mailbox and the token's own key stay readable.
@@ -3555,18 +3555,18 @@ async fn a2_auth_fails_closed_when_only_the_device_revocation_cannot_be_read() {
         .expect("device token");
     assert_eq!(
         extract_authed_identity(&bearer(&with_device), &h.ctx).await,
-        Some((user, Some(device.clone()))),
+        Ok((user, Some(device.clone()))),
         "accepted before the fault, so the refusal below is the fault's"
     );
 
     proxy.fail_commands_naming("revoked_device:");
     assert_eq!(
         extract_authed_identity(&bearer(&with_device), &h.ctx).await,
-        None
+        Err(AuthRefusal::Unchecked)
     );
     assert_eq!(
         extract_authed_identity(&bearer(&plain), &h.ctx).await,
-        Some((user, None))
+        Ok((user, None))
     );
 }
 
@@ -3603,7 +3603,7 @@ async fn a3_auth_does_not_wait_on_the_mailbox_mutex() {
     .expect("the blocklist read must not wait for the mailbox mutex");
     drop(held);
 
-    assert_eq!(answer, Some((user, Some(device))));
+    assert_eq!(answer, Ok((user, Some(device))));
 }
 
 /// The dedup reads fail while the mailbox works: the message is written and both fail-opens are
