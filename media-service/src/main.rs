@@ -68,9 +68,6 @@ fn require_authed_user(
     construct_server_shared::auth_utils::extract_authed_caller(auth, metadata).map(|c| c.user_id)
 }
 
-// Constants for chunk sizes
-const CHUNK_SIZE: usize = 4 * 1024 * 1024; // 4MB chunks (capped further by tonic max_decoding)
-
 #[tonic::async_trait]
 impl MediaService for MediaGrpcService {
     // =========================================================================
@@ -341,7 +338,7 @@ impl MediaService for MediaGrpcService {
             return Err(Status::not_found("Media file not found on disk"));
         }
 
-        let mut download_stream = core::DownloadStream::new(&file_path, CHUNK_SIZE)
+        let mut download_stream = core::DownloadStream::new(&file_path, core::DOWNLOAD_CHUNK_SIZE)
             .await
             .map_err(|e| Status::internal(format!("Failed to open file: {}", e)))?;
 
