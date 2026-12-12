@@ -239,6 +239,41 @@ pub(crate) fn select_target_devices(
     }
 }
 
+/// The last order position this process handed out; see [`stamp_order_position`].
+static LAST_ORDER_POSITION: std::sync::Mutex<Option<construct_message::OrderPosition>> =
+    std::sync::Mutex::new(None);
+
+/// The next order position: the server clock now, never at or before the one handed out last.
+///
+/// Per process. Production runs one messaging instance (ops/docker-compose.prod.yml), so this is
+/// one order for everything the server accepts. A second instance would need a shared clock: two
+/// instances can hand out the same millisecond, and clients then break the tie by message id, as
+/// they do for any equal key.
+pub(crate) fn stamp_order_position() -> construct_message::OrderPosition {
+    let mut last = LAST_ORDER_POSITION
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let position =
+        construct_message::OrderPosition::next_after(*last, chrono::Utc::now().timestamp_millis());
+    *last = Some(position);
+    position
+}
+
+/// The position a dispatch is answered with, from what the dedup marker says about an earlier one:
+/// the stored position for a retry, so the sender keeps the place the first send was given; `None`
+/// when nothing was committed and this dispatch takes a new one. A marker written before markers
+/// held positions has none to give: the retry gets a new one, as every retry did before.
+pub(crate) fn position_for_retry(
+    dispatched: construct_queue::Dispatched,
+) -> Option<construct_message::OrderPosition> {
+    match dispatched {
+        construct_queue::Dispatched::No => None,
+        construct_queue::Dispatched::Yes(stored) => {
+            Some(stored.unwrap_or_else(stamp_order_position))
+        }
+    }
+}
+
 /// Dispatch a pre-built MessageEnvelope to the recipient's Redis offline stream.
 ///
 /// Used by the gRPC path where the envelope is constructed without going
@@ -246,12 +281,17 @@ pub(crate) fn select_target_devices(
 ///
 /// `targets` says whether the caller already read the recipient's active devices for its own
 /// answer; see [`DeviceTargets`].
+///
+/// Returns the message's order position: stamped here once, written into every mailbox copy, and
+/// the one value the sender's acknowledgement carries. A retry of a committed delivery gets the
+/// position the first dispatch was given; a message dropped because its sender is blocked gets one
+/// too, so the sender's answer does not tell it apart from a delivery.
 pub async fn dispatch_envelope(
     app_context: &MessagingServiceContext,
-    envelope: MessageEnvelope,
+    mut envelope: MessageEnvelope,
     notification_context: Option<Arc<NotificationServiceContext>>,
     targets: DeviceTargets,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<construct_message::OrderPosition> {
     let t_start = std::time::Instant::now();
     let redactor = &app_context.config.logging.redactor;
     let message_id = &envelope.message_id;
@@ -277,24 +317,28 @@ pub async fn dispatch_envelope(
     // into an idempotent success (ACK without a stream entry).
     if is_user_message {
         let mut conn = app_context.redis_conn.clone();
-        match construct_queue::is_message_duplicate(&mut conn, &dedup_key).await {
-            Ok(true) => {
-                tracing::debug!(
-                    message_id = %message_id,
-                    "Duplicate message_id — skipping (idempotent retry)",
-                );
-                construct_metrics::MSG_DEDUP_HIT_TOTAL
-                    .with_label_values(&["dispatch"])
-                    .inc();
-                return Ok(());
+        match construct_queue::dispatched_position(&mut conn, &dedup_key).await {
+            Ok(dispatched) => {
+                if let Some(position) = position_for_retry(dispatched) {
+                    tracing::debug!(
+                        message_id = %message_id,
+                        "Duplicate message_id — skipping (idempotent retry)",
+                    );
+                    construct_metrics::MSG_DEDUP_HIT_TOTAL
+                        .with_label_values(&["dispatch"])
+                        .inc();
+                    return Ok(position);
+                }
             }
-            Ok(false) => {}
             Err(e) => {
                 tracing::warn!(error = %e, "Failed to check dedup key — proceeding anyway");
                 record_abuse_fail_open("dispatch_dedup");
             }
         }
     }
+
+    let position = stamp_order_position();
+    envelope.order_position = Some(position);
 
     // Block check is Postgres — do not hold the Redis queue Mutex across it.
     if is_user_message
@@ -309,7 +353,7 @@ pub async fn dispatch_envelope(
                     recipient_hash = %redactor.id(recipient_id),
                     "Message silently dropped — sender is blocked by recipient"
                 );
-                return Ok(());
+                return Ok(position);
             }
             Ok(false) => {}
             Err(e) => {
@@ -348,7 +392,7 @@ pub async fn dispatch_envelope(
         // SETEX failure here can double-deliver on retry — better than
         // ACK-without-write. Log and proceed: the mailbox is the source of
         // truth.
-        if let Err(e) = queue.mark_message_dispatched(&dedup_key).await {
+        if let Err(e) = queue.mark_message_dispatched(&dedup_key, position).await {
             tracing::warn!(
                 error = %e,
                 "Failed to mark message dispatched after mailbox write — retry may duplicate",
@@ -427,7 +471,7 @@ pub async fn dispatch_envelope(
         }
     }
 
-    Ok(())
+    Ok(position)
 }
 
 /// Whether a message's push may show a banner. An envelope from an account to itself is a copy

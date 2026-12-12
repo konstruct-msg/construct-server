@@ -391,6 +391,7 @@ mod tests {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device: None,
+            order_position: None,
         }
     }
 
@@ -416,6 +417,7 @@ mod tests {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device: None,
+            order_position: None,
         }
     }
 
@@ -441,6 +443,7 @@ mod tests {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device: None,
+            order_position: None,
         }
     }
 

@@ -573,9 +573,14 @@ impl<'a> DeliveryManager<'a> {
     pub(crate) async fn mark_message_dispatched(
         &mut self,
         key: &crate::MessageDedupKey,
+        position: construct_message::OrderPosition,
     ) -> Result<()> {
         self.client
-            .set_ex(key.as_str(), "1", crate::MESSAGE_DEDUP_TTL_SECS)
+            .set_ex(
+                key.as_str(),
+                position.to_marker(),
+                crate::MESSAGE_DEDUP_TTL_SECS,
+            )
             .await
             .context("Failed to mark message as dispatched")?;
         Ok(())

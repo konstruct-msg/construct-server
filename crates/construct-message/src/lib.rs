@@ -7,4 +7,4 @@
 pub mod types;
 
 // Re-export commonly used types
-pub use types::{MessageEnvelope, MessageType};
+pub use types::{MessageEnvelope, MessageType, OrderPosition};

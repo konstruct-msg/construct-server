@@ -463,6 +463,7 @@ async fn receive_message(
         max_queue_len: None,
         proto_content_type: None,
         recipient_device: None,
+        order_position: None,
     };
 
     match crate::core::dispatch_envelope(
@@ -473,7 +474,9 @@ async fn receive_message(
     )
     .await
     {
-        Ok(()) => {
+        // The position goes to the recipient in `server_metadata`; the origin server's answer does
+        // not carry one.
+        Ok(_position) => {
             info!(origin = %req.origin_server, "Inbound federated message delivered locally");
             tracing::debug!(from = %req.from, to = %req.to, "inbound federated message: addresses");
             Ok((

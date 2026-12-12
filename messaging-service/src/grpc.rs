@@ -500,27 +500,30 @@ impl MessagingService for MessagingGrpcService {
         // so without this check every retry inflates the hourly rate counter.
         {
             let mut conn = self.context.redis_conn.clone();
-            match construct_queue::is_message_duplicate(&mut conn, &dedup_key).await {
-                Ok(true) => {
-                    tracing::debug!(
-                        message_id = %message_id,
-                        "send_message: duplicate retry — returning cached success"
-                    );
-                    construct_metrics::MSG_DEDUP_HIT_TOTAL
-                        .with_label_values(&["unary"])
-                        .inc();
-                    return Ok(Response::new(proto::SendMessageResponse {
-                        message_id,
-                        message_number: 0,
-                        server_timestamp: chrono::Utc::now().timestamp_millis(),
-                        success: true,
-                        error: None,
-                        attempt_id: attempt_id.clone(),
-                        intake_verdict: proto::IntakeVerdict::Unspecified as i32,
-                        recipient_active_devices: Vec::new(),
-                    }));
+            match construct_queue::dispatched_position(&mut conn, &dedup_key).await {
+                Ok(dispatched) => {
+                    // First time: proceed to the rate check. A retry is answered with the
+                    // position the first send was given, so the sender keeps its place.
+                    if let Some(position) = core::position_for_retry(dispatched) {
+                        tracing::debug!(
+                            message_id = %message_id,
+                            "send_message: duplicate retry — returning cached success"
+                        );
+                        construct_metrics::MSG_DEDUP_HIT_TOTAL
+                            .with_label_values(&["unary"])
+                            .inc();
+                        return Ok(Response::new(proto::SendMessageResponse {
+                            message_id,
+                            message_number: 0,
+                            server_timestamp: position.server_ms,
+                            success: true,
+                            error: None,
+                            attempt_id: attempt_id.clone(),
+                            intake_verdict: proto::IntakeVerdict::Unspecified as i32,
+                            recipient_active_devices: Vec::new(),
+                        }));
+                    }
                 }
-                Ok(false) => {} // first time — proceed to rate check
                 Err(_) => {
                     // Fail-open: Redis unavailable — proceed (may double-count rate).
                     construct_metrics::record_abuse_fail_open("send_dedup");
@@ -711,7 +714,7 @@ impl MessagingService for MessagingGrpcService {
         // Do not set max_queue_len from sender trust. Redis MAXLEN trims the
         // recipient's whole inbox; new-account volume is hourly_limit_*.
 
-        core::dispatch_envelope(
+        let position = core::dispatch_envelope(
             &self.context,
             msg_envelope,
             self.context.notification_context.clone(),
@@ -732,7 +735,7 @@ impl MessagingService for MessagingGrpcService {
         Ok(Response::new(proto::SendMessageResponse {
             message_id,
             message_number: 0,
-            server_timestamp: chrono::Utc::now().timestamp_millis(),
+            server_timestamp: position.server_ms,
             success: true,
             error: None,
             attempt_id,

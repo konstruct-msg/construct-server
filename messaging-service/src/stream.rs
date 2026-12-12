@@ -259,11 +259,11 @@ pub(crate) async fn handle_stream_request(
                 )
                 .await
                 {
-                    Ok(()) => {
+                    Ok(position) => {
                         let ack = proto::MessageAck {
                             message_id,
                             message_number: 0,
-                            server_timestamp: chrono::Utc::now().timestamp_millis(),
+                            server_timestamp: position.server_ms,
                             delivery_count: 1,
                         };
 

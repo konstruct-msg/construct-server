@@ -60,18 +60,43 @@ impl MessageDedupKey {
     }
 }
 
-/// Whether this scoped delivery has a committed marker, without taking the mailbox mutex.
+/// What a committed dedup marker says about an earlier dispatch of the same scoped delivery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dispatched {
+    /// No marker: this delivery has not been committed.
+    No,
+    /// A marker. The order position the first dispatch was given, so a retry is answered with the
+    /// same place; `None` for a marker written before markers held positions (expires with
+    /// `MESSAGE_DEDUP_TTL_SECS`).
+    Yes(Option<construct_message::OrderPosition>),
+}
+
+/// Whether this scoped delivery has a committed marker, and the position it was given, without
+/// taking the mailbox mutex.
 ///
 /// This is only a retry fast path: callers still mark the delivery after successful mailbox
 /// writes. A Redis error is returned so each ingress can retain its existing fail-open policy.
-pub async fn is_message_duplicate(
+///
+/// Any key at the marker's name is a committed delivery, whatever its type, as it was when this
+/// read was an `EXISTS`: a plain `GET` would fail on a key of another type, and the caller's
+/// fail-open would write a second copy. One script, so it stays one round trip.
+pub async fn dispatched_position(
     conn: &mut redis::aio::ConnectionManager,
     key: &MessageDedupKey,
-) -> anyhow::Result<bool> {
-    Ok(redis::cmd("EXISTS")
-        .arg(key.as_str())
-        .query_async(conn)
-        .await?)
+) -> anyhow::Result<Dispatched> {
+    let script = redis::Script::new(
+        r#"
+local kind = redis.call('TYPE', KEYS[1])['ok']
+if kind == 'none' then return false end
+if kind == 'string' then return redis.call('GET', KEYS[1]) end
+return ''
+"#,
+    );
+    let marker: Option<String> = script.key(key.as_str()).invoke_async(conn).await?;
+    Ok(match marker {
+        None => Dispatched::No,
+        Some(marker) => Dispatched::Yes(construct_message::OrderPosition::from_marker(&marker)),
+    })
 }
 
 #[cfg(test)]

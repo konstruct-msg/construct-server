@@ -27,6 +27,24 @@ impl std::fmt::Display for TokenRejected {
 
 impl std::error::Error for TokenRejected {}
 
+/// The order position a delivered copy carries, so the recipient sorts the message where the
+/// sender's acknowledgement put it. `None` for an entry stored before positions existed: the client
+/// then uses its own fallback key.
+///
+/// Only the position: `delivery_attempts` and `processing_server_id` stay unset, as they always
+/// were — nothing reads them, and the server's identity is not the client's business.
+pub(crate) fn server_metadata(
+    position: Option<construct_message::OrderPosition>,
+) -> Option<construct_server_shared::shared::proto::core::v1::ServerMetadata> {
+    position.map(
+        |position| construct_server_shared::shared::proto::core::v1::ServerMetadata {
+            message_number: 0,
+            server_timestamp: position.server_ms,
+            ..Default::default()
+        },
+    )
+}
+
 /// Convert MessageEnvelope to proto Envelope
 pub(crate) fn convert_envelope_to_proto(
     envelope: construct_server_shared::message::types::MessageEnvelope,
@@ -56,7 +74,7 @@ pub(crate) fn convert_envelope_to_proto(
             priority: core::MessagePriority::Normal.into(),
             encrypted_payload: vec![],
             conversation_id: String::new(),
-            server_metadata: None,
+            server_metadata: server_metadata(envelope.order_position),
             client_metadata: None,
             forwarding_path: vec![],
             ephemeral_seconds: None,
@@ -124,7 +142,7 @@ pub(crate) fn convert_envelope_to_proto(
         // conversation_id is intentionally empty: it is server-visible metadata
         // and must not carry E2E semantics. See envelope.proto for details.
         conversation_id: String::new(),
-        server_metadata: None,
+        server_metadata: server_metadata(envelope.order_position),
         client_metadata: None,
         forwarding_path: vec![],
         ephemeral_seconds: None,
@@ -218,10 +236,13 @@ pub(crate) async fn dispatch_sealed_sender(
             .await
             .map_err(|e| anyhow::anyhow!("Sealed sender federation failed to {}: {}", target, e))?;
 
+        // The recipient's server places the message for its recipient; this position orders it
+        // only among the sender's own sends here.
+        let position = core::stamp_order_position();
         return Ok(proto::SendMessageResponse {
             message_id,
             message_number: 0,
-            server_timestamp: chrono::Utc::now().timestamp_millis(),
+            server_timestamp: position.server_ms,
             success: true,
             error: None,
             attempt_id: None,
@@ -402,10 +423,12 @@ pub(crate) async fn dispatch_sealed_sender(
     if no_account_for_key {
         // Paid for, and answered as an account with no device named would be: accepted, the
         // verdict the check above gave, no devices. Dropped: there is no mailbox to write to.
+        // A position like a delivery's, from the same counter.
+        let position = core::stamp_order_position();
         return Ok(proto::SendMessageResponse {
             message_id,
             message_number: 0,
-            server_timestamp: chrono::Utc::now().timestamp_millis(),
+            server_timestamp: position.server_ms,
             success: true,
             error: None,
             attempt_id: None,
@@ -465,10 +488,13 @@ pub(crate) async fn dispatch_sealed_sender(
                     status = ?status,
                     "sealed sender: delivery_tag replay — dropping silently"
                 );
+                // A fresh position, not the first send's: the first one's would be older than any
+                // position a delivery is answered with now, and tell the replay apart.
+                let position = core::stamp_order_position();
                 return Ok(proto::SendMessageResponse {
                     message_id: uuid::Uuid::new_v4().to_string(),
                     message_number: 0,
-                    server_timestamp: chrono::Utc::now().timestamp_millis(),
+                    server_timestamp: position.server_ms,
                     success: true,
                     error: None,
                     attempt_id: None,
@@ -499,32 +525,35 @@ pub(crate) async fn dispatch_sealed_sender(
         sealed.sealed_inner,
     );
 
-    if let Err(e) = core::dispatch_envelope(
+    let dispatched = core::dispatch_envelope(
         context,
         msg_envelope,
         context.notification_context.clone(),
         dispatch_targets,
     )
-    .await
-    {
-        if !sealed_inner.delivery_tag.is_empty() {
-            let mut conn = context.redis_conn.clone();
-            if let Err(unmark_err) =
-                unmark_delivery_tag(&mut conn, &sealed_inner.delivery_tag).await
-            {
-                tracing::error!(
+    .await;
+    let position = match dispatched {
+        Ok(position) => position,
+        Err(e) => {
+            if !sealed_inner.delivery_tag.is_empty() {
+                let mut conn = context.redis_conn.clone();
+                if let Err(unmark_err) =
+                    unmark_delivery_tag(&mut conn, &sealed_inner.delivery_tag).await
+                {
+                    tracing::error!(
                     error = %unmark_err,
                     "delivery_tag unmark after dispatch failure failed — retry may no-op"
-                );
+                    );
+                }
             }
+            return Err(e);
         }
-        return Err(e);
-    }
+    };
 
     Ok(proto::SendMessageResponse {
         message_id,
         message_number: 0,
-        server_timestamp: chrono::Utc::now().timestamp_millis(),
+        server_timestamp: position.server_ms,
         success: true,
         error: None,
         attempt_id: None,
@@ -642,5 +671,88 @@ mod tests {
         for result in ALL_RESULTS {
             assert_ne!(token_gate_action(P::Off, result), TokenGateAction::Reject);
         }
+    }
+}
+
+#[cfg(test)]
+mod order_position_tests {
+    use super::convert_envelope_to_proto;
+    use crate::core::position_for_retry;
+    use construct_message::{MessageEnvelope, OrderPosition};
+    use construct_queue::Dispatched;
+
+    const POSITION: OrderPosition = OrderPosition {
+        server_ms: 1_797_076_502_546,
+    };
+
+    fn identified() -> MessageEnvelope {
+        MessageEnvelope::new_direct_message(
+            "m".into(),
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+            vec![0; 32],
+            0,
+            b"c".to_vec(),
+            String::new(),
+        )
+    }
+
+    fn sealed() -> MessageEnvelope {
+        MessageEnvelope::from_sealed_sender(
+            "m".into(),
+            uuid::Uuid::new_v4().to_string(),
+            None,
+            b"inner".to_vec(),
+        )
+    }
+
+    /// Both delivered forms carry the stored position in `server_metadata`, the field every client
+    /// reads first for its order key. Mutation: `server_metadata: None` in either builder.
+    #[test]
+    fn a_delivered_copy_carries_the_position_it_was_stored_with() {
+        for mut envelope in [identified(), sealed()] {
+            let sealed = envelope.is_sealed_sender;
+            envelope.order_position = Some(POSITION);
+            let metadata = convert_envelope_to_proto(envelope)
+                .unwrap()
+                .server_metadata
+                .unwrap_or_else(|| panic!("sealed={sealed}: no server_metadata"));
+            assert_eq!(
+                metadata.server_timestamp, POSITION.server_ms,
+                "sealed={sealed}"
+            );
+            assert_eq!(
+                metadata.message_number, 0,
+                "sealed={sealed}: no count of other messages"
+            );
+            assert_eq!(metadata.delivery_attempts, 0);
+            assert_eq!(metadata.processing_server_id, None);
+        }
+    }
+
+    /// An entry stored before positions existed is delivered without metadata, so the client
+    /// falls back to its own key instead of sorting the message to the epoch.
+    #[test]
+    fn an_entry_without_a_position_is_delivered_without_metadata() {
+        for envelope in [identified(), sealed()] {
+            assert_eq!(
+                convert_envelope_to_proto(envelope).unwrap().server_metadata,
+                None
+            );
+        }
+    }
+
+    /// A retry of a committed send is answered with the first send's position, a first send with
+    /// none (it takes its own), and a retry whose marker predates positions with a new one.
+    /// Mutation: answer `Dispatched::Yes(Some(_))` with a fresh stamp.
+    #[test]
+    fn a_retry_is_answered_with_the_first_sends_position() {
+        assert_eq!(position_for_retry(Dispatched::No), None);
+        assert_eq!(
+            position_for_retry(Dispatched::Yes(Some(POSITION))),
+            Some(POSITION)
+        );
+        let fresh = position_for_retry(Dispatched::Yes(None)).expect("a retry is answered");
+        assert!(fresh > POSITION, "a new position comes from the clock now");
     }
 }

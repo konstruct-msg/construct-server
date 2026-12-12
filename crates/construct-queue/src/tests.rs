@@ -1320,8 +1320,10 @@ async fn push_outstanding_marks_once_until_cleared() {
     queue.clear_push_outstanding(&device).await.unwrap();
 }
 
-/// A lock-free dedup read remains EXISTS, not GET: any stored value marks a retry, and reads
-/// neither create a marker for a new message nor refresh one. Mutation: return false, or use GET.
+/// A lock-free dedup read keeps EXISTS semantics: any key at the marker's name, of any type,
+/// marks a retry; only a position marker names the place the first send was given; and reads
+/// neither create a marker for a new message nor refresh one. Mutations: answer `No` for a key of
+/// another type (a plain GET fails on it); drop the position parse.
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn dedup_read_without_the_queue_preserves_exists_semantics() {
@@ -1338,14 +1340,25 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    assert!(!is_message_duplicate(&mut conn, &key).await.unwrap());
-    assert!(!queue.is_message_duplicate(&key).await.unwrap());
+    assert_eq!(
+        dispatched_position(&mut conn, &key).await.unwrap(),
+        Dispatched::No
+    );
+    assert_eq!(
+        queue.dispatched_position(&key).await.unwrap(),
+        Dispatched::No
+    );
 
-    for (command, args) in [
-        ("SET", vec![""]),
-        ("SET", vec!["1"]),
-        ("HSET", vec!["field", "value"]),
-        ("LPUSH", vec!["value"]),
+    let position = construct_message::OrderPosition {
+        server_ms: 1_800_000_000_000,
+    };
+    let marker = position.to_marker();
+    for (command, args, expected) in [
+        ("SET", vec![""], None),
+        ("SET", vec!["1"], None),
+        ("SET", vec![marker.as_str()], Some(position)),
+        ("HSET", vec!["field", "value"], None),
+        ("LPUSH", vec!["value"], None),
     ] {
         let _: () = redis::cmd("DEL")
             .arg(key.as_str())
@@ -1354,7 +1367,7 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
             .unwrap();
         let _: redis::Value = redis::cmd(command)
             .arg(key.as_str())
-            .arg(args)
+            .arg(&args)
             .query_async(&mut conn)
             .await
             .unwrap();
@@ -1364,11 +1377,17 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
             .query_async(&mut conn)
             .await
             .unwrap();
-        assert!(
-            is_message_duplicate(&mut conn, &key).await.unwrap(),
-            "{command}"
+        // Every type is a committed delivery; only a position marker names its place.
+        assert_eq!(
+            dispatched_position(&mut conn, &key).await.unwrap(),
+            Dispatched::Yes(expected),
+            "{command} {args:?}"
         );
-        assert!(queue.is_message_duplicate(&key).await.unwrap(), "{command}");
+        assert_eq!(
+            queue.dispatched_position(&key).await.unwrap(),
+            Dispatched::Yes(expected),
+            "{command} {args:?}"
+        );
         let ttl: i64 = redis::cmd("TTL")
             .arg(key.as_str())
             .query_async(&mut conn)
@@ -1381,7 +1400,10 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    assert!(!is_message_duplicate(&mut conn, &key).await.unwrap());
+    assert_eq!(
+        dispatched_position(&mut conn, &key).await.unwrap(),
+        Dispatched::No
+    );
 }
 
 /// A dispatched delivery's marker outlives the mailbox copy it stands for: the age sweep
@@ -1400,7 +1422,10 @@ async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
         Some("device"),
         "message",
     );
-    queue.mark_message_dispatched(&key).await.unwrap();
+    let position = construct_message::OrderPosition {
+        server_ms: 1_800_000_000_000,
+    };
+    queue.mark_message_dispatched(&key, position).await.unwrap();
     let ttl: i64 = redis::cmd("TTL")
         .arg(key.as_str())
         .query_async(&mut conn)
