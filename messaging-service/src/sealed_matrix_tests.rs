@@ -3759,3 +3759,197 @@ async fn r2_a_rejection_by_every_environment_ends_the_token() {
         .execute(&*db)
         .await;
 }
+
+/// One message, one place: the acknowledgement, the stored mailbox copy and its delivered form
+/// carry the same order position, a retry of the send is answered with that position again, and
+/// the next message is placed after it. Before, the acknowledgement held the time of answering
+/// (a retry a later one), the copy held none, and the recipient sorted by the sender's clock in
+/// whole seconds (vault decisions/order-position-stamped-once-by-server.md). Mutations: answer
+/// with `Utc::now()` in `send_message`; drop `envelope.order_position = Some(position)` in
+/// `dispatch_envelope`; answer the dedup hit with a fresh stamp.
+#[tokio::test]
+#[serial]
+async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
+    use construct_server_shared::shared::proto::services::v1::{
+        SendMessageRequest, SendMessageResponse, messaging_service_server::MessagingService,
+    };
+    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
+        return;
+    };
+    let service = crate::grpc::MessagingGrpcService {
+        context: h.ctx.clone(),
+    };
+    let (sender, recipient) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    let device = hex::encode(&random_bytes32()[..16]);
+    let (token, _, _) = h
+        .ctx
+        .auth_manager
+        .create_token_for_device(&sender, Some(&device))
+        .expect("authenticated sender");
+    let mut conn = h.ctx.redis_conn.clone();
+    let stream_key = format!("delivery:offline:{recipient}");
+    let send = async |id: &str| -> SendMessageResponse {
+        let env = construct_message::MessageEnvelope::new_direct_message(
+            id.to_string(),
+            sender.to_string(),
+            recipient.to_string(),
+            vec![0; 32],
+            0,
+            b"ciphertext".to_vec(),
+            String::new(),
+        );
+        let mut req = tonic::Request::new(SendMessageRequest {
+            message: Some(crate::envelope::convert_envelope_to_proto(env).unwrap()),
+            ..Default::default()
+        });
+        req.metadata_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let response = service
+            .send_message(req)
+            .await
+            .expect("unary send")
+            .into_inner();
+        assert!(response.success, "{response:?}");
+        response
+    };
+    let position = |r: &SendMessageResponse| construct_message::OrderPosition {
+        server_ms: r.server_timestamp,
+    };
+
+    let (first_id, second_id) = (
+        uuid::Uuid::new_v4().to_string(),
+        uuid::Uuid::new_v4().to_string(),
+    );
+    // A burst first: the position runs ahead of the clock, so an answer that reads the clock
+    // instead of the stored position cannot match it by landing in the same millisecond.
+    for _ in 0..1_000 {
+        crate::core::stamp_order_position();
+    }
+    let first = send(&first_id).await;
+    let retry = send(&first_id).await;
+    assert_eq!(
+        position(&retry),
+        position(&first),
+        "a retry keeps the first send's place"
+    );
+    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
+
+    let stored: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(&stream_key)
+        .arg("-")
+        .arg("+")
+        .query_async(&mut conn)
+        .await
+        .expect("mailbox entries");
+    let payload: Vec<u8> = stored.ids[0].get("payload").expect("payload field");
+    let envelope: construct_message::MessageEnvelope =
+        rmp_serde::from_slice(&payload).expect("stored envelope");
+    assert_eq!(envelope.order_position, Some(position(&first)));
+    let metadata = crate::envelope::convert_envelope_to_proto(envelope)
+        .unwrap()
+        .server_metadata
+        .expect("the delivered copy carries the position");
+    assert_eq!(
+        (metadata.server_timestamp, metadata.message_number),
+        (first.server_timestamp, first.message_number)
+    );
+
+    let second = send(&second_id).await;
+    assert_eq!(
+        (first.message_number, second.message_number),
+        (0, 0),
+        "no count of what else the server accepted in that millisecond"
+    );
+    assert!(
+        position(&second) > position(&first),
+        "the next message is placed after: {:?} then {:?}",
+        position(&first),
+        position(&second)
+    );
+
+    let mut cleanup = vec![stream_key];
+    for id in [&first_id, &second_id] {
+        cleanup.push(
+            construct_queue::MessageDedupKey::new(
+                &sender.to_string(),
+                &recipient.to_string(),
+                None,
+                id,
+            )
+            .as_str()
+            .to_string(),
+        );
+    }
+    cleanup.push(format!("trust:{sender}"));
+    cleanup.push(format!("rate:msg:{{{sender}}}:hour"));
+    let day = chrono::Utc::now().timestamp() / 86_400;
+    cleanup.push(format!("fanout:{sender}:{day}"));
+    cleanup.push(format!("fanout:{sender}:{day}:probe"));
+    del(&mut conn, &cleanup).await;
+}
+
+/// A sealed send's acknowledgement carries the position its mailbox copy was stored with. A
+/// replay of the same envelope gets a new position, never the first one's: the first one's is
+/// older than any a delivery is answered with now and would tell the replay apart. Mutation:
+/// answer the sealed send with `Utc::now()`.
+#[tokio::test]
+#[serial]
+async fn ord2_a_sealed_ack_carries_the_stored_position_and_a_replay_a_new_one() {
+    let Some(h) = build_harness(StealthTokenPolicy::Warn).await else {
+        return;
+    };
+    let recipient = uuid::Uuid::new_v4();
+    let tag = random_bytes32();
+    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
+    let mut conn = h.ctx.redis_conn.clone();
+    let stream_key = format!("delivery:offline:{recipient}");
+    let position =
+        |r: &construct_server_shared::shared::proto::services::v1::SendMessageResponse| {
+            construct_message::OrderPosition {
+                server_ms: r.server_timestamp,
+            }
+        };
+
+    // A burst first: the position runs ahead of the clock, so an answer that reads the clock
+    // instead of the stored position cannot match it by landing in the same millisecond.
+    for _ in 0..1_000 {
+        crate::core::stamp_order_position();
+    }
+    let first = dispatch_sealed_sender(&h.ctx, &sealed)
+        .await
+        .expect("delivers");
+    let replay = dispatch_sealed_sender(&h.ctx, &sealed)
+        .await
+        .expect("answered");
+    assert!(first.success && replay.success);
+
+    let stored: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(&stream_key)
+        .arg("-")
+        .arg("+")
+        .query_async(&mut conn)
+        .await
+        .expect("mailbox entries");
+    assert_eq!(stored.ids.len(), 1, "the replay writes nothing");
+    let payload: Vec<u8> = stored.ids[0].get("payload").expect("payload field");
+    let envelope: construct_message::MessageEnvelope =
+        rmp_serde::from_slice(&payload).expect("stored envelope");
+    assert_eq!(envelope.order_position, Some(position(&first)));
+    assert!(
+        position(&replay) > position(&first),
+        "a replay is answered like a delivery now: {:?} after {:?}",
+        position(&replay),
+        position(&first)
+    );
+
+    let tag_hex = hex::encode(Sha256::digest(tag));
+    del(
+        &mut conn,
+        &[
+            stream_key,
+            format!("sealed:exact:{tag_hex}"),
+            format!("sealed:seen:{tag_hex}"),
+        ],
+    )
+    .await;
+}

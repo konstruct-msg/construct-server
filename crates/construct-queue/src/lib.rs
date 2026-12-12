@@ -15,7 +15,7 @@ mod tokens;
 
 use cursor::StreamPosition;
 pub use cursor::{InvalidMailboxCursor, MailboxCursor};
-pub use dedup::{MessageDedupKey, is_message_duplicate};
+pub use dedup::{Dispatched, MessageDedupKey, dispatched_position};
 pub use delivery::{LiveStreams, MailboxUnavailable, MailboxWrites, live_channel, wakeup_channel};
 pub use gap::MailboxGap;
 pub use intake_generation::intake_generation_key;
@@ -603,14 +603,19 @@ impl MessageQueue {
         Ok(None)
     }
 
-    /// Returns true if this scoped delivery was already dispatched (duplicate retry).
-    pub async fn is_message_duplicate(&mut self, key: &MessageDedupKey) -> Result<bool> {
-        is_message_duplicate(self.client.connection_mut(), key).await
+    /// Whether this scoped delivery was already dispatched, and the position it was given.
+    pub async fn dispatched_position(&mut self, key: &MessageDedupKey) -> Result<Dispatched> {
+        dispatched_position(self.client.connection_mut(), key).await
     }
 
-    /// Mark a scoped delivery as dispatched (idempotency key, `MESSAGE_DEDUP_TTL_SECS`).
-    pub async fn mark_message_dispatched(&mut self, key: &MessageDedupKey) -> Result<()> {
-        self.delivery().mark_message_dispatched(key).await
+    /// Mark a scoped delivery as dispatched (idempotency key, `MESSAGE_DEDUP_TTL_SECS`), keeping
+    /// the order position it was given so a retry is answered with the same one.
+    pub async fn mark_message_dispatched(
+        &mut self,
+        key: &MessageDedupKey,
+        position: construct_message::OrderPosition,
+    ) -> Result<()> {
+        self.delivery().mark_message_dispatched(key, position).await
     }
 
     /// Clone the internal Redis ConnectionManager for rate-limiting / caching operations.
@@ -981,6 +986,7 @@ mod mailbox_merge_tests {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device: None,
+            order_position: None,
         }
     }
 

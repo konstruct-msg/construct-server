@@ -57,6 +57,7 @@ fn sealed(n: usize, device: Option<&str>, payload: usize) -> MessageEnvelope {
         max_queue_len: None,
         proto_content_type: None,
         recipient_device: device.map(str::to_owned),
+        order_position: None,
     }
 }
 

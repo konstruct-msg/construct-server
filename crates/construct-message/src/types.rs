@@ -333,6 +333,65 @@ pub struct MessageEnvelope {
     /// `sender_device`. It is delivery addressing, not end-to-end meaning.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub recipient_device: Option<String>,
+
+    // ===== Order =====
+    /// Where this server placed the message among everything it accepted, stamped once by
+    /// `dispatch_envelope` and delivered in every copy's `server_metadata`. The sender gets the
+    /// same position in its acknowledgement, so both sides sort the message to one place.
+    ///
+    /// `None` on entries written before this field existed (gone with the 7-day retention) and
+    /// on envelopes that have not been dispatched yet: a client then falls back to its own key,
+    /// as every client did before. construct-docs decisions/order-position-stamped-once-by-server.md.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_position: Option<OrderPosition>,
+}
+
+/// A message's place in the server's order: the server clock in milliseconds when it accepted the
+/// message, moved on by one past the last position when the clock has not advanced, so no two
+/// messages share one. Not the sender's clock and not a mailbox cursor: one value per accepted
+/// message, the same in the sender's acknowledgement and in each delivered copy
+/// (`server_timestamp` in both).
+///
+/// No tie-break counter: a count of messages accepted in the same millisecond would tell each
+/// recipient how much else the server was handling. The `message_number` beside
+/// `server_timestamp` stays 0, as it always was.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct OrderPosition {
+    /// Server clock in milliseconds since the epoch when the message was accepted, or one past the
+    /// last position handed out when that is later.
+    pub server_ms: i64,
+}
+
+impl OrderPosition {
+    /// Prefix of [`Self::to_marker`]: a marker written before positions existed holds a bare `1`,
+    /// which must not read as the position one millisecond after the epoch.
+    const MARKER_PREFIX: &'static str = "pos:";
+
+    /// The position after `last` when the clock reads `now_ms`: the clock, or one past `last` when
+    /// the clock stands still or stepped back, so two messages accepted one after the other never
+    /// swap places or share one. A burst of more than one message per millisecond runs ahead of
+    /// the clock by at most its own length and falls back once the clock passes it.
+    pub fn next_after(last: Option<OrderPosition>, now_ms: i64) -> OrderPosition {
+        match last {
+            Some(last) if now_ms <= last.server_ms => OrderPosition {
+                server_ms: last.server_ms + 1,
+            },
+            _ => OrderPosition { server_ms: now_ms },
+        }
+    }
+
+    /// The text form kept as a dedup marker's value: `pos:<server_ms>`.
+    pub fn to_marker(self) -> String {
+        format!("{}{}", Self::MARKER_PREFIX, self.server_ms)
+    }
+
+    /// Reads [`Self::to_marker`]'s form. `None` for anything else, including the bare `1` a marker
+    /// written before positions existed holds.
+    pub fn from_marker(marker: &str) -> Option<OrderPosition> {
+        Some(OrderPosition {
+            server_ms: marker.strip_prefix(Self::MARKER_PREFIX)?.parse().ok()?,
+        })
+    }
 }
 
 impl MessageEnvelope {
@@ -370,6 +429,7 @@ impl MessageEnvelope {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device: None,
+            order_position: None,
         }
     }
 
@@ -420,6 +480,7 @@ impl MessageEnvelope {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device,
+            order_position: None,
         }
     }
 
@@ -455,6 +516,7 @@ impl MessageEnvelope {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device: None,
+            order_position: None,
         }
     }
 
@@ -580,6 +642,7 @@ impl MessageEnvelope {
             max_queue_len: None,
             proto_content_type: None,
             recipient_device: None,
+            order_position: None,
         }
     }
 }
@@ -646,6 +709,7 @@ impl MessageEnvelope {
             max_queue_len: None,
             proto_content_type: Some(ctx.content_type),
             recipient_device: ctx.recipient_device.clone(),
+            order_position: None,
         }
     }
 }
@@ -1165,5 +1229,74 @@ mod tests {
             env.validate().is_err(),
             "FederatedMessage without origin_server must fail validation"
         );
+    }
+}
+
+#[cfg(test)]
+mod order_position_tests {
+    use super::*;
+
+    fn at(server_ms: i64) -> OrderPosition {
+        OrderPosition { server_ms }
+    }
+
+    /// The first position, and one after a clock that moved on, is the clock. Mutation: take
+    /// `last + 1` when the clock moved forward.
+    #[test]
+    fn a_clock_that_moved_on_is_the_position() {
+        assert_eq!(OrderPosition::next_after(None, 1_000), at(1_000));
+        assert_eq!(OrderPosition::next_after(Some(at(1_000)), 1_005), at(1_005));
+    }
+
+    /// Two messages accepted in one millisecond, or across a clock that stepped back, still take
+    /// strictly increasing positions. Mutation: `<` for `<=` in `next_after` (the same
+    /// millisecond repeats a position); `last.server_ms` without `+ 1`.
+    #[test]
+    fn a_clock_that_stood_still_or_stepped_back_never_repeats_or_goes_back() {
+        let first = at(1_000);
+        let same_ms = OrderPosition::next_after(Some(first), 1_000);
+        assert_eq!(same_ms, at(1_001));
+        let stepped_back = OrderPosition::next_after(Some(same_ms), 900);
+        assert_eq!(stepped_back, at(1_002));
+        assert!(first < same_ms && same_ms < stepped_back);
+    }
+
+    /// A retry's answer comes from the marker, so the marker must read back as the same position;
+    /// a marker from before positions (`1`) and anything malformed read as none. Mutation: drop
+    /// the prefix (the old `1` reads as a position).
+    #[test]
+    fn a_marker_reads_back_as_the_position_it_was_written_from() {
+        let position = at(1_797_076_502_546);
+        assert_eq!(position.to_marker(), "pos:1797076502546");
+        assert_eq!(
+            OrderPosition::from_marker(&position.to_marker()),
+            Some(position)
+        );
+        for legacy in ["1", "", "pos:", "pos:x", "1797076502546", "x:1"] {
+            assert_eq!(OrderPosition::from_marker(legacy), None, "{legacy:?}");
+        }
+    }
+
+    /// The position survives the mailbox's MessagePack, and an entry written before the field
+    /// existed still reads, with no position. Mutation: `#[serde(skip)]` on the field.
+    #[test]
+    fn the_position_round_trips_and_an_older_entry_reads_without_one() {
+        let mut envelope = MessageEnvelope::new_direct_message(
+            "m".into(),
+            "s".into(),
+            "r".into(),
+            vec![0; 32],
+            0,
+            b"c".to_vec(),
+            String::new(),
+        );
+        let older = rmp_serde::encode::to_vec_named(&envelope).unwrap();
+        let read: MessageEnvelope = rmp_serde::from_slice(&older).unwrap();
+        assert_eq!(read.order_position, None);
+
+        envelope.order_position = Some(at(1_000));
+        let bytes = rmp_serde::encode::to_vec_named(&envelope).unwrap();
+        let read: MessageEnvelope = rmp_serde::from_slice(&bytes).unwrap();
+        assert_eq!(read.order_position, Some(at(1_000)));
     }
 }
