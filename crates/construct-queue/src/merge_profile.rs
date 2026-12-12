@@ -20,6 +20,9 @@ const SIBLING: &str = "fedcba9876543210fedcba9876543210";
 
 /// The budgets were measured on arm64. hashbrown pads its control bytes by one SIMD group, whose
 /// width is the platform's: 8 bytes there, 16 on x86_64.
+///
+/// Bytes rose by 16 per envelope the merge holds when `MessageEnvelope` gained `order_position`
+/// (336 → 352 B, 2026-12-12); the allocation counts did not change.
 const TABLE_GROUP: usize = 16;
 
 type Rows = Vec<(String, Option<MessageEnvelope>)>;
@@ -77,21 +80,21 @@ fn cases(payload: usize) -> Vec<Case> {
             device: device(5),
             user: twins(5),
             expect: (5, 0, 0, false),
-            heap: (9, 6_840),
+            heap: (9, 7_080),
         },
         Case {
             name: "full 100+100 twins",
             device: device(PER_SOURCE),
             user: twins(PER_SOURCE),
             expect: (COUNT, 0, 0, true),
-            heap: (13, 114_520),
+            heap: (13, 118_520),
         },
         Case {
             name: "full device-only 100+0",
             device: device(PER_SOURCE),
             user: vec![],
             expect: (COUNT, 0, 0, true),
-            heap: (12, 68_472),
+            heap: (12, 70_872),
         },
         Case {
             name: "full mixed 100+100 (1/2 sibling)",
@@ -100,7 +103,7 @@ fn cases(payload: usize) -> Vec<Case> {
                 .map(|i| row(2 * i, if i % 2 == 0 { own(i) } else { sib(1000 + i) }))
                 .collect(),
             expect: (COUNT, 0, 50, true),
-            heap: (13, 95_320),
+            heap: (13, 98_520),
         },
         Case {
             name: "retries 100+100 (10 ids)",
@@ -110,7 +113,7 @@ fn cases(payload: usize) -> Vec<Case> {
             user: (0..PER_SOURCE).map(|i| row(2 * i, own(i % 10))).collect(),
             // The user read ends at 198; the last id's device copy at 199 waits behind it.
             expect: (9, 0, 0, true),
-            heap: (10, 95_936),
+            heap: (10, 99_280),
         },
         Case {
             name: "sibling-only 0+100",
@@ -125,7 +128,7 @@ fn cases(payload: usize) -> Vec<Case> {
             user: (0..PER_SOURCE).map(|i| row(i, own(1000 + i))).collect(),
             // Every id is in both sources, so either tie order makes half of the page user-only.
             expect: (COUNT, 25, 0, true),
-            heap: (43, 119_708),
+            heap: (43, 123_708),
         },
     ]
 }
