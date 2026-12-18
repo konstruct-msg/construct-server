@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 
 #[derive(PartialEq)]
 pub enum Mode {
-    /// Rate steps of sealed sends to accounts with open streams.
+    /// Rate steps of sends to devices with open streams.
     Steps,
     /// Cheap-RPC probes before, during and after a registration storm (`storm.rs`).
     Storm,
@@ -12,6 +12,8 @@ pub enum Mode {
 
 pub struct Args {
     pub mode: Mode,
+    pub identified: bool,
+    pub devices_per_account: usize,
     /// Where to connect, e.g. `https://127.0.0.1:443`.
     pub target: String,
     /// TLS name and `:authority` Caddy routes on, e.g. `relay.localhost`.
@@ -52,6 +54,8 @@ impl Args {
     pub fn parse() -> Result<Self> {
         let mut args = Args {
             mode: Mode::Steps,
+            identified: false,
+            devices_per_account: 1,
             target: "https://127.0.0.1:443".into(),
             authority: "relay.localhost".into(),
             ca: None,
@@ -87,6 +91,14 @@ impl Args {
                 "--authority" => args.authority = value.clone(),
                 "--ca" => args.ca = Some(value.clone()),
                 "--users" => args.users = number()?,
+                "--devices-per-account" => args.devices_per_account = number()?,
+                "--send" => {
+                    args.identified = match value.as_str() {
+                        "sealed" => false,
+                        "identified" => true,
+                        _ => bail!("--send expects sealed or identified"),
+                    }
+                }
                 "--channels" => args.channels = number()?.max(1),
                 "--streams-per-channel" => args.streams_per_channel = number()?.clamp(1, 200),
                 "--register-concurrency" => args.register_concurrency = number()?,
@@ -124,6 +136,12 @@ impl Args {
         }
         if args.register_concurrency == 0 && args.mode == Mode::Steps {
             bail!("--register-concurrency 0 is only for --mode storm (a probing-only generator)");
+        }
+        if !(1..=4).contains(&args.devices_per_account) {
+            bail!("--devices-per-account expects 1 to 4");
+        }
+        if args.mode == Mode::Storm && (args.identified || args.devices_per_account != 1) {
+            bail!("--send and --devices-per-account configure steps mode");
         }
         if args.probe_rate.is_nan() || args.probe_rate <= 0.0 {
             bail!("--probe-rate must be positive");
