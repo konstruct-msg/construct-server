@@ -53,6 +53,18 @@ pub struct MediaServiceContext {
     pub mint_limiter: Arc<SlidingWindowLimiter>,
 }
 
+fn upload_storage_status(error: anyhow::Error) -> Status {
+    if error
+        .downcast_ref::<std::io::Error>()
+        .is_some_and(|e| e.kind() == std::io::ErrorKind::AlreadyExists)
+    {
+        Status::already_exists("Upload token already consumed (media exists)")
+    } else {
+        error!(error = %error, "Upload storage operation failed");
+        Status::internal("Upload storage operation failed")
+    }
+}
+
 #[derive(Clone)]
 struct MediaGrpcService {
     context: Arc<MediaServiceContext>,
@@ -147,15 +159,17 @@ impl MediaService for MediaGrpcService {
     ) -> Result<Response<proto::UploadMediaResponse>, Status> {
         let mut stream = request.into_inner();
         let mut upload_state: Option<core::UploadState> = None;
-        let mut media_id: Option<String> = None;
-        let mut expected_hash: Option<String> = None;
-        let mut token_max_size: i64 = self.context.media_config.max_file_size as i64;
+        let mut media_id = String::new();
+        let mut declared_size = None;
 
-        while let Some(chunk_msg) = stream
-            .message()
-            .await
-            .map_err(|e| Status::internal(format!("Stream error: {}", e)))?
-        {
+        let expected_hash = loop {
+            let Some(chunk_msg) = stream.message().await? else {
+                return Err(Status::invalid_argument(if upload_state.is_some() {
+                    "Upload ended before the last chunk"
+                } else {
+                    "No chunks received"
+                }));
+            };
             if upload_state.is_none() {
                 let token = chunk_msg.upload_token.ok_or_else(|| {
                     Status::invalid_argument("First chunk must contain upload_token")
@@ -177,102 +191,93 @@ impl MediaService for MediaGrpcService {
                 }
 
                 // Never allow token max above server config (defense if config lowered).
-                token_max_size = claims
+                let token_max_size = claims
                     .max_size
                     .min(self.context.media_config.max_file_size as i64);
 
-                media_id = Some(claims.media_id.clone());
-
-                let state = core::UploadState::new(
-                    &self.context.media_config.storage_dir,
-                    claims.media_id,
-                    token_max_size,
-                )
-                .await
-                .map_err(|e| {
-                    // Distinguish one-time collision from I/O
-                    let msg = e.to_string();
-                    if msg.contains("already exists") {
-                        Status::already_exists(msg)
-                    } else {
-                        Status::internal(format!("Failed to create upload state: {}", e))
+                if let Some(size) = chunk_msg.total_size {
+                    if size <= 0 {
+                        return Err(Status::invalid_argument("total_size must be positive"));
                     }
-                })?;
+                    if size > token_max_size {
+                        return Err(Status::resource_exhausted("File size limit exceeded"));
+                    }
+                    declared_size = Some(size as u64);
+                }
 
-                upload_state = Some(state);
-            }
-
-            if chunk_msg.is_last {
-                expected_hash = chunk_msg.file_hash.clone();
+                media_id = claims.media_id;
+                upload_state = Some(
+                    core::UploadState::new(
+                        &self.context.media_config.storage_dir,
+                        media_id.clone(),
+                        token_max_size,
+                    )
+                    .await
+                    .map_err(upload_storage_status)?,
+                );
             }
 
             if !chunk_msg.chunk.is_empty() {
-                let state = upload_state.as_mut().unwrap();
-                if let Err(e) = state.write_chunk(&chunk_msg.chunk).await {
-                    if let Some(s) = upload_state.take() {
-                        let _ = s.abort().await;
-                    }
+                let state = upload_state.as_mut().expect("upload state initialized");
+                state.write_chunk(&chunk_msg.chunk).await.map_err(|e| {
                     let msg = e.to_string();
                     if msg.contains("size limit") {
-                        return Err(Status::resource_exhausted(msg));
+                        Status::resource_exhausted(msg)
+                    } else {
+                        upload_storage_status(e)
                     }
-                    return Err(Status::internal(format!("Write failed: {}", e)));
-                }
+                })?;
             }
 
             if chunk_msg.is_last {
-                break;
-            }
-        }
-
-        let state = upload_state.ok_or_else(|| Status::invalid_argument("No chunks received"))?;
-
-        if state.total_received == 0 {
-            let _ = state.abort().await;
-            return Err(Status::invalid_argument("Empty upload rejected"));
-        }
-
-        let mid = media_id.unwrap();
-        let (file_path, computed_hash, total_size) = state.finalize().await.map_err(|e| {
-            let msg = e.to_string();
-            if msg.contains("already exists") {
-                Status::already_exists(msg)
-            } else {
-                Status::internal(format!("Finalize failed: {}", e))
-            }
-        })?;
-
-        if let Some(expected) = expected_hash
-            && computed_hash != expected
-        {
-            let _ = tokio::fs::remove_file(&file_path).await;
-            return Err(Status::data_loss(format!(
-                "Hash mismatch: expected {}, got {}",
-                expected, computed_hash
-            )));
-        }
-
-        // storage_key is always the bare UUID filename (never a client path).
-        let storage_key = mid.clone();
-
-        let metadata = match core::save_metadata(
-            &self.context.db_pool,
-            &mid,
-            total_size as i64,
-            "local",
-            &storage_key,
-            &computed_hash,
-            self.context.media_config.file_ttl_seconds as i64,
-        )
-        .await
-        {
-            Ok(m) => m,
-            Err(e) => {
-                // Roll back on-disk object if DB insert fails (e.g. unique race).
-                let _ = tokio::fs::remove_file(&file_path).await;
-                return Err(Status::internal(format!("Failed to save metadata: {}", e)));
+                break chunk_msg.file_hash;
             }
         };
+
+        let state = upload_state.expect("last chunk has upload state");
+        let total_size = state.total_received;
+        if total_size == 0 {
+            return Err(Status::invalid_argument("Empty upload rejected"));
+        }
+        if declared_size.is_some_and(|size| size != total_size as u64) {
+            return Err(Status::invalid_argument("Upload does not match total_size"));
+        }
+        let computed_hash = state.file_hash();
+        if expected_hash.is_some_and(|hash| hash != computed_hash) {
+            return Err(Status::data_loss("Upload hash mismatch"));
+        }
+
+        // After the complete upload is validated, the file/metadata pair must finish
+        // publishing (or be cleaned up) even if the caller stops awaiting the reply.
+        let context = self.context.clone();
+        let mid = media_id;
+        let publish_id = mid.clone();
+        let hash = computed_hash.clone();
+        let metadata = tokio::spawn(async move {
+            let file_path = state.finalize().await.map_err(upload_storage_status)?;
+            match core::save_metadata(
+                &context.db_pool,
+                &publish_id,
+                total_size as i64,
+                "local",
+                &publish_id,
+                &hash,
+                context.media_config.file_ttl_seconds as i64,
+            )
+            .await
+            {
+                Ok(metadata) => Ok(metadata),
+                Err(e) => {
+                    if let Err(cleanup) = tokio::fs::remove_file(&file_path).await {
+                        warn!(error = %cleanup, "Failed to clean up an unpublished media object");
+                    }
+                    error!(error = %e, "Failed to save upload metadata");
+                    Err(Status::internal("Failed to save media metadata"))
+                }
+            }
+        })
+        .await
+        .map_err(|_| Status::internal("Media publication task failed"))??;
 
         let expires_at = DateTime::from_timestamp(metadata.expires_at, 0)
             .map(|dt| dt.to_rfc3339())
@@ -281,7 +286,6 @@ impl MediaService for MediaGrpcService {
         info!(
             media_hash = %construct_config::log_id(&mid),
             size = total_size,
-            max_size = token_max_size,
             "Media uploaded successfully",
         );
 
@@ -625,6 +629,9 @@ async fn main() -> Result<()> {
 // ============================================================================
 
 #[cfg(test)]
+mod upload_contract;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -665,7 +672,7 @@ mod tests {
         MediaConfig as CfgMedia, MtlsConfig, RedisKeyPrefixes, SecurityConfig,
     };
 
-    fn make_auth() -> AuthManager {
+    pub(super) fn make_auth() -> AuthManager {
         let kp = ed25519_compact::KeyPair::generate();
         let priv_pem = String::from_utf8(kp.sk.to_pem().as_bytes().to_vec()).unwrap();
         let pub_pem = String::from_utf8(kp.pk.to_pem().as_bytes().to_vec()).unwrap();

@@ -159,131 +159,78 @@ pub fn safe_object_path(storage_dir: &Path, key: &str) -> Result<PathBuf> {
 // File Storage Operations
 // ============================================================================
 
-/// Upload chunk state (tracks multi-chunk upload).
-///
-/// Writes go to `{media_id}.partial` with mode 0600, then atomic rename to the
-/// final UUID path on finalize. Final path uses `create_new` semantics via rename
-/// over non-existing target — if final already exists, finalize fails (one-time).
+/// Each attempt owns a unique temporary path. Dropping the state unlinks it even if
+/// tonic drops the handler on cancellation. Crash leftovers still match the TTL sweep.
 pub struct UploadState {
-    pub max_size: i64,
-    pub partial_path: PathBuf,
-    pub final_path: PathBuf,
-    pub file: Option<fs::File>,
-    pub hasher: Sha256,
+    max_size: i64,
+    partial_path: tempfile::TempPath,
+    final_path: PathBuf,
+    file: fs::File,
+    hasher: Sha256,
     pub total_received: usize,
 }
 
 impl UploadState {
     pub async fn new(storage_dir: &Path, media_id: String, max_size: i64) -> Result<Self> {
         fs::create_dir_all(storage_dir).await?;
-
         let final_path = safe_object_path(storage_dir, &media_id)?;
-        if final_path.exists() {
-            bail!("media object already exists (token already used)");
+        if fs::try_exists(&final_path).await? {
+            return Err(std::io::Error::from(std::io::ErrorKind::AlreadyExists).into());
         }
 
-        let partial_path = storage_dir.join(format!("{media_id}.partial"));
-        // Drop any leftover partial from a crashed prior attempt.
-        if partial_path.exists() {
-            let _ = fs::remove_file(&partial_path).await;
-        }
-
-        let file = open_exclusive_0600(&partial_path).await?;
+        // If the caller is cancelled during creation, the blocking task still owns
+        // the tempfile and its drop guard.
+        let storage_dir = storage_dir.to_path_buf();
+        let temp = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .suffix(".partial")
+                .tempfile_in(storage_dir)
+        })
+        .await??;
+        let (file, partial_path) = temp.into_parts();
 
         Ok(Self {
             max_size,
             partial_path,
             final_path,
-            file: Some(file),
+            file: fs::File::from_std(file),
             hasher: Sha256::new(),
             total_received: 0,
         })
     }
 
-    /// Write chunk; enforces token-bound max_size.
+    /// Write chunk within the upload token's upper limit.
     pub async fn write_chunk(&mut self, chunk: &[u8]) -> Result<()> {
         let new_total = self
             .total_received
             .checked_add(chunk.len())
             .context("size overflow")?;
-        if new_total as i64 > self.max_size {
+        if new_total as u64 > self.max_size as u64 {
             bail!("File size limit exceeded");
         }
-
-        if let Some(ref mut file) = self.file {
-            file.write_all(chunk).await?;
-            self.hasher.update(chunk);
-            self.total_received = new_total;
-        } else {
-            bail!("File already finalized");
-        }
+        self.file.write_all(chunk).await?;
+        self.hasher.update(chunk);
+        self.total_received = new_total;
         Ok(())
     }
 
-    /// Finalize: fsync, rename partial → final (no-exec 0600 blob).
-    pub async fn finalize(mut self) -> Result<(PathBuf, String, usize)> {
-        if let Some(file) = self.file.take() {
-            file.sync_all().await.ok();
-            drop(file);
-        }
-
-        if self.final_path.exists() {
-            let _ = fs::remove_file(&self.partial_path).await;
-            bail!("media object already exists (token already used)");
-        }
-
-        fs::rename(&self.partial_path, &self.final_path)
-            .await
-            .context("atomic rename to final media path")?;
-
-        // Re-assert non-executable permissions after rename (platform-dependent).
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            let _ = std::fs::set_permissions(&self.final_path, perms);
-        }
-
-        let hash = hex::encode(self.hasher.finalize());
-        Ok((self.final_path, hash, self.total_received))
+    pub fn file_hash(&self) -> String {
+        hex::encode(self.hasher.clone().finalize())
     }
 
-    /// Abort upload and cleanup partial file.
-    pub async fn abort(mut self) -> Result<()> {
-        if let Some(file) = self.file.take() {
-            drop(file);
-        }
-        if self.partial_path.exists() {
-            fs::remove_file(&self.partial_path).await?;
-        }
-        Ok(())
-    }
-}
-
-/// Create a new file with mode 0600 (owner read/write only, never executable).
-///
-/// Media blobs are never interpreted by the server. Mode 0600 is defense-in-depth
-/// so a compromised co-tenant process cannot execute a planted binary either.
-async fn open_exclusive_0600(path: &Path) -> Result<fs::File> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        let std_file = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path)
-            .with_context(|| format!("create {}", path.display()))?;
-        Ok(fs::File::from_std(std_file))
-    }
-    #[cfg(not(unix))]
-    {
-        Ok(fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .await
-            .with_context(|| format!("create {}", path.display()))?)
+    /// Flush buffered writes and publish without replacing another attempt's object.
+    pub async fn finalize(mut self) -> Result<PathBuf> {
+        self.file.flush().await.context("flush upload")?;
+        self.file.sync_all().await.context("sync upload")?;
+        drop(self.file);
+        tokio::task::spawn_blocking(move || {
+            self.partial_path
+                .persist_noclobber(&self.final_path)
+                .map_err(|e| e.error)
+                .context("publish media object")?;
+            Ok(self.final_path)
+        })
+        .await?
     }
 }
 
@@ -545,6 +492,26 @@ pub async fn cleanup_expired_media(pool: &sqlx::PgPool, storage_dir: &Path) -> R
 mod tests {
     use super::*;
     use crate::utils::compute_hmac;
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sync_failure_discards_the_partial_without_publishing() {
+        let dir = tempfile::tempdir().unwrap();
+        let id = Uuid::new_v4().to_string();
+        let mut state = UploadState::new(dir.path(), id, 32).await.unwrap();
+        state.write_chunk(b"abcd").await.unwrap();
+        state.file.flush().await.unwrap();
+
+        // fsync on a socket fails on both Linux and macOS. Leave the staging path
+        // in place so the test detects a promotion despite the writeback failure.
+        let (socket, _peer) = std::os::unix::net::UnixStream::pair().unwrap();
+        let fd: std::os::fd::OwnedFd = socket.into();
+        state.file = fs::File::from_std(std::fs::File::from(fd));
+
+        let error = state.finalize().await.unwrap_err();
+        assert_eq!(error.to_string(), "sync upload");
+        assert!(std::fs::read_dir(dir.path()).unwrap().next().is_none());
+    }
 
     /// A 1.5 MB photo comes in several messages, whole and in order.
     #[tokio::test]
