@@ -96,6 +96,14 @@ jobs:
       - run: python3 scripts/check-log-fields.py
       - run: python3 scripts/check-log-retention.py
       - run: python3 scripts/check-caddy-logs.py
+      - name: Check gRPC routing through both Caddy profiles
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev python3-grpcio python3-protobuf
+          # Use the same image as the two compose files. Only the binary is needed.
+          docker run --rm --entrypoint cat caddy:alpine /usr/bin/caddy > "$RUNNER_TEMP/caddy"
+          chmod +x "$RUNNER_TEMP/caddy"
+          PATH="$RUNNER_TEMP:$PATH" /usr/bin/python3 scripts/test-rpc-routes.py
       - run: bash scripts/test-wait-for-command.sh
       - run: GIT_DIR=.git GIT_WORK_TREE="$PWD" bash scripts/test-mutate-package.sh
       - name: Test Prometheus alert rules
