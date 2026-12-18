@@ -368,22 +368,22 @@ async fn main() -> Result<()> {
 
     let grpc_ctx = identity_ctx.clone();
     let grpc_veil = veil_bridge_cert.clone();
+    let revocation_check = construct_server_shared::revocation::RevocationCheck::new(
+        grpc_ctx.db_pool.clone(),
+        Some(
+            construct_redis::manager_for(redis::Client::open(grpc_ctx.config.redis_url.as_str())?)
+                .await?,
+        ),
+    );
     let revocation = construct_server_shared::revocation::RevocationLayer::new(
         grpc_ctx.auth_manager.clone(),
-        construct_server_shared::revocation::RevocationCheck::new(
-            grpc_ctx.db_pool.clone(),
-            Some(
-                construct_redis::manager_for(redis::Client::open(
-                    grpc_ctx.config.redis_url.as_str(),
-                )?)
-                .await?,
-            ),
-        ),
+        revocation_check.clone(),
     )
     .with_open_methods(RPCS_THAT_DO_NOT_READ_THE_BEARER);
     tokio::spawn(async move {
         let svc = IdentityGrpcService {
             context: grpc_ctx,
+            revocation: revocation_check,
             veil_bridge_cert: grpc_veil,
             token_issuer_key,
             token_issuance_max_per_hour,

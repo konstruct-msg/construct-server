@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use construct_server_shared::revocation::RevocationCheck;
 use tonic::Status;
 
 use crate::context::IdentityServiceContext;
@@ -9,6 +10,7 @@ use crate::context::IdentityServiceContext;
 #[derive(Clone)]
 pub(crate) struct IdentityGrpcService {
     pub(crate) context: Arc<IdentityServiceContext>,
+    pub(crate) revocation: RevocationCheck,
     pub(crate) veil_bridge_cert: Option<String>,
     pub(crate) token_issuer_key: Option<[u8; 32]>,
     /// Hourly Privacy Pass token issuance cap per user (`TOKEN_ISSUANCE_MAX_PER_HOUR`,
