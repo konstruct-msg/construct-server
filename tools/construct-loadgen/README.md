@@ -2,13 +2,14 @@
 
 A load generator for a stand you own (vault task 380). It goes through Caddy as a client does:
 - registers test accounts with the real RPCs (PoW challenge, `RegisterDevice`);
-- keeps a `MessageStream` open for each account;
-- sends sealed messages at fixed rates.
+- links extra devices through the device-link RPCs when requested;
+- keeps a `MessageStream` open for each device;
+- sends sealed or identified messages at fixed rates.
 
 For every rate step it reports:
 - the offered and accepted rate;
-- refusals by gRPC code;
-- messages the server accepted that no stream received;
+- refusals by gRPC status or application error code;
+- accepted sends missing from the intended stream, duplicate frames, and frames on the wrong stream;
 - send RPC latency;
 - delivery latency, from the send to the frame on the recipient's stream.
 
@@ -45,13 +46,20 @@ tools/construct-loadgen/target/release/construct-loadgen \
 | `--target` | `https://127.0.0.1:443` | where to connect |
 | `--authority` | `relay.localhost` | TLS name and `:authority` Caddy routes on |
 | `--ca` | native roots | PEM of the stand's CA |
-| `--users` | 50 | accounts, one device and one open stream each |
+| `--users` | 50 | accounts |
+| `--devices-per-account` | 1 | devices registered or linked per account (1–4), one open stream each |
+| `--send` | `sealed` | `sealed` for SendSealedMessage, `identified` for authenticated SendMessage |
 | `--channels` | 4 | connections for registration and sends |
 | `--streams-per-channel` | 100 | HTTP/2 servers cap streams per connection (Caddy: 250) |
 | `--rates` | `1,10` | offered messages per second, one step each |
 | `--step-secs`, `--drain-secs` | 30, 10 | step length; wait for late deliveries before summarising |
 | `--payload` | 1024 | bytes of `encrypted_payload`, with the 22-byte header |
 | `--max-in-flight` | 2000 | past it, the generator itself is the limit: `generator_saturated` counts the sends it skipped |
+
+With multiple devices the generator addresses one device per message. It checks that the
+frame arrives on that stream and counts any sibling delivery separately. One useful check with
+3000 streams is `--users 1500 --devices-per-account 2 --send identified`. The generator does not
+exercise client-side fan-out of one logical message or the modern QR proof.
 
 ## Storm mode: cheap requests under a registration storm
 
@@ -103,8 +111,8 @@ has a ~90 ms RTT):
 
 ## What it does not measure yet
 
-Identified sends (22 % of production sends), groups, media, calls, several devices per account,
-Privacy Pass redemption (the stand runs in `warn` mode), push, and reconnect storms. On a Mac,
+Groups, media, calls, Privacy Pass redemption (the stand runs in `warn` mode), push, and reconnect
+storms. On a Mac,
 the server image runs under amd64 emulation, so local numbers bound the generator, not the
 server. A capacity figure needs an amd64 VPS of the production class, with the generator on
 another machine.
