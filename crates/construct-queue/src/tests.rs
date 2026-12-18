@@ -11,15 +11,19 @@ use construct_redis::RedisClient;
 // Test Helpers
 // ============================================================================
 
+fn test_redis_url() -> String {
+    std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string())
+}
+
 async fn get_test_redis_client() -> RedisClient {
-    RedisClient::connect("redis://localhost:6379")
+    RedisClient::connect(&test_redis_url())
         .await
         .expect("Failed to connect to Redis")
 }
 
-pub(crate) fn test_queue_config() -> QueueConfig<'static> {
+pub(crate) fn test_queue_config(redis_url: &str) -> QueueConfig<'_> {
     QueueConfig {
-        redis_url: "redis://localhost:6379",
+        redis_url,
         delivery_queue_prefix: "delivery",
         queue_maxlen_standard: 10_000,
         mailbox_user_write: true,
@@ -175,7 +179,7 @@ fn test_msg_envelope_msgpack_roundtrip() {
 async fn mailbox_queue(user_write: bool) -> MessageQueue {
     MessageQueue::new(QueueConfig {
         mailbox_user_write: user_write,
-        ..test_queue_config()
+        ..test_queue_config(&test_redis_url())
     })
     .await
     .expect("Failed to build MessageQueue")
@@ -215,7 +219,7 @@ async fn mailbox_clone_preserves_config_snapshot_and_namespace() {
     let mut original = MessageQueue::new(QueueConfig {
         delivery_queue_prefix: &startup_prefix,
         mailbox_user_write: false,
-        ..test_queue_config()
+        ..test_queue_config(&test_redis_url())
     })
     .await
     .unwrap();
@@ -472,12 +476,7 @@ async fn mailbox_tail_batches_snapshots_and_never_turns_an_outage_into_a_zero_ch
         }
         (tails, xreads)
     });
-    let mut queue = MessageQueue::new(QueueConfig {
-        redis_url: &url,
-        ..test_queue_config()
-    })
-    .await
-    .unwrap();
+    let mut queue = MessageQueue::new(test_queue_config(&url)).await.unwrap();
     let result = tokio::time::timeout(
         std::time::Duration::from_secs(3),
         queue.read_mailbox_messages("user", Some("reader"), Some("$"), Some("$"), 1),
@@ -557,12 +556,7 @@ async fn mailbox_read_uses_one_xread_with_independent_source_offsets() {
                 }
             }
         });
-        let mut queue = MessageQueue::new(QueueConfig {
-            redis_url: &url,
-            ..test_queue_config()
-        })
-        .await
-        .unwrap();
+        let mut queue = MessageQueue::new(test_queue_config(&url)).await.unwrap();
         let result = queue
             .read_mailbox_messages("user", device, Some("150"), Some("300-0"), 2)
             .await;
@@ -1018,7 +1012,7 @@ async fn mailbox_configured_maxlen_controls_writes_and_gap_detection() {
     let device = "reader";
     let mut queue = MessageQueue::new(QueueConfig {
         queue_maxlen_standard: 10,
-        ..test_queue_config()
+        ..test_queue_config(&test_redis_url())
     })
     .await
     .unwrap();
@@ -1302,7 +1296,9 @@ async fn mailbox_gap_names_what_the_age_sweep_trimmed_after_the_cursor() {
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn push_outstanding_marks_once_until_cleared() {
-    let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
+    let mut queue = MessageQueue::new(test_queue_config(&test_redis_url()))
+        .await
+        .expect("queue");
     let device = format!("test-device-{}", std::process::id());
 
     assert!(queue.try_mark_push_outstanding(&device).await.unwrap());
@@ -1327,7 +1323,9 @@ async fn push_outstanding_marks_once_until_cleared() {
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn dedup_read_without_the_queue_preserves_exists_semantics() {
-    let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
+    let mut queue = MessageQueue::new(test_queue_config(&test_redis_url()))
+        .await
+        .expect("queue");
     let mut conn = queue.clone_redis_connection();
     let key = MessageDedupKey::new(
         &format!("test_dedup_reader_{}", std::process::id()),
@@ -1414,7 +1412,9 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
-    let mut queue = MessageQueue::new(test_queue_config()).await.expect("queue");
+    let mut queue = MessageQueue::new(test_queue_config(&test_redis_url()))
+        .await
+        .expect("queue");
     let mut conn = queue.clone_redis_connection();
     let key = MessageDedupKey::new(
         &format!("test_dedup_window_{}", std::process::id()),
@@ -1495,7 +1495,9 @@ async fn blocklist_standing_answers_what_the_two_separate_reads_answered() {
         (token, revoked)
     }
 
-    let queue = MessageQueue::new(test_queue_config()).await.expect("queue");
+    let queue = MessageQueue::new(test_queue_config(&test_redis_url()))
+        .await
+        .expect("queue");
     let mut conn = queue.clone_redis_connection();
     let suffix = std::process::id();
     let jti = format!("test_blocklist_jti_{suffix}");

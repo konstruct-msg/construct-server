@@ -260,12 +260,9 @@ async fn profile_mailbox_read_path() {
     let url = std::env::var("PROFILE_REDIS_URL").expect("PROFILE_REDIS_URL");
     assert!(url.starts_with("redis://127.0.0.1:"), "loopback only");
     let cpu = || construct_measure::process_cpu_seconds().expect("process CPU time");
-    let mut queue = MessageQueue::new(construct_config::QueueConfig {
-        redis_url: &url,
-        ..super::tests::test_queue_config()
-    })
-    .await
-    .unwrap();
+    let mut queue = MessageQueue::new(super::tests::test_queue_config(&url))
+        .await
+        .unwrap();
     for payload in [1024, 64 * 1024] {
         let user = format!("merge-profile-{payload}-{}", std::process::id());
         for n in 0..PER_SOURCE {

@@ -252,7 +252,8 @@ jobs:
       redis:
         image: redis:7
         ports:
-          - 6379:6379
+          # A non-default host port catches fixtures that ignore the test URL.
+          - 16379:6379
         options: >-
           --health-cmd "redis-cli ping"
           --health-interval 10s
@@ -261,7 +262,8 @@ jobs:
 
     env:
       DATABASE_URL: postgres://postgres:postgres@localhost:5432/construct_test
-      REDIS_URL: redis://localhost:6379
+      REDIS_URL: redis://127.0.0.1:16379
+      TEST_REDIS_URL: redis://127.0.0.1:16379
       # Quoted: YAML treats an unquoted 64-zero token as integer 0, and
       # secret_hygiene then rejects "0" as not 64 hex chars.
       APNS_DEVICE_TOKEN_ENCRYPTION_KEY: "0000000000000000000000000000000000000000000000000000000000000000"
@@ -332,7 +334,7 @@ jobs:
         timeout-minutes: 5
         env:
           RPC_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/rpc_contracts
-          RPC_TEST_REDIS_URL: redis://127.0.0.1:6379/13
+          RPC_TEST_REDIS_URL: ${{ env.REDIS_URL }}/13
         run: |
           sqlx database create --database-url "$RPC_TEST_DATABASE_URL"
           python3 -m venv "$RUNNER_TEMP/rpc"
@@ -382,13 +384,13 @@ jobs:
       - name: Check signaling cleanup baseline (requires a Redis no call uses)
         run: cargo test --locked -p signaling-service --features allocation-profile profile_signaling_cleanup -- --ignored --test-threads=1 --nocapture
         env:
-          PROFILE_REDIS_URL: redis://127.0.0.1:6379/9
+          PROFILE_REDIS_URL: ${{ env.REDIS_URL }}/9
       - name: Check group fan-out copy baseline (requires PostgreSQL)
         run: cargo test --locked -p group-service --bin group-service --features allocation-profile profile_local_group_fanout -- --ignored --test-threads=1 --nocapture
       - name: Check mailbox merge allocation baseline (requires Redis)
         run: cargo test --locked -p construct-queue --lib --features allocation-profile profile_mailbox -- --ignored --test-threads=1 --nocapture
         env:
-          PROFILE_REDIS_URL: redis://127.0.0.1:6379
+          PROFILE_REDIS_URL: ${{ env.REDIS_URL }}
 
       # cargo test compiles example mains but does not execute their allocation assertions.
       # This pure mode needs no Redis/SQL/secrets and must catch wire-buffer reallocations.
