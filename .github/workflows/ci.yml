@@ -96,14 +96,6 @@ jobs:
       - run: python3 scripts/check-log-fields.py
       - run: python3 scripts/check-log-retention.py
       - run: python3 scripts/check-caddy-logs.py
-      - name: Check gRPC routing through both Caddy profiles
-        run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends protobuf-compiler libprotobuf-dev python3-grpcio python3-protobuf
-          # Use the same image as the two compose files. Only the binary is needed.
-          docker run --rm --entrypoint cat caddy:alpine /usr/bin/caddy > "$RUNNER_TEMP/caddy"
-          chmod +x "$RUNNER_TEMP/caddy"
-          PATH="$RUNNER_TEMP:$PATH" /usr/bin/python3 scripts/test-rpc-routes.py
       - run: bash scripts/test-wait-for-command.sh
       - run: GIT_DIR=.git GIT_WORK_TREE="$PWD" bash scripts/test-mutate-package.sh
       - name: Test Prometheus alert rules
@@ -335,6 +327,22 @@ jobs:
 
       - name: Build
         run: cargo build --all-targets
+
+      - name: Check gRPC routes and real handlers through both Caddy profiles
+        timeout-minutes: 5
+        env:
+          RPC_TEST_DATABASE_URL: postgres://postgres:postgres@127.0.0.1:5432/rpc_contracts
+          RPC_TEST_REDIS_URL: redis://127.0.0.1:6379/13
+        run: |
+          sqlx database create --database-url "$RPC_TEST_DATABASE_URL"
+          python3 -m venv "$RUNNER_TEMP/rpc"
+          source "$RUNNER_TEMP/rpc/bin/activate"
+          python -m pip install grpcio-tools==1.78.0
+          # Use the same image as both compose files. Only the binary is needed.
+          docker run --rm --entrypoint cat caddy:alpine /usr/bin/caddy > "$VIRTUAL_ENV/bin/caddy"
+          chmod +x "$VIRTUAL_ENV/bin/caddy"
+          python -B scripts/test-rpc-routes.py
+          python -B scripts/test-rpc-routes.py --handlers
 
       - name: Run tests
         run: cargo test --all-targets -- --test-threads=1

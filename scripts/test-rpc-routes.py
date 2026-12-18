@@ -2,16 +2,17 @@
 """Exercise both Caddy ingress paths against loopback gRPC responders.
 
 Requires caddy, openssl, protoc and Python with grpcio and protobuf.
-The responders echo the destination and method. No application data or credentials
-are sent, and a passing test says nothing about tonic registration or authorization.
+The default responders echo the destination and method. Use --handlers to test
+the Rust binaries with generated clients against disposable local databases.
 """
 
+import argparse
 import json
 import os
 import socket
 import subprocess
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -104,7 +105,8 @@ def loopback():
         return f"127.0.0.1:{sock.getsockname()[1]}"
 
 
-def check_profile(tmp, name, targets, routes, direct):
+@contextmanager
+def profile(tmp, name, targets):
     def redirect(obj):
         if "dial" in obj:
             obj["dial"] = targets[obj["dial"]]
@@ -154,53 +156,86 @@ def check_profile(tmp, name, targets, routes, direct):
         for channel in channels.values():
             stack.enter_context(channel)
         for port, channel in channels.items():
-            check_routes(name, port, channel, routes, direct)
+            try:
+                grpc.channel_ready_future(channel).result(timeout=5)
+            except grpc.FutureTimeoutError:
+                raise RuntimeError(f"{name} {port} did not accept HTTP/2") from None
+        yield channels
 
 
-def check_routes(name, port, channel, routes, direct):
-    try:
-        grpc.channel_ready_future(channel).result(timeout=5)
-    except grpc.FutureTimeoutError:
-        raise RuntimeError(f"{name} {port} did not accept HTTP/2") from None
+def route_status(name, owner, method):
+    internal = owner == "messaging:50053" and method.name in INTERNAL
+    if name == "Caddyfile.relay":
+        if owner not in RELAY:
+            return "HTTP 404"
+        if internal:
+            return "PERMISSION_DENIED"  # messaging checks X-Forwarded-For
+    elif internal:
+        return "HTTP 404"
+    return None
+
+
+def check_routes(name, port, channel, routes, direct, clients):
     blocked = 0
     for path, (owner, method) in routes.items():
-        # Relay currently delegates the three internal push denials to messaging.
-        deny = (
-            owner not in RELAY
-            if name.endswith(".relay")
-            else owner == "messaging:50053" and method.name in INTERNAL
-        )
+        edge = route_status(name, owner, method)
+        if edge == "HTTP 404":
+            blocked += 1
+        if clients:
+            clients.check(channel, path, edge or direct[path], f"{name} {port}")
+            continue
         try:
             actual = call(channel, path, method)
         except grpc.RpcError as error:
-            if deny and error.code() == grpc.StatusCode.UNIMPLEMENTED and "404" in error.details():
-                blocked += 1
+            if (
+                edge == "HTTP 404"
+                and error.code() == grpc.StatusCode.UNIMPLEMENTED
+                and "404" in error.details()
+            ):
                 continue
             raise RuntimeError(f"{name} {port} {path}: {error}") from error
-        expected = "404" if deny else b"edge " + direct[path]
+        expected = "HTTP 404" if edge == "HTTP 404" else b"edge " + direct[path]
         if actual != expected:
             raise AssertionError(f"{name} {port} {path}: expected {expected}, got {actual}")
     print(f"{name} {port}: {len(routes) - blocked} forwarded, {blocked} rejected", flush=True)
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--handlers", action="store_true", help="start real services (see rpc_handlers.py)"
+    )
+    args = parser.parse_args()
     with TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool, ExitStack() as stack:
         tmp = Path(directory)
         routes = methods(tmp)
         # HTTP-only destinations must never receive an RPC.
         targets = {"gateway:3000": loopback(), "messaging:8083": loopback()}
         direct = {}
-        for owner in PROD:
-            server = grpc.server(pool, handlers=[Responder(owner, routes)])
-            targets[owner] = f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}"
-            server.start()
-            stack.callback(server.stop, 0)
-            with grpc.insecure_channel(targets[owner], OPTIONS) as channel:
-                for path, (target, method) in routes.items():
-                    if target == owner:
-                        direct[path] = call(channel, path, method)
+        clients = None
+        if args.handlers:
+            import rpc_handlers
+
+            rpc_handlers.start(stack, tmp, ROOT, targets, PROD, loopback)
+            clients = rpc_handlers.Clients(ROOT / "shared/proto")
+        else:
+            for owner in PROD:
+                server = grpc.server(pool, handlers=[Responder(owner, routes)])
+                targets[owner] = f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}"
+                server.start()
+                stack.callback(server.stop, 0)
+        local = {o: stack.enter_context(grpc.insecure_channel(targets[o], OPTIONS)) for o in PROD}
+        for path, (owner, method) in routes.items():
+            if clients:
+                direct[path] = clients.expected(path)
+                clients.check(local[owner], path, direct[path], "direct")
+            else:
+                direct[path] = call(local[owner], path, method)
+        print(f"direct: {len(direct)} RPCs checked", flush=True)
         for name in ("Caddyfile", "Caddyfile.relay"):
-            check_profile(tmp, name, targets, routes, direct)
+            with profile(tmp, name, targets) as channels:
+                for port, channel in channels.items():
+                    check_routes(name, port, channel, routes, direct, clients)
 
 
 if __name__ == "__main__":
