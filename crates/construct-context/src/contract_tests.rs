@@ -219,10 +219,18 @@ fn malformed_seed_disables_signing_instead_of_failing_boot() {
 
 // ── Full builder contract (requires Redis) ────────────────────────────────────
 
+fn config_for_redis() -> Arc<Config> {
+    let mut config = test_config();
+    if let Ok(url) = std::env::var("REDIS_URL") {
+        config.redis_url = url;
+    }
+    Arc::new(config)
+}
+
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn build_carries_every_accepted_field() {
-    let config = Arc::new(test_config());
+    let config = config_for_redis();
 
     let db_pool = Arc::new(lazy_pool());
     let queue = Arc::new(Mutex::new(
@@ -249,7 +257,7 @@ async fn build_carries_every_accepted_field() {
 #[tokio::test]
 #[ignore = "requires Redis"]
 async fn missing_required_fields_are_named_in_build_order() {
-    let config = Arc::new(test_config());
+    let config = config_for_redis();
     let queue = Arc::new(Mutex::new(
         MessageQueue::new(config.queue_config())
             .await
