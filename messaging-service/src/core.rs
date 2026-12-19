@@ -298,12 +298,16 @@ pub async fn dispatch_envelope(
     let sender_id = &envelope.sender_id;
     let recipient_id = &envelope.recipient_id;
 
-    // Idempotency: reject duplicate message_ids (client retry with same UUID).
-    // Receipt and control envelopes are excluded — they are server-generated.
+    // Idempotency: reject duplicate message_ids (client retry with same UUID; a sealed copy's id
+    // comes from its sender's tag). Receipt and control envelopes are excluded — they are
+    // server-generated.
     use construct_message::MessageType;
     let is_user_message = matches!(
         envelope.message_type,
-        MessageType::DirectMessage | MessageType::MLSMessage | MessageType::SenderSync
+        MessageType::DirectMessage
+            | MessageType::MLSMessage
+            | MessageType::SenderSync
+            | MessageType::SealedSender
     );
     let dedup_key = construct_queue::MessageDedupKey::new(
         sender_id,
@@ -324,10 +328,22 @@ pub async fn dispatch_envelope(
                         message_id = %message_id,
                         "Duplicate message_id — skipping (idempotent retry)",
                     );
+                    let path = if envelope.is_sealed_sender {
+                        "sealed"
+                    } else {
+                        "dispatch"
+                    };
                     construct_metrics::MSG_DEDUP_HIT_TOTAL
-                        .with_label_values(&["dispatch"])
+                        .with_label_values(&[path])
                         .inc();
-                    return Ok(position);
+                    // Anyone holding the bytes can repeat a sealed send, and the first position
+                    // is older than any a delivery is answered with now: it would tell them the
+                    // copy had been delivered. They get a new one.
+                    return Ok(if envelope.is_sealed_sender {
+                        stamp_order_position()
+                    } else {
+                        position
+                    });
                 }
             }
             Err(e) => {

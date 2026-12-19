@@ -436,7 +436,8 @@ pub static MSG_MAILBOX_GAP_REPORTED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 
 /// Sends refused as a retry of a delivery already in a mailbox (`msg:dedup:v2:…`,
 /// `MESSAGE_DEDUP_TTL_SECS`). Labels: `path` = `unary` (the `SendMessage` fast path, before
-/// rate counters) | `dispatch` (the recheck in `dispatch_envelope`). How often clients resend
+/// rate counters) | `dispatch` (the recheck in `dispatch_envelope`) | `sealed` (the same check for a
+/// sealed copy, which is how nearly every message is sent). How often clients resend
 /// what the server already holds — the share of traffic the 7-day window (vault todo 019) is for.
 pub static MSG_DEDUP_HIT_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
@@ -744,7 +745,8 @@ pub static MSG_INTAKE_PUBLISH_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 //   rate_trust          — TrustLevel + hourly/fanout limits skipped (Redis down)
 //   sealed_ip           — RETIRED 2026-09-13. Meant "the per-IP window was skipped";
 //                         that branch no longer exists, the window degrades instead.
-//   delivery_tag        — sealed delivery_tag replay cache
+//   delivery_tag        — RETIRED 2026-12-19. A repeated sealed copy is recognised by the
+//                         dispatch marker, so this is `dispatch_dedup` now.
 //   federation_origin   — federation per-origin rate limit
 //   otpk_drain_check    — key-service OTPK drain threshold (Redis GET)
 //   otpk_drain_record   — key-service OTPK drain counter (Redis INCR)
@@ -758,12 +760,12 @@ pub static MSG_INTAKE_PUBLISH_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 // Policy (launch): fail-open remains intentional. Alert when rate of any label
 // is non-zero for sustained periods (Redis outage or misconfig).
 
-/// Local sealed sends that reached the replay guard without a delivery tag. Kept separate
+/// Local sealed sends without a delivery tag: their copies cannot be recognised when repeated. Kept separate
 /// from infrastructure fail-open: this is a client compatibility path, not a Redis failure.
 pub static MSG_SEALED_DELIVERY_TAG_MISSING_TOTAL: Lazy<IntCounter> = Lazy::new(|| {
     register_int_counter!(opts!(
         "construct_msg_sealed_delivery_tag_missing_total",
-        "Local sealed send attempts without a delivery tag at the replay guard"
+        "Local sealed send attempts without a delivery tag"
     ))
     .expect("Failed to register MSG_SEALED_DELIVERY_TAG_MISSING_TOTAL metric")
 });

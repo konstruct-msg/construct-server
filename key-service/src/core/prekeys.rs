@@ -37,8 +37,6 @@ pub enum UploadRefusal {
     TooManyInRequest,
     /// The device would hold more active keys than it may.
     TooManyStored,
-    /// Replacement tried to reuse an ID with different material or an expired row.
-    ConflictingKeyId,
 }
 
 impl std::fmt::Display for UploadRefusal {
@@ -52,9 +50,6 @@ impl std::fmt::Display for UploadRefusal {
                 out,
                 "a device holds at most {MAX_STORED_PREKEYS} active one-time keys of each kind"
             ),
-            Self::ConflictingKeyId => {
-                out.write_str("replacement reuses an existing or expired key ID")
-            }
         }
     }
 }
@@ -124,8 +119,12 @@ pub async fn begin_device_key_update<'a>(
 }
 
 /// Write both pools in a transaction opened with `begin_device_key_update`.
-/// Keep any active, identical keys named in a replacement so a retry does not
-/// expire its own batch. A read sees either committed pool, never partial writes.
+/// A read sees either committed pool, never partial writes.
+///
+/// A replacement says what the device holds now, so its keys take over the ids they reuse: a
+/// device that lost its one-time keys numbers from the start again, and the old keys under those
+/// ids are the ones nobody can open. A key the server already has keeps its state: a retry does
+/// not expire its own batch, and a key already handed out is not served twice.
 pub async fn store_prekeys(
     tx: &mut Transaction<'_, Postgres>,
     device_id: &str,
@@ -182,14 +181,14 @@ pub async fn store_prekeys(
 
     // Insert classic pre-keys
     for prekey in prekeys {
-        let inserted = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO one_time_prekeys (device_id, key_id, public_key)
             VALUES ($1, $2, $3)
             ON CONFLICT (device_id, key_id) DO UPDATE
-                SET public_key = one_time_prekeys.public_key
-            WHERE $4 AND NOT one_time_prekeys.is_expired
-                AND one_time_prekeys.public_key = EXCLUDED.public_key
+                SET public_key = EXCLUDED.public_key,
+                    uploaded_at = NOW(), is_expired = false, expired_at = NULL
+            WHERE $4 AND one_time_prekeys.public_key <> EXCLUDED.public_key
             "#,
         )
         .bind(device_id)
@@ -198,25 +197,22 @@ pub async fn store_prekeys(
         .bind(replace_existing)
         .execute(&mut *db)
         .await?;
-        if replace_existing && inserted.rows_affected() == 0 {
-            return Err(UploadRefusal::ConflictingKeyId.into());
-        }
     }
 
     // Insert Kyber OTPKs
     for kk in kyber_pre_keys {
-        let inserted = sqlx::query(
+        sqlx::query(
             r#"
             INSERT INTO kyber_one_time_pre_keys
                 (device_id, key_id, public_key, signature, created_at, hybrid_signature)
             VALUES ($1, $2, $3, $4, $5, $6)
             ON CONFLICT (device_id, key_id) DO UPDATE
-                SET public_key = kyber_one_time_pre_keys.public_key
-            WHERE $7 AND NOT kyber_one_time_pre_keys.is_expired
-                AND kyber_one_time_pre_keys.public_key = EXCLUDED.public_key
-                AND kyber_one_time_pre_keys.signature = EXCLUDED.signature
-                AND kyber_one_time_pre_keys.created_at = EXCLUDED.created_at
-                AND kyber_one_time_pre_keys.hybrid_signature = EXCLUDED.hybrid_signature
+                SET public_key = EXCLUDED.public_key,
+                    signature = EXCLUDED.signature,
+                    created_at = EXCLUDED.created_at,
+                    hybrid_signature = EXCLUDED.hybrid_signature,
+                    uploaded_at = NOW(), is_expired = false, expired_at = NULL
+            WHERE $7 AND kyber_one_time_pre_keys.public_key <> EXCLUDED.public_key
             "#,
         )
         .bind(device_id)
@@ -228,9 +224,6 @@ pub async fn store_prekeys(
         .bind(replace_existing)
         .execute(&mut *db)
         .await?;
-        if replace_existing && inserted.rows_affected() == 0 {
-            return Err(UploadRefusal::ConflictingKeyId.into());
-        }
     }
 
     if replace_existing {

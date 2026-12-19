@@ -1310,7 +1310,6 @@ fn upload_refusal_status(refusal: core::UploadRefusal) -> Status {
     match refusal {
         core::UploadRefusal::TooManyInRequest => Status::invalid_argument(message),
         core::UploadRefusal::TooManyStored => Status::resource_exhausted(message),
-        core::UploadRefusal::ConflictingKeyId => Status::already_exists(message),
     }
 }
 

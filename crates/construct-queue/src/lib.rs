@@ -51,9 +51,9 @@ pub const MAILBOX_MAX_AGE_DAYS: u64 = 7;
 /// second stream entry and sent a second push. Derived, not set: a shorter window reopens that,
 /// and a separate knob would let it drift from the sweep.
 ///
-/// Not the same thing as `sealed:seen` (messaging-service `spent_tag.rs`): a sealed copy's id is
-/// the server's, and a client's sealed retry is resealed with a new delivery tag, so neither
-/// window sees it; that cache only refuses the same sealed bytes twice.
+/// Sealed copies are covered too: their id comes from the sender's delivery tag
+/// (`construct_message::sealed_copy_id`). Until 2026-12-19 it was random, and a separate 24 h cache
+/// of tags, marked before the write, refused repeats.
 pub const MESSAGE_DEDUP_TTL_SECS: u64 =
     MAILBOX_MAX_AGE_DAYS * construct_config::SECONDS_PER_DAY as u64;
 

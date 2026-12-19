@@ -12,7 +12,6 @@ mod receipts;
 mod sealed_ip;
 mod send_checks;
 mod sentinel;
-mod spent_tag;
 mod stream;
 mod token_redeem;
 mod trust;

@@ -244,14 +244,12 @@ async fn sealed_stream_send_does_not_dispatch() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    let tag_hash = hex::encode(Sha256::digest(tag));
     del(
         &mut conn,
         &[
             mailbox,
             window,
-            format!("sealed:exact:{tag_hash}"),
-            format!("sealed:seen:{tag_hash}"),
+            sealed_marker(&recipient.to_string(), "", &tag),
         ],
     )
     .await;

@@ -185,25 +185,130 @@ async fn identical_replacement_retry_keeps_keys_active() {
     f.db.cleanup().await;
 }
 
+/// A device that lost its one-time keys but kept its identity numbers from the start again: the
+/// ids are the old ones, the keys are not. The server must end up with what the device holds now.
+/// Refusing left the old pool in service, and nobody could open a first message written to it
+/// (vault todo 436). The old rows are both kinds a replacement can meet: still served, and retired.
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn conflicting_id_rejects_replacement_without_retiring_the_pool() {
+async fn a_replacement_takes_over_the_ids_it_reuses() {
+    for retired in [false, true] {
+        let f = Fixture::new().await;
+        if retired {
+            f.replace(LEFT).await.unwrap();
+        }
+        let mut classic = Fixture::classic(FIRST);
+        classic.public_key[0] = 0xff;
+        // The signatures do not cover the id, so this is a valid key under the old number.
+        let kyber = KyberOneTimePreKey {
+            key_id: FIRST as u32,
+            ..f.signing.kyber_key(RIGHT as u32, f.created_at)
+        };
+        // The old rows look long uploaded, so a key that kept its place in the queue shows.
+        for table in ["one_time_prekeys", "kyber_one_time_pre_keys"] {
+            sqlx::query(&format!(
+                "UPDATE {table} SET uploaded_at = NOW() - INTERVAL '1 day'"
+            ))
+            .execute(&f.db.pool)
+            .await
+            .unwrap();
+        }
+
+        let counts = upload_prekeys(
+            &f.db.pool,
+            &f.device,
+            std::slice::from_ref(&classic),
+            true,
+            std::slice::from_ref(&kyber),
+        )
+        .await
+        .expect("the device's keys are the ones to serve");
+
+        assert_eq!(counts, (1, 1), "retired={retired}");
+        assert_eq!(f.active().await, (vec![FIRST], vec![FIRST]));
+        let held: (Vec<u8>, Vec<u8>, Vec<u8>, Vec<u8>, bool) = sqlx::query_as(
+            "SELECT c.public_key, k.public_key, k.signature, k.hybrid_signature,
+                    c.expired_at IS NULL AND k.expired_at IS NULL
+                    AND c.uploaded_at > NOW() - INTERVAL '1 hour'
+                    AND k.uploaded_at > NOW() - INTERVAL '1 hour'
+             FROM one_time_prekeys c JOIN kyber_one_time_pre_keys k USING (device_id, key_id)
+             WHERE device_id = $1 AND key_id = $2",
+        )
+        .bind(&f.device)
+        .bind(FIRST)
+        .fetch_one(&f.db.pool)
+        .await
+        .unwrap();
+        assert_eq!(
+            held,
+            (
+                classic.public_key,
+                kyber.public_key,
+                kyber.signature,
+                kyber.hybrid_signature,
+                true
+            )
+        );
+        f.db.cleanup().await;
+    }
+}
+
+/// The answer to a replacement was lost and the device sends the same batch again, but its keys
+/// have left service meanwhile. The batch is accepted and they stay out: a one-time key is given
+/// to one peer. A Kyber key is out once handed out (the classic row is deleted then), either kind
+/// once a later replacement retired it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_retried_replacement_does_not_serve_a_used_key_again() {
     let f = Fixture::new().await;
-    let mut conflict = Fixture::classic(FIRST);
-    conflict.public_key[0] = 0xff;
-    let result = upload_prekeys(
-        &f.db.pool,
-        &f.device,
-        &[conflict],
-        true,
-        &[f.signing.kyber_key(RIGHT as u32, f.created_at)],
+    for (table, left) in [
+        ("kyber_one_time_pre_keys", (vec![FIRST], vec![])),
+        ("one_time_prekeys", (vec![], vec![])),
+    ] {
+        sqlx::query(&format!(
+            "UPDATE {table} SET is_expired = true, expired_at = NOW()"
+        ))
+        .execute(&f.db.pool)
+        .await
+        .unwrap();
+        let counts = (left.0.len() as u32, left.1.len() as u32);
+        assert_eq!(f.replace(FIRST).await.unwrap(), counts, "{table}");
+        assert_eq!(f.active().await, left, "{table}");
+    }
+    f.db.cleanup().await;
+}
+
+/// Only a replacement takes an id over. An append adds keys beside the held ones, and the held
+/// key may be in a bundle a peer has not used yet.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn an_append_leaves_the_key_that_holds_its_id() {
+    let f = Fixture::new().await;
+    let mut classic = Fixture::classic(FIRST);
+    classic.public_key[0] = 0xff;
+    let kyber = KyberOneTimePreKey {
+        key_id: FIRST as u32,
+        ..f.signing.kyber_key(RIGHT as u32, f.created_at)
+    };
+    let counts = upload_prekeys(&f.db.pool, &f.device, &[classic], false, &[kyber]).await;
+    let held: (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT c.public_key, k.public_key
+         FROM one_time_prekeys c JOIN kyber_one_time_pre_keys k USING (device_id, key_id)
+         WHERE device_id = $1 AND key_id = $2",
     )
-    .await;
+    .bind(&f.device)
+    .bind(FIRST)
+    .fetch_one(&f.db.pool)
+    .await
+    .unwrap();
+    assert_eq!(counts.unwrap(), (1, 1));
     assert_eq!(
-        result.unwrap_err().downcast::<UploadRefusal>().unwrap(),
-        UploadRefusal::ConflictingKeyId,
+        held,
+        (
+            Fixture::classic(FIRST).public_key,
+            f.signing.kyber_key(FIRST as u32, f.created_at).public_key
+        )
     );
-    assert_eq!(f.active().await, (vec![FIRST], vec![FIRST]));
     f.db.cleanup().await;
 }
 

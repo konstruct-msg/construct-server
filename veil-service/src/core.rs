@@ -16,6 +16,7 @@ use base64::Engine;
 use construct_server_shared::db::DbPool;
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
+use tonic::Status;
 use uuid::Uuid;
 
 /// Default capability validity: 60 days (aligned with Let's Encrypt rotation).
@@ -130,6 +131,24 @@ pub enum IssueError {
     RelayAddressRequired,
 }
 
+/// What the client is told. `NOT_FOUND` means one thing: no front is configured under the address
+/// the client named. On it a client stops asking by that front until it restarts (construct-docs
+/// `decisions/short-wait-only-with-somewhere-to-go.md`), so no other refusal may carry it. Until
+/// 2026-12-19 it was `INVALID_ARGUMENT`, the same as for a malformed key, and a retired front was
+/// asked for again and again.
+impl From<IssueError> for Status {
+    fn from(error: IssueError) -> Self {
+        let message = error.to_string();
+        match error {
+            IssueError::UnknownRelay(_) => Status::not_found(message),
+            IssueError::NoRelaysConfigured => Status::failed_precondition(message),
+            IssueError::InvalidVeilPk(_)
+            | IssueError::InvalidRole(_)
+            | IssueError::RelayAddressRequired => Status::invalid_argument(message),
+        }
+    }
+}
+
 #[derive(thiserror::Error, Debug)]
 pub enum VoucherError {
     #[error("no relays configured")]
@@ -234,6 +253,11 @@ pub fn resolve_primary_relay<'a>(
     relays: &'a HashMap<String, RelayInfo>,
     requested: &str,
 ) -> Result<&'a str, IssueError> {
+    // Before the name: an empty registry knows no front at all, and answering "unknown" to each
+    // name would have every client give up on every front it holds.
+    if relays.is_empty() {
+        return Err(IssueError::NoRelaysConfigured);
+    }
     let requested = requested.trim();
     if !requested.is_empty() {
         return relays
@@ -241,9 +265,9 @@ pub fn resolve_primary_relay<'a>(
             .map(|(k, _)| k.as_str())
             .ok_or_else(|| IssueError::UnknownRelay(requested.to_string()));
     }
-    match relays.len() {
-        0 => Err(IssueError::NoRelaysConfigured),
-        1 => Ok(relays.keys().next().map(|s| s.as_str()).expect("len==1")),
+    let mut addresses = relays.keys();
+    match (addresses.next(), addresses.next()) {
+        (Some(only), None) => Ok(only.as_str()),
         _ => Err(IssueError::RelayAddressRequired),
     }
 }
@@ -1130,6 +1154,31 @@ mod tests {
             Err(IssueError::UnknownRelay(r)) => assert_eq!(r, "ghost:443"),
             other => panic!("expected UnknownRelay, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn only_an_unknown_relay_is_answered_not_found() {
+        use tonic::Code;
+
+        let relays = relay_set(&["a:1", "b:1"]);
+        let refused =
+            |requested| Status::from(resolve_primary_relay(&relays, requested).unwrap_err());
+        assert_eq!(refused("ghost:443").code(), Code::NotFound);
+        assert_eq!(refused("").code(), Code::InvalidArgument);
+
+        assert_eq!(
+            Status::from(IssueError::InvalidVeilPk(3)).code(),
+            Code::InvalidArgument
+        );
+        assert_eq!(
+            Status::from(IssueError::InvalidRole(9)).code(),
+            Code::InvalidArgument
+        );
+        // Every front is gone from the registry: an operator's mistake, not a retired front.
+        assert_eq!(
+            Status::from(resolve_primary_relay(&HashMap::new(), "a:1").unwrap_err()).code(),
+            Code::FailedPrecondition
+        );
     }
 
     #[test]
