@@ -26,8 +26,7 @@ pub fn stream_id(id: &str) -> Option<(u64, u64)> {
 
 /// The rule, on what `XINFO STREAM` said and the mailbox cap.
 ///
-/// - The largest deleted id is newer than the cursor: the age sweep records what it trims there
-///   (`record_deleted`), XDEL moves it itself.
+/// - The largest deleted id is newer than the cursor. The age sweep and XDEL update this mark.
 /// - `MAXLEN ~` on XADD trims a full mailbox and records nothing. So a stream at its cap that has
 ///   lost entries, read from a cursor older than everything it holds, is reported too: it may be
 ///   an over-report, never a gap hidden.
@@ -90,17 +89,6 @@ pub fn parse_xinfo_stream(reply: &redis::Value) -> StreamInfo {
         }
     }
     info
-}
-
-/// The id of the first entry of an `XRANGE`/`XREVRANGE` reply.
-pub fn first_entry_id(reply: &redis::Value) -> Option<String> {
-    match reply {
-        redis::Value::Array(entries) => match entries.first()? {
-            redis::Value::Array(entry) => entry.first().and_then(text),
-            _ => None,
-        },
-        _ => None,
-    }
 }
 
 fn int(value: &redis::Value) -> u64 {

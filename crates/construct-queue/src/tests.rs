@@ -1222,7 +1222,7 @@ async fn mailbox_gap_names_what_the_age_sweep_trimmed_after_the_cursor() {
     use std::time::{SystemTime, UNIX_EPOCH};
     let user = "test_mailbox_gap_user";
     let device = "test_mailbox_gap_dev";
-    let mut queue = mailbox_queue(false).await;
+    let mut queue = age_sweep_queue("gap").await;
     clear_mailbox(&mut queue, user, &[device]).await;
     let key = format!(
         "{}:offline:{}:{}",
@@ -1233,11 +1233,12 @@ async fn mailbox_gap_names_what_the_age_sweep_trimmed_after_the_cursor() {
         .unwrap()
         .as_millis() as u64;
 
-    // Two a month old, two from now.
+    // Two just beyond the seven-day cutoff, two still inside it.
+    let cutoff = now_ms - 7 * 86_400_000;
     let stamps = [
-        1_700_000_000_000u64,
-        1_700_000_001_000,
-        now_ms - 2000,
+        cutoff - 120_000,
+        cutoff - 60_000,
+        cutoff + 60_000,
         now_ms - 1000,
     ];
     let mut ids = Vec::new();
@@ -1252,9 +1253,12 @@ async fn mailbox_gap_names_what_the_age_sweep_trimmed_after_the_cursor() {
             .expect("XADD failed");
         ids.push(id);
     }
-    let before = "1699999999999-0";
+    let before = format!("{}-0", cutoff - 180_000);
     assert_eq!(
-        queue.mailbox_gap(user, Some(device), before).await.unwrap(),
+        queue
+            .mailbox_gap(user, Some(device), &before)
+            .await
+            .unwrap(),
         None,
         "nothing deleted yet: an old cursor alone is no gap"
     );
@@ -1263,10 +1267,10 @@ async fn mailbox_gap_names_what_the_age_sweep_trimmed_after_the_cursor() {
         .trim_streams_by_age(crate::MAILBOX_MAX_AGE_DAYS * 86_400)
         .await
         .expect("age sweep failed");
-    assert!(removed >= 2);
+    assert_eq!(removed, 2);
 
     let gap = queue
-        .mailbox_gap(user, Some(device), before)
+        .mailbox_gap(user, Some(device), &before)
         .await
         .unwrap()
         .expect("trimmed after the cursor: a gap");
@@ -1283,14 +1287,90 @@ async fn mailbox_gap_names_what_the_age_sweep_trimmed_after_the_cursor() {
     );
     assert_eq!(
         queue
-            .mailbox_gap("test_mailbox_gap_nobody", Some("none"), before)
+            .mailbox_gap("test_mailbox_gap_nobody", Some("none"), &before)
             .await
             .unwrap(),
         None,
         "no stream at all is no gap"
     );
 
+    let _: i64 = redis::cmd("XDEL")
+        .arg(&key)
+        .arg(&ids[3])
+        .query_async(queue.client.connection_mut())
+        .await
+        .unwrap();
+    // Advance the simulated retention cutoff so the prior sweep's first
+    // survivor expires. The newer deletion must remain the watermark.
+    let removed = queue
+        .trim_streams_by_age(crate::MAILBOX_MAX_AGE_DAYS * 86_400 - 120)
+        .await
+        .unwrap();
+    assert_eq!(removed, 1);
+    let gap = queue
+        .mailbox_gap(user, Some(device), &ids[2])
+        .await
+        .unwrap()
+        .expect("an age sweep cannot move the watermark back before a newer XDEL");
+    assert_eq!(gap.resumes_at, "");
+
     clear_mailbox(&mut queue, user, &[device]).await;
+}
+
+async fn age_sweep_queue(scenario: &str) -> MessageQueue {
+    let prefix = format!("test_mailbox_age_{}_{scenario}", std::process::id());
+    MessageQueue::new(QueueConfig {
+        delivery_queue_prefix: &prefix,
+        ..test_queue_config(&test_redis_url())
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+#[ignore = "requires Redis"]
+async fn mailbox_age_sweep_reports_a_refused_stream_and_trims_the_others() {
+    let mut queue = age_sweep_queue("refused").await;
+    let mut conn = queue.clone_redis_connection();
+    let prefix = &queue.delivery_queue_prefix;
+    let good = format!("{prefix}:offline:good");
+    let bad = format!("{prefix}:offline:bad");
+    let _: () = redis::cmd("DEL")
+        .arg(&good)
+        .arg(&bad)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: String = redis::cmd("XADD")
+        .arg((&good, "1-0", "payload", "old"))
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let _: () = redis::cmd("SET")
+        .arg(&bad)
+        .arg("not a stream")
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    let age = MAILBOX_MAX_AGE_DAYS * 86_400;
+    let failed = queue.trim_streams_by_age(age).await;
+    let gap = queue.mailbox_gap("good", None, "0-0").await.unwrap();
+    let _: () = redis::cmd("DEL")
+        .arg(&bad)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+    let idle = queue.trim_streams_by_age(age).await.unwrap();
+    let _: () = redis::cmd("DEL")
+        .arg(&good)
+        .query_async(&mut conn)
+        .await
+        .unwrap();
+
+    failed.expect_err("a Redis error must not look like a completed sweep");
+    assert_eq!(gap.unwrap().resumes_at, "");
+    assert_eq!(idle, 0, "a healthy sweep may have nothing to remove");
 }
 
 #[tokio::test]

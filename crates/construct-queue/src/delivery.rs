@@ -619,26 +619,56 @@ impl<'a> DeliveryManager<'a> {
         Ok(deleted)
     }
 
-    /// Trim all offline message streams to remove entries older than `max_age_seconds`.
-    ///
-    /// Uses Redis SCAN to find all stream keys matching the offline queue pattern,
-    /// then applies XTRIM MINID for time-based expiry.
-    /// This is O(N) over total message count — run periodically (e.g., every 1 hour).
+    /// Trim all offline mailbox streams to the retention cutoff. Keep scanning
+    /// after a stream fails and report any failed work at the end.
     pub(crate) async fn trim_streams_by_age(&mut self, max_age_seconds: u64) -> Result<u64> {
         use std::time::{SystemTime, UNIX_EPOCH};
 
+        // Keep the trim and its gap watermark in one Redis operation. Redis
+        // does not move max-deleted-entry-id for XTRIM. An XADD, XDEL, or a
+        // second sweep cannot interleave with the read and update here.
+        let trim = redis::Script::new(
+            r#"
+            local key, minid = KEYS[1], ARGV[1]
+            local old = redis.call('XREVRANGE', key, '(' .. minid, '-', 'COUNT', 1)
+            if #old == 0 then return 0 end
+            local removed = old[1][1]
+
+            local info = redis.call('XINFO', 'STREAM', key)
+            local last, deleted
+            for i = 1, #info, 2 do
+                if info[i] == 'last-generated-id' then last = info[i + 1] end
+                if info[i] == 'max-deleted-entry-id' then deleted = info[i + 1] end
+            end
+
+            -- Compare both u64 components without rounding through Lua numbers.
+            local function order(id)
+                local ms, seq = string.match(id, '^(%d+)-(%d+)$')
+                return string.rep('0', 20 - #ms) .. ms .. string.rep('0', 20 - #seq) .. seq
+            end
+            local record_gap = order(deleted) < order(removed)
+            if record_gap and not redis.acl_check_cmd('XSETID', key, last, 'MAXDELETEDID', removed) then
+                return redis.error_reply('NOPERM mailbox age sweep cannot record the gap')
+            end
+
+            local trimmed = redis.call('XTRIM', key, 'MINID', minid)
+            if trimmed > 0 and record_gap then
+                redis.call('XSETID', key, last, 'MAXDELETEDID', removed)
+            end
+            return trimmed
+            "#,
+        );
         let cutoff_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .context("System time error")?
             .as_millis()
             .saturating_sub(max_age_seconds as u128 * 1000) as u64;
-
-        // MINID format: "{milliseconds_timestamp}-0"
-        let minid = format!("{}-0", cutoff_ms);
+        let minid = format!("{cutoff_ms}-0");
         let pattern = format!("{}:offline:*", self.delivery_queue_prefix);
-
         let mut cursor: u64 = 0;
         let mut total_trimmed: u64 = 0;
+        let mut failed_streams = 0;
+        let mut first_error = None;
 
         loop {
             let (next_cursor, keys): (u64, Vec<String>) = redis::cmd("SCAN")
@@ -649,38 +679,22 @@ impl<'a> DeliveryManager<'a> {
                 .arg(100u64)
                 .query_async(self.client.connection_mut())
                 .await
-                .context("SCAN failed")?;
+                .with_context(|| {
+                    format!("Mailbox age sweep SCAN failed after trimming {total_trimmed} entries")
+                })?;
 
             for key in keys {
-                // The newest entry this trim removes, read first: XTRIM does not move the
-                // stream's `max-deleted-entry-id` (only XDEL does), and that mark is how a
-                // reader learns it lost messages (`mailbox_gap`).
-                let newest_removed: Option<String> = redis::cmd("XREVRANGE")
-                    .arg(&key)
-                    .arg(format!("({minid}"))
-                    .arg("-")
-                    .arg("COUNT")
-                    .arg(1u64)
-                    .query_async::<redis::Value>(self.client.connection_mut())
-                    .await
-                    .ok()
-                    .and_then(|v| crate::gap::first_entry_id(&v));
-                let trimmed: i64 = redis::cmd("XTRIM")
-                    .arg(&key)
-                    .arg("MINID")
+                match trim
+                    .key(key)
                     .arg(&minid)
-                    .query_async(self.client.connection_mut())
+                    .invoke_async::<u64>(self.client.connection_mut())
                     .await
-                    .unwrap_or(0);
-                total_trimmed += trimmed as u64;
-                if trimmed > 0
-                    && let Some(removed) = newest_removed
-                    && let Err(e) = self.record_deleted(&key, &removed).await
                 {
-                    tracing::warn!(
-                        error = %e,
-                        "mailbox trim not recorded — a gap there goes unreported",
-                    );
+                    Ok(trimmed) => total_trimmed += trimmed,
+                    Err(error) => {
+                        failed_streams += 1;
+                        first_error.get_or_insert(error);
+                    }
                 }
             }
 
@@ -690,42 +704,12 @@ impl<'a> DeliveryManager<'a> {
             }
         }
 
-        Ok(total_trimmed)
-    }
-
-    /// Raise the stream's `max-deleted-entry-id` to `removed` (never lower it) with `XSETID`,
-    /// which needs the current last id: read just before, retried once if an XADD landed between.
-    async fn record_deleted(&mut self, key: &str, removed: &str) -> Result<()> {
-        for _ in 0..2 {
-            let info: redis::Value = redis::cmd("XINFO")
-                .arg("STREAM")
-                .arg(key)
-                .query_async(self.client.connection_mut())
-                .await
-                .context("XINFO STREAM failed")?;
-            let stream = crate::gap::parse_xinfo_stream(&info);
-            let Some(last) = stream.last_generated else {
-                return Ok(());
-            };
-            let already = stream
-                .max_deleted
-                .as_deref()
-                .and_then(crate::gap::stream_id);
-            if already >= crate::gap::stream_id(removed) {
-                return Ok(());
-            }
-            let set: redis::RedisResult<()> = redis::cmd("XSETID")
-                .arg(key)
-                .arg(&last)
-                .arg("MAXDELETEDID")
-                .arg(removed)
-                .query_async(self.client.connection_mut())
-                .await;
-            if set.is_ok() {
-                return Ok(());
-            }
+        if let Some(error) = first_error {
+            return Err(error).with_context(|| {
+                format!("Mailbox age sweep failed on {failed_streams} streams, trimmed {total_trimmed} entries")
+            });
         }
-        anyhow::bail!("XSETID did not take")
+        Ok(total_trimmed)
     }
 
     /// Purge all messages from `sender_id` out of `recipient_id`'s Redis streams.
