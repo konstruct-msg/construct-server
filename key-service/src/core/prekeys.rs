@@ -1,21 +1,20 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use sqlx::{PgConnection, PgPool};
+use sqlx::{PgConnection, PgExecutor, PgPool, Postgres, Transaction};
 
 use super::keys::{
     KYBER_SPK_MAX_AGE_SECS, KyberOneTimePreKey, OneTimePreKey, check_kyber_prekey_hybrid_v2,
     check_kyber_prekey_v2, now_secs,
 };
 
+#[cfg(test)]
+#[path = "prekeys_contract.rs"]
+mod contracts;
+
 // ============================================================================
 // One-Time Pre-Key Management
 // ============================================================================
 
-/// Upload one-time pre-keys for a device.
-/// If `replace_existing` is true, all existing keys for the device are
-/// atomically deleted before the new batch is inserted (stale pool recovery).
-/// If `kyber_pre_keys` is non-empty, those are also inserted into `kyber_one_time_pre_keys`.
-/// Returns `(classic_count, kyber_count)`.
 /// One-time keys of each kind (classic, Kyber) one `UploadPreKeys` may carry. Clients send 50–100.
 pub const MAX_PREKEYS_PER_UPLOAD: usize = 200;
 /// Active one-time keys of each kind a device may hold. Clients keep about a hundred.
@@ -31,14 +30,36 @@ pub fn replace_allowed(count: i64) -> bool {
     count <= MAX_REPLACES_PER_HOUR
 }
 
-/// Why an upload is refused before anything is written.
+/// Why the upload cannot be committed.
 #[derive(Debug, PartialEq, Eq)]
 pub enum UploadRefusal {
     /// More keys in this request than one upload may carry.
     TooManyInRequest,
     /// The device would hold more active keys than it may.
     TooManyStored,
+    /// Replacement tried to reuse an ID with different material or an expired row.
+    ConflictingKeyId,
 }
+
+impl std::fmt::Display for UploadRefusal {
+    fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyInRequest => write!(
+                out,
+                "at most {MAX_PREKEYS_PER_UPLOAD} one-time keys of each kind per upload"
+            ),
+            Self::TooManyStored => write!(
+                out,
+                "a device holds at most {MAX_STORED_PREKEYS} active one-time keys of each kind"
+            ),
+            Self::ConflictingKeyId => {
+                out.write_str("replacement reuses an existing or expired key ID")
+            }
+        }
+    }
+}
+
+impl std::error::Error for UploadRefusal {}
 
 /// Whether an upload of `new_*` keys fits, given what the device holds now. `replace_existing`
 /// expires what it holds first, so then only the new keys count.
@@ -68,43 +89,65 @@ pub fn upload_allowed(
     Ok(())
 }
 
-/// Active one-time keys the device holds now, classic and Kyber.
-pub async fn active_prekey_counts(db: &PgPool, device_id: &str) -> Result<(i64, i64)> {
-    let classic: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM one_time_prekeys WHERE device_id = $1 AND is_expired = false",
+/// Active one-time keys the device holds now, classic and Kyber, from one snapshot.
+pub async fn active_prekey_counts<'a>(
+    db: impl PgExecutor<'a>,
+    device_id: &str,
+) -> Result<(i64, i64)> {
+    Ok(sqlx::query_as(
+        "SELECT
+           (SELECT COUNT(*) FROM one_time_prekeys WHERE device_id = $1 AND NOT is_expired),
+           (SELECT COUNT(*) FROM kyber_one_time_pre_keys WHERE device_id = $1 AND NOT is_expired)",
     )
     .bind(device_id)
     .fetch_one(db)
-    .await?;
-    let kyber: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM kyber_one_time_pre_keys WHERE device_id = $1 AND is_expired = false",
-    )
-    .bind(device_id)
-    .fetch_one(db)
-    .await?;
-    Ok((classic, kyber))
+    .await?)
 }
 
-pub async fn upload_prekeys(
-    db: &PgPool,
+/// Lock the device row first, before taking any one-time key locks. Serializes
+/// writers for the same device while allowing ordinary readers to see committed keys.
+pub async fn begin_device_key_update<'a>(
+    db: &'a PgPool,
+    device_id: &str,
+) -> Result<Transaction<'a, Postgres>> {
+    let mut tx = db.begin().await?;
+    sqlx::query_scalar::<_, String>(
+        "SELECT device_id FROM devices
+         WHERE device_id = $1 AND is_active = true
+         FOR NO KEY UPDATE",
+    )
+    .bind(device_id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(|| anyhow::anyhow!("Device not found or inactive"))?;
+    Ok(tx)
+}
+
+/// Write both pools in a transaction opened with `begin_device_key_update`.
+/// Keep any active, identical keys named in a replacement so a retry does not
+/// expire its own batch. A read sees either committed pool, never partial writes.
+pub async fn store_prekeys(
+    tx: &mut Transaction<'_, Postgres>,
     device_id: &str,
     prekeys: &[OneTimePreKey],
     replace_existing: bool,
     kyber_pre_keys: &[KyberOneTimePreKey],
 ) -> Result<(u32, u32)> {
-    // Verify device exists
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id = $1 AND is_active = true)",
-    )
-    .bind(device_id)
-    .fetch_one(db)
-    .await?;
+    let db = &mut **tx;
+    let (held_classic, held_kyber) = if replace_existing {
+        (0, 0)
+    } else {
+        active_prekey_counts(&mut *db, device_id).await?
+    };
+    upload_allowed(
+        held_classic,
+        held_kyber,
+        prekeys.len(),
+        kyber_pre_keys.len(),
+        replace_existing,
+    )?;
 
-    if !exists {
-        anyhow::bail!("Device not found or inactive");
-    }
-
-    // Verify every Kyber key before any DB write: both signatures over the v2 sign-message.
+    // Verify every Kyber key before any one-time key write: both signatures over the v2 sign-message.
     // The hybrid one is required, not optional — a PQXDH v2 initiator uses a one-time key only
     // when both verify, so a key without it would be served and never used. The hybrid identity
     // key is read from the row, which is why the handler stores a hybrid identity sent in the
@@ -114,7 +157,7 @@ pub async fn upload_prekeys(
             "SELECT verifying_key, hybrid_identity_key FROM devices WHERE device_id = $1 AND is_active = true",
         )
         .bind(device_id)
-        .fetch_one(db)
+        .fetch_one(&mut *db)
         .await
         .map_err(|_| anyhow::anyhow!("Failed to fetch device verifying key"))?;
 
@@ -137,56 +180,43 @@ pub async fn upload_prekeys(
         }
     }
 
-    // If replace_existing, soft-expire all current active keys instead of hard-deleting.
-    // Keys are kept for 48 hours so any in-flight prekey messages can still be delivered.
-    // Hard cleanup happens via cleanup_expired_otpks() on a schedule.
-    if replace_existing {
-        sqlx::query(
-            "UPDATE one_time_prekeys
-             SET is_expired = true, expired_at = NOW()
-             WHERE device_id = $1 AND is_expired = false",
-        )
-        .bind(device_id)
-        .execute(db)
-        .await?;
-        sqlx::query(
-            "UPDATE kyber_one_time_pre_keys
-             SET is_expired = true, expired_at = NOW()
-             WHERE device_id = $1 AND is_expired = false",
-        )
-        .bind(device_id)
-        .execute(db)
-        .await?;
-        tracing::info!(
-            device_hash = %construct_config::log_id(device_id),
-            "Soft-expired stale OTPK pool (replace_existing=true)",
-        );
-    }
-
     // Insert classic pre-keys
     for prekey in prekeys {
-        sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO one_time_prekeys (device_id, key_id, public_key)
             VALUES ($1, $2, $3)
-            ON CONFLICT (device_id, key_id) DO NOTHING
+            ON CONFLICT (device_id, key_id) DO UPDATE
+                SET public_key = one_time_prekeys.public_key
+            WHERE $4 AND NOT one_time_prekeys.is_expired
+                AND one_time_prekeys.public_key = EXCLUDED.public_key
             "#,
         )
         .bind(device_id)
         .bind(prekey.key_id as i32)
         .bind(&prekey.public_key)
-        .execute(db)
+        .bind(replace_existing)
+        .execute(&mut *db)
         .await?;
+        if replace_existing && inserted.rows_affected() == 0 {
+            return Err(UploadRefusal::ConflictingKeyId.into());
+        }
     }
 
     // Insert Kyber OTPKs
     for kk in kyber_pre_keys {
-        sqlx::query(
+        let inserted = sqlx::query(
             r#"
             INSERT INTO kyber_one_time_pre_keys
                 (device_id, key_id, public_key, signature, created_at, hybrid_signature)
             VALUES ($1, $2, $3, $4, $5, $6)
-            ON CONFLICT (device_id, key_id) DO NOTHING
+            ON CONFLICT (device_id, key_id) DO UPDATE
+                SET public_key = kyber_one_time_pre_keys.public_key
+            WHERE $7 AND NOT kyber_one_time_pre_keys.is_expired
+                AND kyber_one_time_pre_keys.public_key = EXCLUDED.public_key
+                AND kyber_one_time_pre_keys.signature = EXCLUDED.signature
+                AND kyber_one_time_pre_keys.created_at = EXCLUDED.created_at
+                AND kyber_one_time_pre_keys.hybrid_signature = EXCLUDED.hybrid_signature
             "#,
         )
         .bind(device_id)
@@ -195,28 +225,60 @@ pub async fn upload_prekeys(
         .bind(&kk.signature)
         .bind(kk.created_at as i64)
         .bind(&kk.hybrid_signature)
-        .execute(db)
+        .bind(replace_existing)
+        .execute(&mut *db)
+        .await?;
+        if replace_existing && inserted.rows_affected() == 0 {
+            return Err(UploadRefusal::ConflictingKeyId.into());
+        }
+    }
+
+    if replace_existing {
+        // Bundle requests skip locked prekey rows, so retire the old keys
+        // after inserting the new ones. Keep retired rows for 48 hours.
+        let classic_ids: Vec<i32> = prekeys.iter().map(|k| k.key_id as i32).collect();
+        let kyber_ids: Vec<i32> = kyber_pre_keys.iter().map(|k| k.key_id as i32).collect();
+        sqlx::query(
+            "UPDATE one_time_prekeys SET is_expired = true, expired_at = NOW()
+             WHERE device_id = $1 AND NOT is_expired AND key_id <> ALL($2)",
+        )
+        .bind(device_id)
+        .bind(&classic_ids)
+        .execute(&mut *db)
+        .await?;
+        sqlx::query(
+            "UPDATE kyber_one_time_pre_keys SET is_expired = true, expired_at = NOW()
+             WHERE device_id = $1 AND NOT is_expired AND key_id <> ALL($2)",
+        )
+        .bind(device_id)
+        .bind(&kyber_ids)
+        .execute(&mut *db)
         .await?;
     }
 
-    // Return active counts
-    let classic_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM one_time_prekeys WHERE device_id = $1 AND is_expired = false",
+    let (classic, kyber) = active_prekey_counts(&mut *db, device_id).await?;
+    Ok((classic as u32, kyber as u32))
+}
+
+#[cfg(test)]
+pub async fn upload_prekeys(
+    db: &PgPool,
+    device_id: &str,
+    prekeys: &[OneTimePreKey],
+    replace_existing: bool,
+    kyber_pre_keys: &[KyberOneTimePreKey],
+) -> Result<(u32, u32)> {
+    let mut tx = begin_device_key_update(db, device_id).await?;
+    let counts = store_prekeys(
+        &mut tx,
+        device_id,
+        prekeys,
+        replace_existing,
+        kyber_pre_keys,
     )
-    .bind(device_id)
-    .fetch_one(db)
     .await?;
-
-    let kyber_count: i64 = sqlx::query_scalar(
-        "SELECT COUNT(*) FROM kyber_one_time_pre_keys WHERE device_id = $1 AND is_expired = false",
-    )
-    .bind(device_id)
-    .fetch_one(db)
-    .await?;
-
-    construct_metrics::OTPK_UPLOADED_TOTAL.inc_by(prekeys.len() as u64);
-
-    Ok((classic_count as u32, kyber_count as u32))
+    tx.commit().await?;
+    Ok(counts)
 }
 
 /// Get count of remaining one-time pre-keys

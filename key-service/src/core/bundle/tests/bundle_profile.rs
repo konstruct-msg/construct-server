@@ -2,6 +2,7 @@
 use super::*;
 use crate::core::keys::{KyberOneTimePreKey, OneTimePreKey};
 use crate::core::prekeys::active_prekey_counts;
+use crate::core::test_support::postgres;
 use anyhow::{Context, ensure};
 use std::{future::Future, time::Instant};
 
@@ -10,9 +11,6 @@ mod allocations {
     #[global_allocator]
     static COUNTING: construct_measure::CountingAllocator = construct_measure::CountingAllocator;
 }
-#[path = "../../../../../shared/test_support/postgres.rs"]
-mod postgres;
-
 #[derive(Default)]
 struct Measurements {
     calls: usize,
