@@ -183,12 +183,6 @@ impl MessageQueue {
             .await
     }
 
-    pub async fn is_token_invalidated(&mut self, jti: &str) -> Result<bool> {
-        tokens::TokenManager::new(&mut self.client)
-            .is_token_invalidated(jti)
-            .await
-    }
-
     pub async fn mark_device_revoked(&mut self, device_id: &str, ttl_seconds: i64) -> Result<()> {
         tokens::TokenManager::new(&mut self.client)
             .mark_device_revoked(device_id, ttl_seconds)

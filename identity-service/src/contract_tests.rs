@@ -27,6 +27,7 @@ mod faulty_redis;
 mod grpc_support;
 mod join_contracts;
 mod recovery_contracts;
+mod verify_token;
 
 struct Fixture {
     service: IdentityGrpcService,
@@ -51,9 +52,20 @@ impl Fixture {
             .expect("Redis required");
         let auth_manager =
             Arc::new(construct_server_shared::auth::AuthManager::new(&config).unwrap());
+        let pool = Arc::new(pool);
+        let revocation = RevocationCheck::new(
+            pool.clone(),
+            Some(
+                construct_redis::manager_for(
+                    redis::Client::open(config.redis_url.as_str()).unwrap(),
+                )
+                .await
+                .unwrap(),
+            ),
+        );
         let service = IdentityGrpcService {
             context: Arc::new(IdentityServiceContext {
-                db_pool: Arc::new(pool),
+                db_pool: pool,
                 queue: Arc::new(Mutex::new(queue)),
                 auth_manager,
                 config,
@@ -65,6 +77,7 @@ impl Fixture {
                 token_issuer_key_version: 7,
                 notification_client: None,
             }),
+            revocation,
             veil_bridge_cert: None,
             token_issuer_key: Some([23; 32]),
             token_issuance_max_per_hour: 24,
@@ -1340,14 +1353,10 @@ async fn recover(f: &Fixture, user: Uuid) -> Result<proto::RecoverAccountRespons
 }
 
 /// The layer as `main` builds it, on the same stores.
-async fn guard(f: &Fixture) -> RevocationLayer {
-    let client = redis::Client::open(f.service.context.config.redis_url.as_str()).unwrap();
+fn guard(f: &Fixture) -> RevocationLayer {
     RevocationLayer::new(
         f.service.context.auth_manager.clone(),
-        RevocationCheck::new(
-            f.service.context.db_pool.clone(),
-            Some(construct_redis::manager_for(client).await.unwrap()),
-        ),
+        f.service.revocation.clone(),
     )
     .with_open_methods(RPCS_THAT_DO_NOT_READ_THE_BEARER)
 }
@@ -1512,7 +1521,7 @@ async fn a_revoked_devices_token_can_no_longer_act_on_the_account() {
     let mut f = Fixture::new().await;
     let (user, _, primary_token, stolen, stolen_token) =
         account_with_a_revoked_device(&mut f).await;
-    let guard = guard(&f).await;
+    let guard = guard(&f);
     let users = guard.layer(UserServiceServer::new(f.service.clone()));
     let devices = guard.layer(proto::device_service_server::DeviceServiceServer::new(
         f.service.clone(),
@@ -1581,11 +1590,9 @@ async fn a_removed_device_still_learns_it_was_removed() {
     // What an old client still holds is a refresh token signed before kinds; any token signed by
     // us that names the device reads the same row.
     let refresh = stolen_token.clone();
-    let auth = guard(&f)
-        .await
-        .layer(proto::auth_service_server::AuthServiceServer::new(
-            f.service.clone(),
-        ));
+    let auth = guard(&f).layer(proto::auth_service_server::AuthServiceServer::new(
+        f.service.clone(),
+    ));
     let (code, headers) = grpc_support::call(
         auth,
         &format!("{AUTH}/RefreshToken"),
@@ -1734,9 +1741,7 @@ async fn recovery_takes_every_old_device_out_of_messaging_and_the_rest() {
         "messaging reads this marker: without it the old device's token still reads the mailbox"
     );
 
-    let users = guard(&f)
-        .await
-        .layer(UserServiceServer::new(f.service.clone()));
+    let users = guard(&f).layer(UserServiceServer::new(f.service.clone()));
     let export = proto::ExportUserDataRequest::default();
     let path = format!("{USER}/ExportUserData");
     assert_eq!(

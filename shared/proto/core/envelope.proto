@@ -133,6 +133,12 @@ message Envelope {
 }
 
 // ContentType - Type of message content
+//
+// Numbering: a reader that meets a type it does not know inside a KNST frame (byte 5) decides by
+// the number. From 128 up the type is silent and is dropped; below 128 it is a message the reader
+// cannot show, and a placeholder says so. So a new silent type takes a number from 128 up and a
+// new visible one a number below; numbers already given keep their meaning.
+// conformance/knst_content_types.json `first_silent_number` carries the boundary.
 enum ContentType {
   // Unspecified content type (must be 0)
   CONTENT_TYPE_UNSPECIFIED = 0;

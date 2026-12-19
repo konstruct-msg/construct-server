@@ -671,32 +671,16 @@ impl KeyService for KeyGrpcService {
             ));
         }
 
-        // Bounded before anything is converted, verified or written.
-        let (held_classic, held_kyber) =
-            core::active_prekey_counts(&self.context.db, &req.device_id)
-                .await
-                .map_err(|e| Status::internal(e.to_string()))?;
-        match core::upload_allowed(
-            held_classic,
-            held_kyber,
+        // Bound each batch before conversion and signature verification. The
+        // stored-key limit is checked again inside the device transaction.
+        core::upload_allowed(
+            0,
+            0,
             req.pre_keys.len(),
             req.kyber_pre_keys.len(),
             req.replace_existing,
-        ) {
-            Ok(()) => {}
-            Err(core::UploadRefusal::TooManyInRequest) => {
-                return Err(Status::invalid_argument(format!(
-                    "at most {} one-time keys of each kind per upload",
-                    core::MAX_PREKEYS_PER_UPLOAD
-                )));
-            }
-            Err(core::UploadRefusal::TooManyStored) => {
-                return Err(Status::resource_exhausted(format!(
-                    "a device holds at most {} active one-time keys of each kind",
-                    core::MAX_STORED_PREKEYS
-                )));
-            }
-        }
+        )
+        .map_err(upload_refusal_status)?;
 
         // A replacing upload retires everything held, and retired rows stay 48 hours: counted
         // per device per hour. Fails closed — a replace is rare, and appending is not limited.
@@ -754,12 +738,9 @@ impl KeyService for KeyGrpcService {
         let spk_hybrid_sig = req.signed_pre_key_hybrid_signature.clone();
         let kyber_spk_hybrid_sig = req.kyber_signed_pre_key_hybrid_signature.clone();
 
-        // The classic and Kyber SPKs are stored in one transaction: a Kyber key the server refuses
-        // must not leave the classic SPK rotated behind it (the device keeps its old one).
-        let mut tx = self
-            .context
-            .db
-            .begin()
+        // All device key writes in this RPC commit together. The device row is
+        // locked before any prekey row so replace and append cannot interleave.
+        let mut tx = core::begin_device_key_update(&self.context.db, &req.device_id)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
@@ -770,8 +751,7 @@ impl KeyService for KeyGrpcService {
                 public_key: spk.public_key,
                 signature: spk.signature,
             };
-            // None: the hybrid SPK signature is set separately by store_hybrid_identity below
-            // (lockstep), so the rotation clears the column and the COALESCE re-sets it.
+            // store_hybrid_identity sets the signature against the rotated key in this transaction.
             core::rotate_signed_prekey(&mut tx, &req.device_id, &signed_key, None)
                 .await
                 .map(|_| ())
@@ -794,10 +774,6 @@ impl KeyService for KeyGrpcService {
             .map_err(|e| Status::internal(e.to_string()))?;
         }
 
-        tx.commit()
-            .await
-            .map_err(|e| Status::internal(e.to_string()))?;
-
         // Handle optional hybrid PQ identity (Ed25519 + ML-DSA-65). Capability-gated:
         // only runs when a hybrid_identity_key is present. Runs AFTER SPK / Kyber SPK
         // rotation so the hybrid signatures bind the freshly-stored prekeys (lockstep).
@@ -809,7 +785,7 @@ impl KeyService for KeyGrpcService {
                 kyber_pre_key_hybrid_signature: kyber_spk_hybrid_sig,
             };
             // Verification failures are client errors (bad cross-sign / prekey sig).
-            core::store_hybrid_identity(&self.context.db, &req.device_id, &upload)
+            core::store_hybrid_identity(&mut tx, &req.device_id, &upload)
                 .await
                 .map_err(|e| Status::invalid_argument(format!("hybrid identity rejected: {e}")))?;
         }
@@ -818,25 +794,35 @@ impl KeyService for KeyGrpcService {
         // the hybrid identity key on the row — so a device that sends its hybrid identity and its
         // first Kyber keys in one request needs the identity stored first. Until PQXDH v2 this
         // ran first, when nothing here depended on the hybrid key.
-        let (classic_count, kyber_count) = core::upload_prekeys(
-            &self.context.db,
+        let (classic_count, kyber_count) = core::store_prekeys(
+            &mut tx,
             &req.device_id,
             &prekeys,
             req.replace_existing,
             &kyber_prekeys,
         )
         .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        .map_err(|e| {
+            e.downcast::<core::UploadRefusal>()
+                .map_or_else(|e| Status::internal(e.to_string()), upload_refusal_status)
+        })?;
 
         // Persist the PQ ratchet capability flag (additive, for Suite 3 support declaration).
         // This is used to advertise in PreKeyBundle so peers can choose PQ_RATCHET sessions.
-        core::set_device_supports_pq_ratchet(
-            &self.context.db,
-            &req.device_id,
-            req.supports_pq_ratchet,
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
+        core::set_device_supports_pq_ratchet(&mut tx, &req.device_id, req.supports_pq_ratchet)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        tx.commit()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        construct_metrics::OTPK_UPLOADED_TOTAL.inc_by(prekeys.len() as u64);
+        if req.replace_existing {
+            tracing::info!(
+                device_hash = %construct_config::log_id(&req.device_id),
+                "Replaced one-time prekey pools",
+            );
+        }
 
         Ok(Response::new(proto::UploadPreKeysResponse {
             success: true,
@@ -930,10 +916,7 @@ impl KeyService for KeyGrpcService {
         // fails, so a Kyber key refused after the classic one was stored would leave the server
         // serving an SPK whose secret the device just discarded — every new inbound session to it
         // fails until the next successful rotation.
-        let mut tx = self
-            .context
-            .db
-            .begin()
+        let mut tx = core::begin_device_key_update(&self.context.db, &req.device_id)
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
@@ -1322,11 +1305,15 @@ impl KeyService for KeyGrpcService {
     }
 }
 
-// ============================================================================
-// Low-Prekey Notification Helper
-// ============================================================================
+fn upload_refusal_status(refusal: core::UploadRefusal) -> Status {
+    let message = refusal.to_string();
+    match refusal {
+        core::UploadRefusal::TooManyInRequest => Status::invalid_argument(message),
+        core::UploadRefusal::TooManyStored => Status::resource_exhausted(message),
+        core::UploadRefusal::ConflictingKeyId => Status::already_exists(message),
+    }
+}
 
-/// Sends a `replenish_prekeys` blind notification to `user_id` when their
 /// Map an internal `kt::SignedTreeHead` to the proto `SignedTreeHead`.
 fn to_proto_tree_head(h: crate::kt::SignedTreeHead) -> proto::SignedTreeHead {
     proto::SignedTreeHead {

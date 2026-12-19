@@ -1,6 +1,6 @@
 use anyhow::Result;
 use ed25519_dalek::{Signature, Verifier, VerifyingKey};
-use sqlx::PgPool;
+use sqlx::PgConnection;
 
 use super::keys::{validate_ed25519_signature, validate_hybrid_signature};
 
@@ -69,7 +69,7 @@ fn verify_hybrid_identity_crosssign(
 /// Call AFTER any SPK / Kyber SPK rotation in the same request so the hybrid
 /// signatures bind the freshly-stored prekeys (lockstep).
 pub async fn store_hybrid_identity(
-    db: &PgPool,
+    db: &mut PgConnection,
     device_id: &str,
     upload: &HybridIdentityUpload,
 ) -> Result<()> {
@@ -92,7 +92,7 @@ pub async fn store_hybrid_identity(
         "#,
     )
     .bind(device_id)
-    .fetch_optional(db)
+    .fetch_optional(&mut *db)
     .await?
     .ok_or_else(|| anyhow::anyhow!("Device not found or inactive"))?;
 
@@ -209,7 +209,7 @@ pub async fn store_hybrid_identity(
     .bind(&upload.hybrid_identity_signature)
     .bind(spk_hybrid_sig_to_persist)
     .bind(kyber_hybrid_sig_to_persist)
-    .execute(db)
+    .execute(&mut *db)
     .await?;
 
     Ok(())
@@ -219,27 +219,16 @@ pub async fn store_hybrid_identity(
 /// Called from UploadPreKeys handler. This flag is then served in PreKeyBundles
 /// so that peers can negotiate Suite 3 sessions (sparse continuous ratchet, no OTPK after bootstrap).
 pub async fn set_device_supports_pq_ratchet(
-    db: &PgPool,
+    db: &mut PgConnection,
     device_id: &str,
     supports: bool,
 ) -> Result<()> {
-    let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM devices WHERE device_id = $1 AND is_active = true)",
-    )
-    .bind(device_id)
-    .fetch_one(db)
-    .await?;
-
-    if !exists {
-        anyhow::bail!("Device not found or inactive");
-    }
-
     sqlx::query(
         "UPDATE devices SET supports_pq_ratchet = $2, key_updated_at = NOW() WHERE device_id = $1 AND is_active = true",
     )
     .bind(device_id)
     .bind(supports)
-    .execute(db)
+    .execute(&mut *db)
     .await?;
 
     Ok(())

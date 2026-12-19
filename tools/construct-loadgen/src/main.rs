@@ -73,9 +73,16 @@ async fn main() -> Result<()> {
     }
 
     let started = std::time::Instant::now();
-    let accounts = register::accounts(&channels, args.users, args.register_concurrency).await?;
+    let accounts = register::accounts(
+        &channels,
+        args.users,
+        args.register_concurrency,
+        args.devices_per_account,
+    )
+    .await?;
     eprintln!(
-        "loadgen: {} accounts registered in {:.1} s",
+        "loadgen: {} accounts and {} devices registered in {:.1} s",
+        args.users,
         accounts.len(),
         started.elapsed().as_secs_f64()
     );
@@ -104,7 +111,10 @@ async fn main() -> Result<()> {
 
     let json = serde_json::to_string_pretty(&serde_json::json!({
         "target": args.target,
-        "users": accounts.len(),
+        "users": args.users,
+        "devices_per_account": args.devices_per_account,
+        "send_mode": if args.identified { "identified" } else { "sealed" },
+        "drain_secs": args.drain_secs,
         "streams": streams,
         "payload_bytes": args.payload,
         "step_secs": args.step_secs,

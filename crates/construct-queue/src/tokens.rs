@@ -147,17 +147,6 @@ impl<'a> TokenManager<'a> {
         Ok(())
     }
 
-    /// Check if access token is invalidated (was revoked)
-    ///
-    /// # Returns
-    /// * `Ok(true)` - Token is invalidated (should be rejected)
-    /// * `Ok(false)` - Token is valid (not invalidated)
-    pub(crate) async fn is_token_invalidated(&mut self, jti: &str) -> Result<bool> {
-        let key = invalidated_token_key(jti);
-        let exists: bool = self.client.exists(&key).await?;
-        Ok(exists)
-    }
-
     /// Mark a device as revoked so any token carrying that `device_id` claim is rejected
     /// until the marker expires. How long that is, its callers in construct-auth-service decide.
     ///

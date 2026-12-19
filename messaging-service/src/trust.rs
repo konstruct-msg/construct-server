@@ -362,7 +362,9 @@ mod tests {
         use uuid::Uuid;
 
         async fn redis_conn() -> ConnectionManager {
-            let client = redis::Client::open("redis://127.0.0.1:6379").unwrap();
+            let url =
+                std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+            let client = redis::Client::open(url).unwrap();
             construct_redis::manager_for(client).await.unwrap()
         }
 

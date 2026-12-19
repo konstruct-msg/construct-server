@@ -1,10 +1,12 @@
 //! `AuthService`: sign-up, sign-in, tokens, recovery, sender certificates and Privacy Pass issuance.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use tonic::{Request, Response, Status};
 
 use construct_server_shared::auth_service::devices::{NewDeviceKeys, check_new_device};
+use construct_server_shared::revocation::Standing;
 use construct_server_shared::shared::proto::services::v1::{
     self as proto, auth_service_server::AuthService,
 };
@@ -321,38 +323,22 @@ impl AuthService for IdentityGrpcService {
         let token = request.into_inner().access_token;
         let claims = match self.context.auth_manager.verify_access(&token) {
             Ok(c) => c,
-            Err(_) => {
-                return Ok(Response::new(proto::VerifyTokenResponse {
-                    valid: false,
-                    user_id: None,
-                    device_id: None,
-                    expires_at: None,
-                }));
-            }
+            Err(_) => return Ok(Response::new(proto::VerifyTokenResponse::default())),
         };
 
-        let invalidated = {
-            let mut queue = self.context.queue.lock().await;
-            match queue.is_token_invalidated(&claims.jti).await {
-                Ok(result) => result,
-                Err(e) => {
-                    tracing::error!(
-                        error = %e,
-                        "Redis unavailable during token check — failing closed",
-                    );
-                    true
-                }
-            }
-        };
-        let device_gone = !self.token_device_is_active(&claims).await.unwrap_or(false);
-        if invalidated || device_gone {
-            return Ok(Response::new(proto::VerifyTokenResponse {
-                valid: false,
-                user_id: None,
-                device_id: None,
-                expires_at: None,
-            }));
+        // Bound time in both Redis reconnect and Postgres pool acquisition.
+        // The shared check uses a multiplexed connection without locking the queue.
+        let standing = tokio::time::timeout(
+            Duration::from_secs(1),
+            self.revocation
+                .standing(&claims.jti, claims.device_id.as_deref()),
+        )
+        .await
+        .unwrap_or(Standing::Unknown);
+        if standing == Standing::Revoked {
+            return Ok(Response::new(proto::VerifyTokenResponse::default()));
         }
+        standing.into_result()?;
 
         Ok(Response::new(proto::VerifyTokenResponse {
             valid: true,

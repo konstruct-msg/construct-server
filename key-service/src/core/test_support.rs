@@ -6,6 +6,9 @@ use sqlx::PgPool;
 
 use super::keys::{KYBER_PUBLIC_KEY_SIZE, KyberOneTimePreKey, OneTimePreKey};
 
+#[path = "../../../shared/test_support/postgres.rs"]
+pub(super) mod postgres;
+
 // ── Helpers ──────────────────────────────────────────────────────────────
 
 #[derive(Debug, Clone)]

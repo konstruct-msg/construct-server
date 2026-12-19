@@ -454,14 +454,14 @@ mod tests {
     }
 
     async fn try_redis() -> Option<redis::aio::ConnectionManager> {
-        let redis_client =
-            redis::Client::open("redis://127.0.0.1:6379").expect("redis client must build");
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let redis_client = redis::Client::open(url).expect("redis client must build");
         // Same timeouts as production: a test connection that waits forever hides the
         // exact failure the sealed door's breaker exists for.
         match construct_redis::manager_for(redis_client).await {
             Ok(conn) => Some(conn),
             Err(e) => {
-                service_absent("Redis at redis://127.0.0.1:6379", e);
+                service_absent("Redis", e);
                 None
             }
         }

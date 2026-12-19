@@ -35,7 +35,7 @@ pub async fn open_all(
         let permits = permits.clone();
         opening.spawn(async move {
             let _permit = permits.acquire_owned().await.expect("semaphore open");
-            open(channel, account, steps)
+            open(channel, account, i, steps)
                 .await
                 .with_context(|| format!("MessageStream for account {i}"))
         });
@@ -46,7 +46,7 @@ pub async fn open_all(
     Ok(accounts.len())
 }
 
-async fn open(channel: Channel, account: Account, steps: Arc<Steps>) -> Result<()> {
+async fn open(channel: Channel, account: Account, stream: usize, steps: Arc<Steps>) -> Result<()> {
     let (tx, rx) = tokio::sync::mpsc::channel::<MessageStreamRequest>(16);
     tx.send(request(message_stream_request::Request::Subscribe(
         SubscribeRequest::default(),
@@ -79,7 +79,7 @@ async fn open(channel: Channel, account: Account, steps: Arc<Steps>) -> Result<(
                         frame.response
                         && let Some(header) = header_of(&envelope)
                     {
-                        steps.delivered(header);
+                        steps.delivered(header, stream);
                     }
                 }
                 Ok(None) => {

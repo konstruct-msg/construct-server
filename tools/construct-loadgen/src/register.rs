@@ -1,11 +1,13 @@
 //! Test accounts through the RPCs a client calls: a PoW challenge, its solution, RegisterDevice.
 
-use crate::Account;
 use crate::services::{
-    DevicePublicKeys, GetPowChallengeRequest, PowSolution, RegisterDeviceRequest,
-    auth_service_client::AuthServiceClient,
+    ConfirmDeviceLinkRequest, DevicePublicKeys, GetPowChallengeRequest, InitiateDeviceLinkRequest,
+    PowSolution, RegisterDeviceRequest, auth_service_client::AuthServiceClient,
+    device_link_service_client::DeviceLinkServiceClient,
+    device_service_client::DeviceServiceClient,
 };
-use anyhow::{Context, Result};
+use crate::{Account, authed};
+use anyhow::{Context, Result, ensure};
 use ed25519_dalek::{Signer, SigningKey};
 use sha2::{Digest, Sha256};
 use std::sync::Arc;
@@ -16,6 +18,7 @@ pub async fn accounts(
     channels: &[Channel],
     count: usize,
     concurrency: usize,
+    devices_per_account: usize,
 ) -> Result<Vec<Account>> {
     let permits = Arc::new(Semaphore::new(concurrency));
     let mut tasks = tokio::task::JoinSet::new();
@@ -24,14 +27,51 @@ pub async fn accounts(
         let permits = permits.clone();
         tasks.spawn(async move {
             let _permit = permits.acquire_owned().await.expect("semaphore open");
-            one(channel).await
+            let primary = one(channel.clone()).await?;
+            let mut devices = Vec::with_capacity(devices_per_account);
+            for _ in 1..devices_per_account {
+                devices.push(link(channel.clone(), &primary).await?);
+            }
+            devices.insert(0, primary);
+            Ok::<_, anyhow::Error>(devices)
         });
     }
-    let mut accounts = Vec::with_capacity(count);
+    let mut accounts = Vec::with_capacity(count * devices_per_account);
     while let Some(joined) = tasks.join_next().await {
-        accounts.push(joined.context("registration task")??);
+        accounts.extend(joined.context("registration task")??);
     }
     Ok(accounts)
+}
+
+async fn link(channel: Channel, primary: &Account) -> Result<Account> {
+    let invitation = DeviceServiceClient::new(channel.clone())
+        .initiate_device_link(authed(InitiateDeviceLinkRequest {}, primary))
+        .await
+        .context("InitiateDeviceLink")?
+        .into_inner();
+    let (_, public_keys) = device_keys();
+    let device_id = hex::encode(&Sha256::digest(&public_keys.identity_public)[..16]);
+    let tokens = DeviceLinkServiceClient::new(channel)
+        .confirm_device_link(ConfirmDeviceLinkRequest {
+            link_token: invitation.link_token,
+            device_id: device_id.clone(),
+            public_keys: Some(public_keys),
+            ..Default::default()
+        })
+        .await
+        .context("ConfirmDeviceLink")?
+        .into_inner()
+        .tokens
+        .context("ConfirmDeviceLink returned no tokens")?;
+    ensure!(
+        tokens.user_id == primary.user_id,
+        "linked device belongs to another account"
+    );
+    Ok(Account {
+        user_id: tokens.user_id,
+        device_id,
+        access_token: tokens.access_token,
+    })
 }
 
 pub async fn one(channel: Channel) -> Result<Account> {
