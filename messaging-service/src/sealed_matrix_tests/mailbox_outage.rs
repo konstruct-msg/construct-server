@@ -59,7 +59,6 @@ async fn r1_a_silent_redis_queues_the_send_and_the_retry_delivers() {
         let after = send().await;
         let copies = stream_len(&mut conn, &recipient).await;
 
-        let tag = hex::encode(Sha256::digest(tag));
         let Some(core_proto::envelope::MessageIdType::MessageId(id)) = &direct.message_id_type
         else {
             panic!("the fixture names its message");
@@ -74,8 +73,7 @@ async fn r1_a_silent_redis_queues_the_send_and_the_retry_delivers() {
             &mut conn,
             &[
                 format!("delivery:offline:{recipient}"),
-                format!("sealed:exact:{tag}"),
-                format!("sealed:seen:{tag}"),
+                sealed_marker(&recipient.to_string(), "", &tag),
                 dedup.as_str().into(),
                 window,
             ],

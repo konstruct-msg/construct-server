@@ -13,9 +13,7 @@
 //   2. Verify the token against the server's VOPRF issuer scalar `k` and the
 //      plaintext `token_nonce`.
 //   3. Double-spend check: `SET spent:{sha256(nonce)} 1 NX EX 30d`. A single
-//      key (unlike the two-layer delivery-tag cache in `spent_tag.rs`) is
-//      sufficient — this isn't a replay *window* problem, it's spend-once-ever
-//      within the TTL.
+//      key is sufficient: a nonce is spent once within the TTL.
 //
 // Logical-message unit (`token_spend_id` + recipient):
 //   Multi-chunk E2EE bodies (albums, large media) become many sealed wire

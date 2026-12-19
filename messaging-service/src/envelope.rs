@@ -2,7 +2,6 @@ use std::sync::Arc;
 
 use crate::context::MessagingServiceContext;
 use crate::core;
-use crate::spent_tag::{DeliveryTagStatus, check_and_mark_delivery_tag, unmark_delivery_tag};
 use construct_server_shared::shared::proto::services::v1 as proto;
 
 /// Privacy Pass redemption rejected under `enforce` mode.
@@ -221,7 +220,6 @@ pub(crate) async fn dispatch_sealed_sender(
     use prost::Message;
 
     let our_domain = &context.config.federation.instance_domain;
-    let message_id = uuid::Uuid::new_v4().to_string();
 
     // Cross-server: forward sealed_inner opaquely to recipient server
     if !sealed.recipient_server.is_empty() && sealed.recipient_server != *our_domain {
@@ -231,6 +229,7 @@ pub(crate) async fn dispatch_sealed_sender(
             None => FederationClient::new(),
         };
 
+        let message_id = uuid::Uuid::new_v4().to_string();
         client
             .send_sealed_message(target, &message_id, &sealed.sealed_inner, sealed.timestamp)
             .await
@@ -261,6 +260,18 @@ pub(crate) async fn dispatch_sealed_sender(
     if recipient_address.is_empty() {
         anyhow::bail!("SealedInner.recipient_user_id is required");
     }
+
+    // The id comes from the sender's tag, so the sender knows it before the answer does and the
+    // same copy sent again is the same message: dispatch refuses it by the marker it leaves after
+    // the mailbox write. Named here, before anything is looked up, because every answer below
+    // carries it: an id that followed the formula only for a delivery would tell it apart.
+    let message_id = if sealed_inner.delivery_tag.is_empty() {
+        construct_metrics::MSG_SEALED_DELIVERY_TAG_MISSING_TOTAL.inc();
+        uuid::Uuid::new_v4()
+    } else {
+        construct_message::sealed_copy_id(&sealed_inner.delivery_tag)
+    }
+    .to_string();
 
     use construct_config::StealthTokenPolicy;
     let policy = context.config.messaging.stealth_token_policy;
@@ -304,9 +315,10 @@ pub(crate) async fn dispatch_sealed_sender(
     };
 
     // ── Privacy Pass token redemption (stealth-sealed-sender-v2 Phase 1) ───
-    // Redeem before the delivery-tag check and dispatch. The existing retry contract spends a
-    // fresh token on each attempt (decisions/sealed-sender-anti-abuse-economics.md): even a
-    // failed write does not refund a nonce. t2 in sealed_matrix_tests holds this ordering.
+    // Redeem before dispatch, which is where a repeated copy is recognised. The existing retry
+    // contract spends a fresh token on each attempt
+    // (decisions/sealed-sender-anti-abuse-economics.md): even a failed write does not refund a
+    // nonce. t2 in sealed_matrix_tests holds this ordering.
     // What the sender is told about its intake tag. Unspecified while the policy is off: no
     // check runs, and a client must not read silence as a verdict on its key.
     let mut intake_verdict = proto::IntakeVerdict::Unspecified;
@@ -444,8 +456,7 @@ pub(crate) async fn dispatch_sealed_sender(
     // Same normaliser as the unsealed ingress path — one rule, one place.
     let recipient_device = core::normalize_device_id(&sealed_inner.recipient_device);
 
-    // Read before the replay check: a replay must read exactly like a delivery, and past this point
-    // the recipient is a UUID whether or not it was addressed by one.
+    // Past this point the recipient is a UUID whether or not it was addressed by one.
     let active_devices =
         core::fetch_recipient_device_ids_for_user(&context.db_pool, &recipient_id).await;
     let names_a_device_of_recipient = addressed_by_key
@@ -465,58 +476,6 @@ pub(crate) async fn dispatch_sealed_sender(
         active_devices,
     );
 
-    // ── Delivery-tag anti-replay (two-layer) ───────────────────────────────
-    // SealedInner.delivery_tag is a per-message random nonce (32 bytes).
-    // We check it against:
-    //   • exact cache (5 min)  — no false positives, catches recent replays
-    //   • seen cache  (24 h)   — long-term dedup (exact keys, not probabilistic)
-    //
-    // If the tag was already seen we return success without re-delivering —
-    // this is intentional: legitimate retries get an idempotent "OK" and
-    // replay attackers learn nothing (same response either way).
-    //
-    // Fail-open on Redis error so a Redis outage cannot silently drop messages.
-    if !sealed_inner.delivery_tag.is_empty() {
-        let mut conn = context.redis_conn.clone();
-        match check_and_mark_delivery_tag(&mut conn, &sealed_inner.delivery_tag).await {
-            Ok(DeliveryTagStatus::New) => {
-                // First time we see this tag — proceed to delivery.
-            }
-            Ok(status) => {
-                tracing::warn!(
-                    tag_prefix = %hex::encode(&sealed_inner.delivery_tag[..4.min(sealed_inner.delivery_tag.len())]),
-                    status = ?status,
-                    "sealed sender: delivery_tag replay — dropping silently"
-                );
-                // A fresh position, not the first send's: the first one's would be older than any
-                // position a delivery is answered with now, and tell the replay apart.
-                let position = core::stamp_order_position();
-                return Ok(proto::SendMessageResponse {
-                    message_id: uuid::Uuid::new_v4().to_string(),
-                    message_number: 0,
-                    server_timestamp: position.server_ms,
-                    success: true,
-                    error: None,
-                    attempt_id: None,
-                    // Same answer as the first send of this envelope got: a replay must read
-                    // exactly like a delivery.
-                    intake_verdict: intake_verdict as i32,
-                    recipient_active_devices,
-                });
-            }
-            Err(e) => {
-                // Fail-open: Redis unavailable → deliver the message, log the error.
-                tracing::error!(
-                    error = %e,
-                    "delivery_tag cache unavailable — delivering without replay check"
-                );
-                construct_metrics::record_abuse_fail_open("delivery_tag");
-            }
-        }
-    } else {
-        construct_metrics::MSG_SEALED_DELIVERY_TAG_MISSING_TOTAL.inc();
-    }
-
     // Keep the exact received bytes; the decoded view is only for routing and checks.
     let msg_envelope = MessageEnvelope::from_sealed_sender(
         message_id.clone(),
@@ -525,30 +484,13 @@ pub(crate) async fn dispatch_sealed_sender(
         sealed.sealed_inner,
     );
 
-    let dispatched = core::dispatch_envelope(
+    let position = core::dispatch_envelope(
         context,
         msg_envelope,
         context.notification_context.clone(),
         dispatch_targets,
     )
-    .await;
-    let position = match dispatched {
-        Ok(position) => position,
-        Err(e) => {
-            if !sealed_inner.delivery_tag.is_empty() {
-                let mut conn = context.redis_conn.clone();
-                if let Err(unmark_err) =
-                    unmark_delivery_tag(&mut conn, &sealed_inner.delivery_tag).await
-                {
-                    tracing::error!(
-                    error = %unmark_err,
-                    "delivery_tag unmark after dispatch failure failed — retry may no-op"
-                    );
-                }
-            }
-            return Err(e);
-        }
-    };
+    .await?;
 
     Ok(proto::SendMessageResponse {
         message_id,
