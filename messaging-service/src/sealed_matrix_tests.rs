@@ -37,6 +37,7 @@ use crate::token_redeem::{TokenRedeemResult, redeem_token_checked};
 
 mod cursors;
 mod mailbox_outage;
+mod retry;
 
 #[cfg(all(unix, feature = "allocation-profile"))]
 mod allocation_profile;
@@ -396,6 +397,18 @@ fn build_sealed_envelope(
     }
 }
 
+/// The marker a delivered sealed copy leaves; `device` is empty when the envelope named none.
+fn sealed_marker(recipient: &str, device: &str, tag: &[u8]) -> String {
+    construct_queue::MessageDedupKey::new(
+        "",
+        recipient,
+        Some(device),
+        &construct_message::sealed_copy_id(tag).to_string(),
+    )
+    .as_str()
+    .to_string()
+}
+
 async fn stream_len(conn: &mut redis::aio::ConnectionManager, recipient: &uuid::Uuid) -> i64 {
     let key = format!("delivery:offline:{recipient}");
     redis::cmd("XLEN")
@@ -543,12 +556,15 @@ fn to_key_with_token(
 
 /// What a sender learns from one send: refused with which label, or accepted with which verdict.
 async fn answer(h: &TestHarness, sealed: &core_proto::SealedSenderEnvelope) -> String {
+    let inner = core_proto::SealedInner::decode(sealed.sealed_inner.as_ref()).unwrap();
+    let from_tag = construct_message::sealed_copy_id(&inner.delivery_tag).to_string();
     match dispatch_sealed_sender(&h.ctx, sealed).await {
         Ok(resp) => format!(
-            "accepted success={} verdict={} devices={}",
+            "accepted success={} verdict={} devices={} id_from_tag={}",
             resp.success,
             resp.intake_verdict,
-            resp.recipient_active_devices.len()
+            resp.recipient_active_devices.len(),
+            resp.message_id == from_tag
         ),
         Err(e) => match e.downcast_ref::<TokenRejected>() {
             Some(rejected) => format!("rejected {}", rejected.label),
@@ -601,6 +617,7 @@ async fn k3_under_enforce_a_key_address_pays_alike_with_or_without_an_account() 
         "no token: the same answer with or without an account"
     );
     assert!(with.0.starts_with("accepted success=true"), "{}", with.0);
+    assert!(with.0.ends_with("id_from_tag=true"), "{}", with.0);
     assert_eq!(
         with.1, with.0,
         "a token: the same answer with or without an account"
@@ -955,18 +972,24 @@ async fn i4_delivery_tag_replay_is_silent_success() {
         .await
         .expect("replay must return success");
     assert!(second.success);
-    // Different server message_id is fine; must not re-XADD
+    assert_eq!(
+        second.message_id, first.message_id,
+        "the same copy is the same message, whichever answer arrives"
+    );
     let len_after_second = stream_len(&mut conn, &recipient).await;
     assert_eq!(
         len_after_first, len_after_second,
         "replay must not write a second stream entry"
     );
 
-    let _: () = redis::cmd("DEL")
-        .arg(format!("delivery:offline:{recipient}"))
-        .query_async(&mut conn)
-        .await
-        .unwrap_or(());
+    del(
+        &mut conn,
+        &[
+            format!("delivery:offline:{recipient}"),
+            sealed_marker(&recipient.to_string(), "", &tag),
+        ],
+    )
+    .await;
 }
 
 // ── I5/I6: no receipt map + stream entry present for sealed ──────────────────
@@ -1464,28 +1487,27 @@ async fn d1_a_message_is_marked_dispatched_only_once_its_stream_entry_exists() {
     del(&mut conn, &[stream_key, dedup_key]).await;
 }
 
-/// A sealed envelope's `delivery_tag` is remembered for 5 minutes exactly and 24 hours as seen,
-/// and forgotten again when the mailbox write fails — or the client's retry is answered as a
-/// replay with nothing in the stream. Mutation: drop `unmark_delivery_tag` — the retry succeeds
-/// and the stream stays empty.
+/// A sealed copy is marked only once it is in the mailbox, for as long as the mailbox may hold it.
+/// After a failed write the retry must deliver. Mutation: mark before the write, or leave
+/// `SealedSender` out of the kinds `dispatch_envelope` marks.
 #[tokio::test]
 #[serial]
-async fn t1_a_delivery_tag_is_kept_5_min_and_24_h_and_released_when_the_write_fails() {
+async fn t1_a_sealed_copy_is_marked_after_its_write_for_as_long_as_the_mailbox_holds_it() {
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
     let recipient = uuid::Uuid::new_v4();
     let tag = random_bytes32();
     let sealed = build_sealed_envelope(&recipient, &tag, None, None);
-    let tag_hex = hex::encode(Sha256::digest(tag));
-    let (exact, seen) = (
-        format!("sealed:exact:{tag_hex}"),
-        format!("sealed:seen:{tag_hex}"),
-    );
+    let marker = sealed_marker(&recipient.to_string(), "", &tag);
     let stream_key = format!("delivery:offline:{recipient}");
     let mut conn = h.ctx.redis_conn.clone();
-    let ttl = async |conn: &mut redis::aio::ConnectionManager, key: &str| -> i64 {
-        redis::cmd("TTL").arg(key).query_async(conn).await.unwrap()
+    let ttl = async |conn: &mut redis::aio::ConnectionManager| -> i64 {
+        redis::cmd("TTL")
+            .arg(&marker)
+            .query_async(conn)
+            .await
+            .unwrap()
     };
 
     let _: () = redis::cmd("SET")
@@ -1497,18 +1519,20 @@ async fn t1_a_delivery_tag_is_kept_5_min_and_24_h_and_released_when_the_write_fa
     dispatch_sealed_sender(&h.ctx, &sealed)
         .await
         .expect_err("the write failed");
-    assert_eq!(ttl(&mut conn, &exact).await, -2, "exact mark released");
-    assert_eq!(ttl(&mut conn, &seen).await, -2, "seen mark released");
+    assert_eq!(ttl(&mut conn).await, -2, "nothing written, nothing marked");
 
     del(&mut conn, std::slice::from_ref(&stream_key)).await;
     dispatch_sealed_sender(&h.ctx, &sealed)
         .await
         .expect("the retry delivers");
-    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
-    assert!((295..=300).contains(&ttl(&mut conn, &exact).await));
-    assert!((86_395..=86_400).contains(&ttl(&mut conn, &seen).await));
-
-    del(&mut conn, &[stream_key, exact, seen]).await;
+    let (copies, held) = (
+        stream_len(&mut conn, &recipient).await,
+        ttl(&mut conn).await,
+    );
+    del(&mut conn, &[stream_key, marker.clone()]).await;
+    assert_eq!(copies, 1);
+    let week = construct_queue::MESSAGE_DEDUP_TTL_SECS as i64;
+    assert!((week - 5..=week).contains(&held), "{held}");
 }
 
 /// Pin the sequential lookup's decisions before batching it: both carriers must be readable,
@@ -1787,10 +1811,8 @@ async fn n3_intake_epoch_reads_keep_send_verdicts_and_token_spend() {
                 verdict != IntakeVerdict::Accepted,
                 "only a confirmed match spares the token"
             );
-            crate::spent_tag::unmark_delivery_tag(&mut conn, &delivery_tag)
-                .await
-                .unwrap();
-            del(&mut conn, &[spent]).await;
+            let marker = sealed_marker(&recipient.to_string(), "", &delivery_tag);
+            del(&mut conn, &[spent, marker]).await;
         }
         del(&mut conn, &keys).await;
         del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
@@ -2100,7 +2122,7 @@ async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered()
             .with_label_values(&[control])
             .get()
     };
-    let (tag_before, token_before) = (fail_open("delivery_tag"), fail_open("stealth_token"));
+    let (tag_before, token_before) = (fail_open("dispatch_dedup"), fail_open("stealth_token"));
     let recipient = uuid::Uuid::new_v4();
     let nonce = random_bytes32();
     let token = issue_client_token(&h.token_issuer_key, &nonce);
@@ -2118,7 +2140,7 @@ async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered()
     assert!(resp.success);
     let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
     assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
-    assert_eq!(fail_open("delivery_tag"), tag_before + 1);
+    assert_eq!(fail_open("dispatch_dedup"), tag_before + 1);
     assert_eq!(fail_open("stealth_token"), token_before + 1);
 
     del(&mut mailbox, &[format!("delivery:offline:{recipient}")]).await;
@@ -2967,11 +2989,7 @@ async fn t2_enforce_retries_use_a_fresh_token_after_a_failed_write_or_a_replay()
             "every attempt spent its fresh token"
         );
     }
-    let tag_hash = hex::encode(Sha256::digest(tag));
-    cleanup.extend([
-        format!("sealed:exact:{tag_hash}"),
-        format!("sealed:seen:{tag_hash}"),
-    ]);
+    cleanup.push(sealed_marker(&recipient.to_string(), "", &tag));
     del(&mut conn, &cleanup).await;
 }
 
@@ -3005,13 +3023,11 @@ async fn t3_a_missing_delivery_tag_is_counted_and_does_not_block_delivery() {
     );
     let mut conn = h.ctx.redis_conn.clone();
     assert_eq!(stream_len(&mut conn, &recipient).await, 3);
-    let tag_hash = hex::encode(Sha256::digest(tag));
     del(
         &mut conn,
         &[
             format!("delivery:offline:{recipient}"),
-            format!("sealed:exact:{tag_hash}"),
-            format!("sealed:seen:{tag_hash}"),
+            sealed_marker(&recipient.to_string(), "", &tag),
         ],
     )
     .await;
@@ -3942,14 +3958,9 @@ async fn ord2_a_sealed_ack_carries_the_stored_position_and_a_replay_a_new_one() 
         position(&first)
     );
 
-    let tag_hex = hex::encode(Sha256::digest(tag));
     del(
         &mut conn,
-        &[
-            stream_key,
-            format!("sealed:exact:{tag_hex}"),
-            format!("sealed:seen:{tag_hex}"),
-        ],
+        &[stream_key, sealed_marker(&recipient.to_string(), "", &tag)],
     )
     .await;
 }

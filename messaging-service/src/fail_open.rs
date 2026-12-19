@@ -16,11 +16,10 @@
 //! | control              | Where                         | Effect when Redis/err        |
 //! |----------------------|-------------------------------|------------------------------|
 //! | `send_dedup`         | `grpc` SendMessage            | skip idempotency, may rate-inflate |
-//! | `dispatch_dedup`     | `core` dispatch_envelope      | skip dedup mark/check        |
+//! | `dispatch_dedup`     | `core` dispatch_envelope      | skip dedup mark/check (sealed copies too) |
 //! | `sentinel`           | `grpc` + `stream`             | allow send (ban/rate skipped)|
 //! | `rate_trust`         | `grpc` trust/hourly/fanout    | TrustLevel::Trusted, no caps |
 //! | `sealed_ip`          | `grpc` SendSealedMessage      | skip per-IP sealed limit     |
-//! | `delivery_tag`       | `envelope` sealed replay      | deliver without tag check    |
 //! | `federation_origin`  | `federation` origin RL        | skip per-origin limit        |
 //! | `otpk_drain_check`   | key-service drain GET         | allow bundle (no drain gate) |
 //! | `otpk_drain_record`  | key-service drain INCR        | skip recording consumption   |

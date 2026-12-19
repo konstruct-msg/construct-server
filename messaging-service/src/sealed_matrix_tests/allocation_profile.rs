@@ -1,12 +1,9 @@
 //! Opt-in, isolated measurement of the production local sealed dispatch path.
 use super::{
     account_with_two_devices, core_proto, issue_client_token, make_config, make_ed25519_pems,
-    random_bytes32, seal_token_for_server,
+    random_bytes32, seal_token_for_server, sealed_marker,
 };
-use crate::{
-    context::MessagingServiceContext, envelope::dispatch_sealed_sender,
-    spent_tag::unmark_delivery_tag,
-};
+use crate::{context::MessagingServiceContext, envelope::dispatch_sealed_sender};
 use anyhow::{Context, Result, ensure};
 use construct_auth::AuthManager;
 use construct_config::StealthTokenPolicy;
@@ -203,7 +200,9 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
             for (_, tag, spent) in &expected_inputs {
                 let removed: usize = redis::cmd("DEL").arg(spent).query_async(&mut conn).await?;
                 ensure!(removed == 1, "enforced send must spend a fresh token");
-                unmark_delivery_tag(&mut conn, tag).await?;
+                let marker = sealed_marker(&recipient, &devices[0], tag);
+                let removed: usize = redis::cmd("DEL").arg(marker).query_async(&mut conn).await?;
+                ensure!(removed == 1, "a delivered copy must leave its marker");
             }
             ensure!(
                 delta.calls > 0 && delta.bytes > 0,

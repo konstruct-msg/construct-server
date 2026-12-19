@@ -268,8 +268,8 @@ Client sends SealedSenderEnvelope
         │    - enforce rejection → FAILED_PRECONDITION "privacy_pass:{label}"
         │      (labels: missing_token/invalid_token/double_spent/decrypt_failed/
         │       redis_error/not_configured; client retries once, never de-anonymizes)
-        ├─ delivery_tag replay guard (spent_tag.rs — sealed:exact/sealed:seen Redis keys)
-        └─ local delivery → mailbox
+        └─ local delivery → mailbox; the id is derived from delivery_tag, so a repeated copy
+             is refused by the dispatch marker (msg:dedup:v2, written after the mailbox entry)
 ```
 
 Token issuance lives in **identity-service** (`IssueTokens`, authed): hourly cap
@@ -789,10 +789,11 @@ cannot fan out to other users. Empty `token_spend_id` keeps legacy per-envelope 
   (hourly + age-tiered caps), redemption in messaging-service
 - `MSG_STEALTH_TOKEN_POLICY` off/warn/enforce; typed enforce rejection
   `FAILED_PRECONDITION privacy_pass:{label}`
-- `delivery_tag` replay guard (Redis `sealed:exact`/`sealed:seen`)
+- A sealed copy's id is derived from its `delivery_tag` (`construct_message::sealed_copy_id`);
+  a repeat is answered with the same id and writes nothing (Redis `msg:dedup:v2`, 7 days)
 - Empty delivery tags remain compatible and are counted by
-  `construct_msg_sealed_delivery_tag_missing_total` at the local replay guard.
-  Token redemption still precedes that guard: retries use a fresh token, even after a
+  `construct_msg_sealed_delivery_tag_missing_total`; a repeat of such a copy is not recognised.
+  Token redemption precedes the check for a repeat: retries use a fresh token, even after a
   failed mailbox write; no nonce is refunded (234, `sealed_matrix_tests::t2`).
 
 **Push:**
