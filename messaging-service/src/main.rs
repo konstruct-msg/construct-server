@@ -5,6 +5,7 @@ mod fail_open;
 mod federation;
 mod grpc;
 mod intake;
+mod mailbox_age_sweep;
 mod notification_context;
 mod notification_core;
 mod notification_grpc;
@@ -115,6 +116,7 @@ async fn main() -> Result<()> {
         .context("Failed to create message queue")?;
     // Clone ConnectionManager before moving queue into Mutex — allows lock-free access later.
     let redis_conn = message_queue.clone_redis_connection();
+    let maintenance_queue = message_queue.clone();
     let queue = Arc::new(Mutex::new(message_queue));
     info!("Connected to Redis");
 
@@ -275,35 +277,7 @@ async fn main() -> Result<()> {
     });
     info!("Messaging gRPC listening on {}", grpc_bind_address);
 
-    // Periodic queue TTL: trim offline streams older than 30 days.
-    // Runs every 1 hour. Non-critical — errors are logged but don't stop the service.
-    {
-        let queue_clone = Arc::clone(&context.queue);
-        tokio::spawn(async move {
-            let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(3600));
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                interval.tick().await;
-                let mut queue = queue_clone.lock().await;
-                match queue
-                    .trim_streams_by_age(
-                        construct_queue::MAILBOX_MAX_AGE_DAYS
-                            * construct_config::SECONDS_PER_DAY as u64,
-                    )
-                    .await
-                {
-                    Ok(n) => {
-                        if n > 0 {
-                            tracing::info!(trimmed = n, "Queue TTL: trimmed old messages");
-                        }
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "Queue TTL trim failed (non-critical)");
-                    }
-                }
-            }
-        });
-    }
+    mailbox_age_sweep::spawn(maintenance_queue);
 
     // HTTP: health/metrics + federation S2S only.
     // Client APIs are gRPC (MessagingService, NotificationService, MediaService).
