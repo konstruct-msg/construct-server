@@ -32,24 +32,6 @@ impl VeilService for VeilGrpcService {
             construct_server_shared::auth_utils::extract_user_id(&self.auth, request.metadata())?;
         let req = request.into_inner();
 
-        let map_issue_err = |e: core::IssueError| match e {
-            core::IssueError::UnknownRelay(r) => {
-                Status::invalid_argument(format!("unknown relay: {r}"))
-            }
-            core::IssueError::InvalidVeilPk(n) => {
-                Status::invalid_argument(format!("invalid veil_pk length: {n}"))
-            }
-            core::IssueError::InvalidRole(r) => {
-                Status::invalid_argument(format!("invalid role: {r}"))
-            }
-            core::IssueError::NoRelaysConfigured => {
-                Status::failed_precondition("no relays configured on veil-service")
-            }
-            core::IssueError::RelayAddressRequired => Status::invalid_argument(
-                "relay_address required when multiple relays are configured",
-            ),
-        };
-
         // EntryDirectory v1: issue the requested (primary) capability plus up to K
         // pre-issued alternate fronts on other configured relays. A non-empty veil_pk
         // requests key-bound CapabilityV2 (AUTH v3) for all of them; otherwise bearer
@@ -64,7 +46,7 @@ impl VeilService for VeilGrpcService {
             req.role,
             core::DEFAULT_ALTERNATES_K,
         )
-        .map_err(map_issue_err)?;
+        .map_err(Status::from)?;
 
         let issued = bundle.primary;
         // No account and no identifier of the issued access in this line: a relay sees the
