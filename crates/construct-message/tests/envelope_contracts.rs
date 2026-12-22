@@ -1,6 +1,7 @@
 use construct_message::{MessageEnvelope, MessageType, types::ProtoEnvelopeContext};
 use serde::{Deserialize, Deserializer, de::Visitor};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 
 const CIPHERTEXT: &[u8] = b"\0\xff\x80cipher";
 const SEALED: &[u8] = b"\x80\0\xfesealed";
@@ -55,7 +56,7 @@ struct StoredPayloads<'a> {
 
 #[test]
 fn mailbox_writer_uses_bin_and_does_not_duplicate_the_sealed_payload() {
-    let direct = MessageEnvelope::from_proto_envelope(&proto_context(0));
+    let direct = MessageEnvelope::from_proto_envelope(proto_context(0));
     let sealed =
         MessageEnvelope::from_sealed_sender("msg-2".into(), "bob".into(), None, SEALED.to_vec());
 
@@ -119,7 +120,7 @@ fn json_byte_arrays_distinguish_present_empty_and_null() {
 
 #[test]
 fn empty_direct_payload_is_refused_but_no_duplicate_is_required_for_sealed() {
-    let mut direct = MessageEnvelope::from_proto_envelope(&proto_context(0));
+    let mut direct = MessageEnvelope::from_proto_envelope(proto_context(0));
     direct.validate().expect("valid direct envelope");
     direct.encrypted_payload.clear();
     assert_eq!(
@@ -146,6 +147,15 @@ fn empty_direct_payload_is_refused_but_no_duplicate_is_required_for_sealed() {
 }
 
 #[test]
+fn direct_envelope_keeps_the_ciphertext_buffer() {
+    let ctx = proto_context(0);
+    let buffer = ctx.encrypted_payload.as_ptr();
+    let env = MessageEnvelope::from_proto_envelope(ctx);
+    assert_eq!(env.encrypted_payload, CIPHERTEXT);
+    assert_eq!(env.encrypted_payload.as_ptr(), buffer);
+}
+
+#[test]
 fn control_labels_do_not_turn_ciphertext_content_types_into_controls() {
     // Values are from construct-protos/core/envelope.proto. Retired types are
     // checked for compatibility, not reintroduced as new sends.
@@ -155,7 +165,7 @@ fn control_labels_do_not_turn_ciphertext_content_types_into_controls() {
         (23, MessageType::DirectMessage, CIPHERTEXT), // SENDER_SYNC
         (24, MessageType::DirectMessage, CIPHERTEXT), // SESSION_RESET_INIT
     ] {
-        let env = MessageEnvelope::from_proto_envelope(&proto_context(content_type));
+        let env = MessageEnvelope::from_proto_envelope(proto_context(content_type));
         assert_eq!(
             env.message_type, message_type,
             "content_type {content_type}"
@@ -164,6 +174,12 @@ fn control_labels_do_not_turn_ciphertext_content_types_into_controls() {
             env.encrypted_payload, payload,
             "content_type {content_type}"
         );
+        // Control labels replace the stored payload only after hashing the original bytes.
+        let expected = Sha256::new()
+            .chain_update(b"msg-1")
+            .chain_update(CIPHERTEXT)
+            .finalize();
+        assert_eq!(env.content_hash, hex::encode(expected));
         let stored = rmp_serde::to_vec_named(&env).expect("serialize mailbox envelope");
         let restored: MessageEnvelope =
             rmp_serde::from_slice(&stored).expect("read mailbox envelope");

@@ -144,7 +144,7 @@ fn test_msg_envelope_msgpack_roundtrip() {
         content_type: 0,
         recipient_device: None,
     };
-    let env = MessageEnvelope::from_proto_envelope(&ctx);
+    let env = MessageEnvelope::from_proto_envelope(ctx);
 
     // rmp_serde::to_vec uses the legacy serializer and cannot be read back by
     // from_slice for MessageEnvelope (wrong msgpack marker Str8).

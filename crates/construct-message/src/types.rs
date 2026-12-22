@@ -670,28 +670,29 @@ impl MessageEnvelope {
     ///
     /// The server stores `encrypted_payload` as raw bytes (MessagePack bin) and
     /// routes the message to the recipient. It never inspects the payload contents.
-    pub fn from_proto_envelope(ctx: &ProtoEnvelopeContext) -> Self {
+    pub fn from_proto_envelope(ctx: ProtoEnvelopeContext) -> Self {
         // Map proto ContentType to MessageType + payload representation.
         // SESSION_RESET=21 and KEY_SYNC=22 are control messages — store their type
         // as UTF-8 bytes so convert_envelope_to_proto can recover it.
         const CONTENT_TYPE_SESSION_RESET: i32 = 21;
         const CONTENT_TYPE_KEY_SYNC: i32 = 22;
 
-        let (message_type, encoded_payload) = match ctx.content_type {
-            CONTENT_TYPE_SESSION_RESET => (MessageType::ControlMessage, b"SESSION_RESET".to_vec()),
-            CONTENT_TYPE_KEY_SYNC => (MessageType::ControlMessage, b"KEY_SYNC".to_vec()),
-            _ => (MessageType::DirectMessage, ctx.encrypted_payload.clone()),
-        };
-
+        // Hash the original bytes even when a control label replaces them in storage.
         let mut hasher = Sha256::new();
         hasher.update(ctx.message_id.as_bytes());
         hasher.update(&ctx.encrypted_payload);
         let content_hash = hex::encode(hasher.finalize());
 
+        let (message_type, encoded_payload) = match ctx.content_type {
+            CONTENT_TYPE_SESSION_RESET => (MessageType::ControlMessage, b"SESSION_RESET".to_vec()),
+            CONTENT_TYPE_KEY_SYNC => (MessageType::ControlMessage, b"KEY_SYNC".to_vec()),
+            _ => (MessageType::DirectMessage, ctx.encrypted_payload),
+        };
+
         Self {
-            message_id: ctx.message_id.clone(),
-            sender_id: ctx.sender_id.clone(),
-            recipient_id: ctx.recipient_id.clone(),
+            message_id: ctx.message_id,
+            sender_id: ctx.sender_id,
+            recipient_id: ctx.recipient_id,
             timestamp: chrono::Utc::now().timestamp(),
             message_type,
             ephemeral_public_key: None, // inside encrypted_payload
@@ -708,7 +709,7 @@ impl MessageEnvelope {
             sealed_inner: None,
             max_queue_len: None,
             proto_content_type: Some(ctx.content_type),
-            recipient_device: ctx.recipient_device.clone(),
+            recipient_device: ctx.recipient_device,
             order_position: None,
         }
     }
@@ -750,7 +751,7 @@ mod tests {
             recipient_device: None,
         };
 
-        let envelope = MessageEnvelope::from_proto_envelope(&ctx);
+        let envelope = MessageEnvelope::from_proto_envelope(ctx);
 
         assert_eq!(envelope.sender_id, "sender-uuid");
         assert_eq!(envelope.recipient_id, "recipient-uuid");
@@ -785,7 +786,7 @@ mod tests {
             recipient_device: None,
         };
 
-        let env = MessageEnvelope::from_proto_envelope(&ctx);
+        let env = MessageEnvelope::from_proto_envelope(ctx);
 
         // SESSION_RESET_INIT carries encrypted payload → DirectMessage, not ControlMessage
         assert_eq!(env.message_type, MessageType::DirectMessage);
@@ -827,7 +828,7 @@ mod tests {
             content_type: 24,
             recipient_device: None,
         };
-        let env = MessageEnvelope::from_proto_envelope(&ctx);
+        let env = MessageEnvelope::from_proto_envelope(ctx);
 
         let json = serde_json::to_string(&env).unwrap();
         assert!(json.contains("protoContentType"));
@@ -1078,7 +1079,7 @@ mod tests {
 
     #[test]
     fn test_validate_direct_message_passes() {
-        let env = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let env = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: "alice".to_string(),
             recipient_id: "bob".to_string(),
             message_id: "msg-1".to_string(),
@@ -1194,7 +1195,7 @@ mod tests {
 
     #[test]
     fn test_validate_mls_message_requires_mls_payload() {
-        let mut env = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let mut env = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: "alice".to_string(),
             recipient_id: "group-1".to_string(),
             message_id: "mls-1".to_string(),
@@ -1213,7 +1214,7 @@ mod tests {
 
     #[test]
     fn test_validate_federated_message_requires_origin_server() {
-        let mut env = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let mut env = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: "alice".to_string(),
             recipient_id: "bob".to_string(),
             message_id: "fed-1".to_string(),
