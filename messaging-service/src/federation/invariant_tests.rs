@@ -8,7 +8,6 @@ use construct_queue::MessageQueue;
 use construct_server_shared::shared::proto::core::v1::SealedInner;
 use prost::Message;
 use redis::AsyncCommands;
-use tokio::sync::Mutex;
 
 const ORIGIN: &str = "origin.example";
 const DESTINATION: &str = "destination.example";
@@ -62,7 +61,7 @@ impl Harness {
         let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
         let ctx = Arc::new(MessagingServiceContext {
             db_pool: Arc::new(pool),
-            queue: Arc::new(Mutex::new(queue)),
+            queue,
             auth_manager,
             notification_context: None,
             sentinel: None,

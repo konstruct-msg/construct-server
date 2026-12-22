@@ -132,10 +132,7 @@ impl MessagingService for MessagingGrpcService {
         let (tx, rx) = mpsc::channel(channel_capacity);
 
         tokio::spawn(async move {
-            // Per-stream queue clone — avoids contention on the global context.queue mutex.
-            // ConnectionManager is Clone and pipelines commands internally, so concurrent
-            // XREAD calls from different stream tasks can proceed in parallel.
-            let mut stream_queue = context.queue.lock().await.clone();
+            let mut stream_queue = context.queue.clone();
 
             // Initialise from auth metadata (Bearer); envelope.sender is never trusted.
             let mut user_id: Option<uuid::Uuid> = auth_user_id;
@@ -923,9 +920,6 @@ impl MessagingService for MessagingGrpcService {
             .map_err(|_| Status::invalid_argument("limit must not be negative"))?;
         let since = req.since_cursor.as_deref();
 
-        // Hold the lock only for XREAD — release immediately after so other handlers
-        // are not blocked during the message-building loop below.
-        //
         // since_cursor is a *read offset only* (no XTRIM). With device_id, dual-read
         // merges device + user streams (minimal-server-delivery step 3).
         if let Some(cursor) = since
@@ -947,23 +941,15 @@ impl MessagingService for MessagingGrpcService {
         } else {
             "user_only"
         };
-        let page = {
-            let mut queue = self.context.queue.lock().await;
-            queue
-                .read_mailbox_messages(&user_id, device_id.as_deref(), since, since, limit)
-                .await
-                .map_err(|e| Status::internal(format!("Failed to read messages: {}", e)))?
-        };
+        let mut queue = self.context.queue.clone();
+        let page = queue
+            .read_mailbox_messages(&user_id, device_id.as_deref(), since, since, limit)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to read messages: {e}")))?;
         // The device is reading its mailbox: whatever push announced these messages is consumed,
         // so the next envelope may push again. Failure is harmless — the marker expires.
         if let Some(device) = device_id.as_deref().filter(|d| !d.is_empty()) {
-            let _ = self
-                .context
-                .queue
-                .lock()
-                .await
-                .clear_push_outstanding(device)
-                .await;
+            let _ = queue.clear_push_outstanding(device).await;
         }
         // Taken from the page, not from what survives the receipt filter below: a full page of
         // receipts used to report has_more=false and stall offline catch-up, and a page stopped
@@ -1059,7 +1045,6 @@ impl MessagingService for MessagingGrpcService {
         // (decisions/mailbox-gap-is-reported.md). Best effort — a failed check is no gap.
         let gap = match since {
             Some(cursor) => {
-                let mut queue = self.context.queue.lock().await;
                 match queue
                     .mailbox_gap(&user_id, device_id.as_deref(), cursor)
                     .await
@@ -1113,7 +1098,7 @@ impl MessagingService for MessagingGrpcService {
         let device_ids =
             core::fetch_recipient_device_ids_for_user(&self.context.db_pool, &recipient_user_id)
                 .await;
-        let mut queue = self.context.queue.lock().await;
+        let mut queue = self.context.queue.clone();
         queue
             .write_message_to_device_streams(&recipient_user_id, &device_ids, &envelope)
             .await
@@ -1220,10 +1205,7 @@ pub(crate) async fn extract_authed_identity(
     // Fail-closed: reject if Redis is unavailable, the JTI is blocklisted, or the device was
     // revoked (covers all outstanding tokens for that device_id).
     //
-    // Both markers in one `MGET`, and on the lock-free connection rather than `context.queue`:
-    // this is the only Redis work every authenticated call does, so a queue mutex held here would
-    // make the cheapest check the most contended one — an authenticated send would wait behind
-    // another send's mailbox fan-out before it was even allowed to look at the blocklist.
+    // Check both markers in one MGET.
     let mut conn = context.redis_conn.clone();
     let standing =
         construct_queue::blocklist_standing(&mut conn, &claims.jti, claims.device_id.as_deref())

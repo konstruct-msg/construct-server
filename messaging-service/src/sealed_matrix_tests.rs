@@ -24,7 +24,6 @@ use construct_server_shared::shared::proto::services::v1::IntakeVerdict;
 use prost::Message;
 use serial_test::serial;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 #[path = "../../shared/test_support/faulty_redis.rs"]
@@ -236,11 +235,8 @@ async fn build_harness(policy: StealthTokenPolicy) -> Option<TestHarness> {
     build_harness_on(policy, &redis_url(), &redis_url()).await
 }
 
-/// `queue_redis` carries the mailbox (`MessageQueue`); `abuse_redis` the standalone connection
-/// everything that does not need the queue mutex runs on — the sealed path's anti-abuse state
-/// (delivery tags, intake tags, spent tokens) and, since the auth blocklist moved off the mutex, the
-/// token blocklist and dedup reads too. Two addresses so a test can take one down and keep the other. In production
-/// both are clones of the same `ConnectionManager` (`main.rs`: `message_queue.clone_redis_connection()`).
+/// Separate addresses let a test fail mailbox writes independently of the blocklist,
+/// dedup and anti-abuse reads. Production clones one multiplexed connection for both.
 async fn build_harness_on(
     policy: StealthTokenPolicy,
     queue_redis: &str,
@@ -258,14 +254,13 @@ async fn build_harness_on(
         policy,
     ));
 
-    let message_queue = MessageQueue::new(config.queue_config())
+    let queue = MessageQueue::new(config.queue_config())
         .await
         .expect("MessageQueue::new with live redis");
     let abuse_conn =
         construct_redis::manager_for(redis::Client::open(abuse_redis).expect("abuse redis url"))
             .await
             .expect("abuse redis");
-    let queue = Arc::new(Mutex::new(message_queue));
 
     let auth_manager = Arc::new(AuthManager::new(&config).expect("AuthManager"));
 
@@ -1354,7 +1349,7 @@ async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
     use crate::grpc::{AuthRefusal, extract_authed_identity};
     let proxy = CuttableRedis::start().await;
     // The fault goes on the connection the blocklist is read through, not the mailbox's: the two
-    // reads are one `MGET` on `redis_conn` since the auth path left the queue mutex.
+    // reads are one `MGET` on `redis_conn` on the auth path.
     let Some(h) = build_harness_on(StealthTokenPolicy::Off, &redis_url(), &proxy.url).await else {
         return;
     };
@@ -1382,8 +1377,7 @@ async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
     );
     h.ctx
         .queue
-        .lock()
-        .await
+        .clone()
         .mark_device_revoked(&device, 60)
         .await
         .expect("revoke");
@@ -1838,7 +1832,7 @@ async fn n4_intake_outage_keeps_local_checks_and_delivers_unchecked() {
     let now = chrono::Utc::now().timestamp() as u64;
     let key = tag_key(&account, intake_epoch(now));
     let tag = vec![9; INTAKE_TAG_LEN];
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     let _: i64 = redis::cmd("SADD")
         .arg(&key)
         .arg(&tag)
@@ -2138,7 +2132,7 @@ async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered()
         .await
         .expect("delivered without the anti-abuse checks");
     assert!(resp.success);
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
     assert_eq!(fail_open("dispatch_dedup"), tag_before + 1);
     assert_eq!(fail_open("stealth_token"), token_before + 1);
@@ -2692,11 +2686,73 @@ async fn d3_send_message_fast_path_uses_the_same_scoped_dedup_as_dispatch() {
     del(&mut conn, &cleanup).await;
 }
 
-/// A retry already committed to a mailbox must return before rate counters or mailbox writes,
-/// even while another send holds the queue. Mutation: put the ingress dedup read under the mutex.
+/// Leave one dispatch suspended after submitting its writes. The connection driver
+/// keeps running, so Redis can confirm the first XADD independently of that task.
+async fn during_another_delivery<T>(h: &TestHarness, other: impl Future<Output = T>) -> T {
+    use crate::core::{DeviceTargets, dispatch_envelope};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let recipient = uuid::Uuid::new_v4();
+    // A control envelope with known targets has no earlier I/O before the mailbox.
+    let envelope = construct_message::MessageEnvelope::new_key_sync(
+        uuid::Uuid::new_v4().to_string(),
+        recipient.to_string(),
+    );
+    let mut first = std::pin::pin!(dispatch_envelope(
+        &h.ctx,
+        envelope,
+        None,
+        DeviceTargets::Known(Vec::new()),
+    ));
+    tokio::select! {
+        biased;
+        result = &mut first => panic!("expected a pending write, got {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    // XLEN follows the write on the same connection. No polling or timing guess.
+    let mut conn = h.ctx.queue.clone_redis_connection();
+    assert_eq!(
+        stream_len(&mut conn, &recipient).await,
+        1,
+        "the suspended dispatch must have written its envelope"
+    );
+
+    let result = timeout(Duration::from_secs(5), other).await;
+    first.await.expect("first delivery");
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
+    result.expect("unrelated work waited for the first dispatch to resume")
+}
+
+/// A send to another account must finish even if the first writer has not resumed.
 #[tokio::test]
 #[serial]
-async fn d5_unary_duplicate_does_not_wait_on_the_mailbox_mutex() {
+async fn d7_one_mailbox_writer_cannot_hold_up_another_recipient() {
+    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
+        return;
+    };
+    let recipient = uuid::Uuid::new_v4();
+    let tag = random_bytes32();
+    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
+    let response = during_another_delivery(&h, dispatch_sealed_sender(&h.ctx, &sealed)).await;
+    assert!(response.expect("second delivery").success);
+    let mut conn = h.ctx.redis_conn.clone();
+    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
+    del(
+        &mut conn,
+        &[
+            format!("delivery:offline:{recipient}"),
+            sealed_marker(&recipient.to_string(), "", &tag),
+        ],
+    )
+    .await;
+}
+
+/// A retry already committed to a mailbox must return before rate counters or mailbox writes,
+/// even while another send is pending.
+#[tokio::test]
+#[serial]
+async fn d5_unary_duplicate_does_not_wait_for_another_delivery() {
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
@@ -2713,15 +2769,7 @@ async fn d5_unary_duplicate_does_not_wait_on_the_mailbox_mutex() {
             .get()
     };
     let (unary_before, dispatch_before) = (hits("unary"), hits("dispatch"));
-    let held = h.ctx.queue.lock().await;
-    let started = std::time::Instant::now();
-    let retry = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        unary_send(&h, sender, &device, envelope),
-    )
-    .await;
-    let elapsed = started.elapsed();
-    drop(held);
+    let retry = during_another_delivery(&h, unary_send(&h, sender, &device, envelope)).await;
     // The retry is counted once, where it stopped. Mutation: drop the `unary` increment.
     assert_eq!(hits("unary") - unary_before, 1, "the retry is counted");
     assert_eq!(
@@ -2753,9 +2801,7 @@ async fn d5_unary_duplicate_does_not_wait_on_the_mailbox_mutex() {
     .await;
     cleanup_sender(&mut conn, &sender).await;
 
-    let retry = retry
-        .expect("a cached unary retry must not wait for the mailbox mutex")
-        .expect("idempotent success");
+    let retry = retry.expect("idempotent success");
     assert!(retry.success);
     assert_eq!(retry.message_id, first.message_id);
     assert_eq!(retry.message_number, 0);
@@ -2767,14 +2813,12 @@ async fn d5_unary_duplicate_does_not_wait_on_the_mailbox_mutex() {
         hourly, 1,
         "a retry must not charge the hourly counter again"
     );
-    eprintln!("cached unary retry with mailbox mutex held: {elapsed:?}");
 }
 
 /// Dispatch retains its own dedup recheck, but reading it must not queue behind a mailbox write.
-/// Mutation: put the dispatch dedup read under the mutex held below.
 #[tokio::test]
 #[serial]
-async fn d6_dispatch_duplicate_does_not_wait_on_the_mailbox_mutex() {
+async fn d6_dispatch_duplicate_does_not_wait_for_another_delivery() {
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
@@ -2810,10 +2854,8 @@ async fn d6_dispatch_duplicate_does_not_wait_on_the_mailbox_mutex() {
             .get()
     };
     let dispatch_before = dispatch_hits();
-    let held = h.ctx.queue.lock().await;
-    let started = std::time::Instant::now();
-    let retry = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
+    let retry = during_another_delivery(
+        &h,
         crate::core::dispatch_envelope(
             &app,
             envelope,
@@ -2822,8 +2864,6 @@ async fn d6_dispatch_duplicate_does_not_wait_on_the_mailbox_mutex() {
         ),
     )
     .await;
-    let elapsed = started.elapsed();
-    drop(held);
 
     let mut conn = h.ctx.redis_conn.clone();
     let copies = stream_len(&mut conn, &recipient).await;
@@ -2835,13 +2875,10 @@ async fn d6_dispatch_duplicate_does_not_wait_on_the_mailbox_mutex() {
         ],
     )
     .await;
-    retry
-        .expect("a committed dispatch retry must not wait for the mailbox mutex")
-        .expect("idempotent success");
+    retry.expect("idempotent success");
     assert_eq!(copies, 1, "a dispatch retry must not write another entry");
     // Mutation: drop the `dispatch` increment.
     assert_eq!(dispatch_hits() - dispatch_before, 1, "the retry is counted");
-    eprintln!("cached dispatch retry with mailbox mutex held: {elapsed:?}");
 }
 
 /// Catch-up checks revocation again between pages. Holding the response channel to one item
@@ -2888,8 +2925,7 @@ async fn p3_a_device_revoked_during_catchup_receives_no_next_page() {
         .expect("first message");
     h.ctx
         .queue
-        .lock()
-        .await
+        .clone()
         .mark_device_revoked(&device, 60)
         .await
         .expect("revoke");
@@ -3426,7 +3462,7 @@ async fn f1_send_message_delivers_and_counts_when_the_limit_store_is_down() {
     assert!(resp.success);
 
     assert!(abuse_fail_open("rate_trust") > before);
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
     del(&mut mailbox, &[format!("delivery:offline:{recipient}")]).await;
 }
@@ -3459,7 +3495,7 @@ async fn f2_send_message_delivers_when_sentinel_cannot_read_its_store() {
     assert!(resp.success);
     assert!(abuse_fail_open("sentinel") > before);
 
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
     del(&mut mailbox, &[format!("delivery:offline:{recipient}")]).await;
 }
@@ -3512,7 +3548,7 @@ async fn d4_a_device_list_the_caller_read_is_not_asked_for_again() {
     .await
     .expect("dispatched to the devices the caller already had");
 
-    let mut conn = ctx.queue.lock().await.clone_redis_connection();
+    let mut conn = ctx.queue.clone_redis_connection();
     let device_stream = format!("delivery:offline:{recipient}:{device}");
     let landed: i64 = redis::cmd("XLEN")
         .arg(&device_stream)
@@ -3586,16 +3622,10 @@ async fn a2_auth_fails_closed_when_only_the_device_revocation_cannot_be_read() {
     );
 }
 
-/// The cheapest check every authenticated call makes does not queue behind the mailbox. An open
-/// `MessageStream` already keeps its own queue clone for the same reason, and a send holds the mutex
-/// across a whole per-device fan-out — so reading the blocklist under it made authentication wait
-/// for somebody else's delivery.
-///
-/// Mutation: read the two markers through `context.queue.lock()` — this call then times out behind
-/// the guard held below instead of answering.
+/// Authentication can proceed while another delivery waits for its mailbox reply.
 #[tokio::test]
 #[serial]
-async fn a3_auth_does_not_wait_on_the_mailbox_mutex() {
+async fn a3_auth_does_not_wait_for_another_delivery() {
     use crate::grpc::extract_authed_identity;
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
@@ -3610,15 +3640,7 @@ async fn a3_auth_does_not_wait_on_the_mailbox_mutex() {
     let mut md = tonic::metadata::MetadataMap::new();
     md.insert("authorization", format!("Bearer {token}").parse().unwrap());
 
-    let held = h.ctx.queue.lock().await;
-    let answer = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        extract_authed_identity(&md, &h.ctx),
-    )
-    .await
-    .expect("the blocklist read must not wait for the mailbox mutex");
-    drop(held);
-
+    let answer = during_another_delivery(&h, extract_authed_identity(&md, &h.ctx)).await;
     assert_eq!(answer, Ok((user, Some(device))));
 }
 
