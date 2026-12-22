@@ -81,6 +81,7 @@ python3 -B scripts/test-log-checks.py -q || fail=1
 python3 scripts/check-log-fields.py || fail=1
 python3 scripts/check-log-retention.py || fail=1
 python3 scripts/check-caddy-logs.py || fail=1
+python3 scripts/check-caddy-streams.py || fail=1
 
 printf '\n[pre-push] координаты veil-front\n'
 "$(git rev-parse --show-toplevel)/.githooks/no-front-coordinates" || fail=1
