@@ -15,7 +15,7 @@ mod tokens;
 
 use cursor::StreamPosition;
 pub use cursor::{InvalidMailboxCursor, MailboxCursor};
-pub use dedup::{Dispatched, MessageDedupKey, dispatched_position};
+pub use dedup::{Dispatched, MessageDedupKey, dispatch_position, dispatched_position};
 pub use delivery::{LiveStreams, MailboxUnavailable, MailboxWrites, live_channel, wakeup_channel};
 pub use gap::MailboxGap;
 pub use intake_generation::intake_generation_key;

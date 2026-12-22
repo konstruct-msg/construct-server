@@ -391,3 +391,34 @@ async fn r5_a_stopped_redis_is_answered_while_the_phone_still_waits() {
         );
     }
 }
+
+/// A lost clock reply must not send a locally stamped copy. A retry can still deliver.
+#[tokio::test]
+#[serial]
+async fn r6_no_shared_order_position_queues_the_send_without_writing() {
+    let proxy = FaultyRedis::start(&redis_url()).await;
+    let Some(h) = build_harness_on(StealthTokenPolicy::Off, &proxy.url, &proxy.url).await else {
+        return;
+    };
+    let recipient = uuid::Uuid::new_v4();
+    let tag = random_bytes32();
+    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
+    let (ip, window) = fresh_address();
+    let mut conn = h.ctx.redis_conn.clone();
+    proxy.fail_commands_naming("msg:order:us");
+    let refused = sealed_send(&h, &ip, &sealed).await.unwrap_err();
+    proxy.recover();
+    assert_eq!(refused.code(), tonic::Code::Cancelled);
+    assert_eq!(stream_len(&mut conn, &recipient).await, 0);
+    sealed_send(&h, &ip, &sealed).await.unwrap();
+    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
+    del(
+        &mut conn,
+        &[
+            format!("delivery:offline:{recipient}"),
+            sealed_marker(&recipient.to_string(), "", &tag),
+            window,
+        ],
+    )
+    .await;
+}

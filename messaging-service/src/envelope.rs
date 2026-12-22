@@ -37,8 +37,8 @@ pub(crate) fn server_metadata(
 ) -> Option<construct_server_shared::shared::proto::core::v1::ServerMetadata> {
     position.map(
         |position| construct_server_shared::shared::proto::core::v1::ServerMetadata {
-            message_number: 0,
-            server_timestamp: position.server_ms,
+            message_number: position.message_number(),
+            server_timestamp: position.server_ms(),
             ..Default::default()
         },
     )
@@ -237,11 +237,11 @@ pub(crate) async fn dispatch_sealed_sender(
 
         // The recipient's server places the message for its recipient; this position orders it
         // only among the sender's own sends here.
-        let position = core::stamp_order_position();
+        let position = core::local_position();
         return Ok(proto::SendMessageResponse {
             message_id,
-            message_number: 0,
-            server_timestamp: position.server_ms,
+            message_number: position.message_number(),
+            server_timestamp: position.server_ms(),
             success: true,
             error: None,
             attempt_id: None,
@@ -435,12 +435,12 @@ pub(crate) async fn dispatch_sealed_sender(
     if no_account_for_key {
         // Paid for, and answered as an account with no device named would be: accepted, the
         // verdict the check above gave, no devices. Dropped: there is no mailbox to write to.
-        // A position like a delivery's, from the same counter.
-        let position = core::stamp_order_position();
+        // A position like a delivery's, from the same clock.
+        let position = core::fresh_position(context).await?;
         return Ok(proto::SendMessageResponse {
             message_id,
-            message_number: 0,
-            server_timestamp: position.server_ms,
+            message_number: position.message_number(),
+            server_timestamp: position.server_ms(),
             success: true,
             error: None,
             attempt_id: None,
@@ -494,8 +494,8 @@ pub(crate) async fn dispatch_sealed_sender(
 
     Ok(proto::SendMessageResponse {
         message_id,
-        message_number: 0,
-        server_timestamp: position.server_ms,
+        message_number: position.message_number(),
+        server_timestamp: position.server_ms(),
         success: true,
         error: None,
         attempt_id: None,
@@ -623,9 +623,7 @@ mod order_position_tests {
     use construct_message::{MessageEnvelope, OrderPosition};
     use construct_queue::Dispatched;
 
-    const POSITION: OrderPosition = OrderPosition {
-        server_ms: 1_797_076_502_546,
-    };
+    const POSITION: OrderPosition = OrderPosition::from_micros(1_797_076_502_546_123);
 
     fn identified() -> MessageEnvelope {
         MessageEnvelope::new_direct_message(
@@ -660,12 +658,13 @@ mod order_position_tests {
                 .server_metadata
                 .unwrap_or_else(|| panic!("sealed={sealed}: no server_metadata"));
             assert_eq!(
-                metadata.server_timestamp, POSITION.server_ms,
+                metadata.server_timestamp,
+                POSITION.server_ms(),
                 "sealed={sealed}"
             );
             assert_eq!(
-                metadata.message_number, 0,
-                "sealed={sealed}: no count of other messages"
+                metadata.message_number, 123,
+                "sealed={sealed}: the same fraction as the ACK"
             );
             assert_eq!(metadata.delivery_attempts, 0);
             assert_eq!(metadata.processing_server_id, None);

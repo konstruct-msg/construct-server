@@ -145,9 +145,7 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
                         writes.user_stream == Some(true) && writes.device_streams == devices.len(),
                         "fan-out was incomplete"
                     );
-                    let position = construct_message::OrderPosition {
-                        server_ms: n as i64,
-                    };
+                    let position = construct_message::OrderPosition::from_micros(n as i64);
                     queue.mark_message_dispatched(&key, position).await?;
                 }
                 Ok::<_, anyhow::Error>(())

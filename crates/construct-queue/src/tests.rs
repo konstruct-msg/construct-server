@@ -1396,6 +1396,67 @@ async fn push_outstanding_marks_once_until_cleared() {
     queue.clear_push_outstanding(&device).await.unwrap();
 }
 
+/// Force a clock rollback without altering Redis time or the service's key. Two
+/// independent connections and a replacement must advance by microseconds, including
+/// over the millisecond boundary. A per-process clock or rounded Lua string fails.
+#[tokio::test]
+#[ignore = "requires Redis"]
+async fn mailbox_order_survives_another_writer_and_a_new_connection() {
+    use construct_message::OrderPosition;
+    let clock = format!("test:order:{}", std::process::id());
+    let key = MessageDedupKey::new("order", &clock, None, "test");
+    let connect = async || {
+        construct_redis::connect_manager(&test_redis_url())
+            .await
+            .unwrap()
+    };
+    let mut a = connect().await;
+    let mut b = connect().await;
+    let base = 4_000_000_000_000_998_i64;
+    let _: () = redis::cmd("SET")
+        .arg(&clock)
+        .arg(base)
+        .arg("EX")
+        .arg(60)
+        .query_async(&mut a)
+        .await
+        .unwrap();
+    let first = dedup::stamp(&mut a, &clock, Some(&key)).await.unwrap();
+    let second = dedup::stamp(&mut b, &clock, None).await.unwrap();
+    drop(a);
+    let mut replacement = connect().await;
+    let third = dedup::stamp(&mut replacement, &clock, Some(&key))
+        .await
+        .unwrap();
+    let _: () = redis::cmd("DEL")
+        .arg(&clock)
+        .query_async(&mut b)
+        .await
+        .unwrap();
+    for (i, result) in [first, second, third].into_iter().enumerate() {
+        assert_eq!(
+            result,
+            (
+                Dispatched::No,
+                OrderPosition::from_micros(base + 1 + i as i64)
+            )
+        );
+    }
+    let time = async |conn: &mut redis::aio::ConnectionManager| {
+        let (seconds, micros): (i64, i64) = redis::cmd("TIME").query_async(conn).await.unwrap();
+        OrderPosition::from_micros(seconds * 1_000_000 + micros)
+    };
+    let start = time(&mut b).await;
+    let (_, now) = dedup::stamp(&mut b, &clock, None).await.unwrap();
+    let end = time(&mut b).await;
+    let _: () = redis::cmd("DEL")
+        .arg(&clock)
+        .query_async(&mut b)
+        .await
+        .unwrap();
+    assert!(start <= now && now <= end);
+}
+
 /// A lock-free dedup read keeps EXISTS semantics: any key at the marker's name, of any type,
 /// marks a retry; only a position marker names the place the first send was given; and reads
 /// neither create a marker for a new message nor refresh one. Mutations: answer `No` for a key of
@@ -1427,9 +1488,7 @@ async fn dedup_read_without_the_queue_preserves_exists_semantics() {
         Dispatched::No
     );
 
-    let position = construct_message::OrderPosition {
-        server_ms: 1_800_000_000_000,
-    };
+    let position = construct_message::OrderPosition::from_micros(1_800_000_000_000_123);
     let marker = position.to_marker();
     for (command, args, expected) in [
         ("SET", vec![""], None),
@@ -1502,9 +1561,7 @@ async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
         Some("device"),
         "message",
     );
-    let position = construct_message::OrderPosition {
-        server_ms: 1_800_000_000_000,
-    };
+    let position = construct_message::OrderPosition::from_micros(1_800_000_000_000_123);
     queue.mark_message_dispatched(&key, position).await.unwrap();
     let ttl: i64 = redis::cmd("TTL")
         .arg(key.as_str())

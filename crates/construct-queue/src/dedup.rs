@@ -71,32 +71,80 @@ pub enum Dispatched {
     Yes(Option<construct_message::OrderPosition>),
 }
 
-/// Whether this scoped delivery has a committed marker, and the position it was given, without
-/// taking the mailbox mutex.
-///
-/// This is only a retry fast path: callers still mark the delivery after successful mailbox
-/// writes. A Redis error is returned so each ingress can retain its existing fail-open policy.
-///
-/// Any key at the marker's name is a committed delivery, whatever its type, as it was when this
-/// read was an `EXISTS`: a plain `GET` would fail on a key of another type, and the caller's
-/// fail-open would write a second copy. One script, so it stays one round trip.
+// One anonymous high-water mark per Redis primary. It survives messaging restarts and
+// must be retained with the mailboxes. Even a failed dispatch can leave a gap here.
+// Return an integer over RESP; Lua's default tostring rounds epoch microseconds.
+const ORDER_CLOCK: &str = "msg:order:us";
+static LOOKUP: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+local function marker(key)
+    if not key then return false end
+    local kind = redis.call('TYPE', key)['ok']
+    if kind == 'none' then return false end
+    if kind == 'string' then return redis.call('GET', key) end
+    return ''
+end
+if ARGV[1] == 'read' then return marker(KEYS[1]) end
+
+local prior = marker(KEYS[2])
+local t = redis.call('TIME')
+local now = t[1] * 1000000 + t[2]
+local last = tonumber(redis.call('GET', KEYS[1]) or '0')
+local stamp = math.max(now, last + 1)
+if stamp >= 9007199254740992 then return redis.error_reply('order clock overflow') end
+redis.call('SET', KEYS[1], string.format('%.0f', stamp))
+return {prior, stamp}
+"#,
+    )
+});
+
+fn dispatched(marker: Option<String>) -> Dispatched {
+    match marker {
+        None => Dispatched::No,
+        Some(marker) => Dispatched::Yes(construct_message::OrderPosition::from_marker(&marker)),
+    }
+}
+
+/// Read-only unary retry check before charging quota. Any existing key counts as
+/// committed, even if its type or value cannot supply the original position.
 pub async fn dispatched_position(
     conn: &mut redis::aio::ConnectionManager,
     key: &MessageDedupKey,
 ) -> anyhow::Result<Dispatched> {
-    let script = redis::Script::new(
-        r#"
-local kind = redis.call('TYPE', KEYS[1])['ok']
-if kind == 'none' then return false end
-if kind == 'string' then return redis.call('GET', KEYS[1]) end
-return ''
-"#,
-    );
-    let marker: Option<String> = script.key(key.as_str()).invoke_async(conn).await?;
-    Ok(match marker {
-        None => Dispatched::No,
-        Some(marker) => Dispatched::Yes(construct_message::OrderPosition::from_marker(&marker)),
-    })
+    Ok(dispatched(
+        LOOKUP
+            .key(key.as_str())
+            .arg("read")
+            .invoke_async(conn)
+            .await?,
+    ))
+}
+
+/// Take a fresh position and optionally check the scoped marker in the same round trip.
+/// A sealed replay needs a fresh position too. Only a confirmed mailbox write permits
+/// the separate marker write. Passing no key never consults a marker.
+pub async fn dispatch_position(
+    conn: &mut redis::aio::ConnectionManager,
+    key: Option<&MessageDedupKey>,
+) -> anyhow::Result<(Dispatched, construct_message::OrderPosition)> {
+    stamp(conn, ORDER_CLOCK, key).await
+}
+
+pub(super) async fn stamp(
+    conn: &mut redis::aio::ConnectionManager,
+    clock: &str,
+    key: Option<&MessageDedupKey>,
+) -> anyhow::Result<(Dispatched, construct_message::OrderPosition)> {
+    let mut call = LOOKUP.key(clock);
+    if let Some(key) = key {
+        call.key(key.as_str());
+    }
+    let (marker, us): (Option<String>, i64) = call.invoke_async(conn).await?;
+    Ok((
+        dispatched(marker),
+        construct_message::OrderPosition::from_micros(us),
+    ))
 }
 
 #[cfg(test)]

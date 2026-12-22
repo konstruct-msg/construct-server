@@ -842,7 +842,12 @@ async fn s5_a_key_address_naming_another_accounts_device_reads_like_an_unknown_k
     assert_eq!(known.success, absent.success);
     assert_eq!(known.error, absent.error);
     assert_eq!(known.attempt_id, absent.attempt_id);
-    assert_eq!(known.message_number, absent.message_number);
+    // Both answers have fresh clock positions, including the fractional part.
+    assert!(known.message_number < 1000 && absent.message_number < 1000);
+    assert!(
+        (known.server_timestamp, known.message_number)
+            < (absent.server_timestamp, absent.message_number)
+    );
     assert_eq!(known.intake_verdict, absent.intake_verdict);
 
     forget_account(&h, user_id, &device_ids).await;
@@ -2694,7 +2699,7 @@ async fn during_another_delivery<T>(h: &TestHarness, other: impl Future<Output =
     use tokio::time::timeout;
 
     let recipient = uuid::Uuid::new_v4();
-    // A control envelope with known targets has no earlier I/O before the mailbox.
+    // The control envelope takes a position before it submits the mailbox write.
     let envelope = construct_message::MessageEnvelope::new_key_sync(
         uuid::Uuid::new_v4().to_string(),
         recipient.to_string(),
@@ -2705,18 +2710,24 @@ async fn during_another_delivery<T>(h: &TestHarness, other: impl Future<Output =
         None,
         DeviceTargets::Known(Vec::new()),
     ));
-    tokio::select! {
-        biased;
-        result = &mut first => panic!("expected a pending write, got {result:?}"),
-        () = std::future::ready(()) => {}
-    }
-    // XLEN follows the write on the same connection. No polling or timing guess.
+    // Advance one poll at a time through script loading and the order stamp.
+    // XLEN on the same connection fences each poll, including the one submitting
+    // XADD. Never poll the writer again once its copy is visible.
     let mut conn = h.ctx.queue.clone_redis_connection();
-    assert_eq!(
-        stream_len(&mut conn, &recipient).await,
-        1,
-        "the suspended dispatch must have written its envelope"
-    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                biased;
+                result = &mut first => panic!("expected a pending write, got {result:?}"),
+                () = std::future::ready(()) => {}
+            }
+            if stream_len(&mut conn, &recipient).await == 1 {
+                break;
+            }
+        }
+    })
+    .await
+    .expect("the first writer submitted its mailbox write");
 
     let result = timeout(Duration::from_secs(5), other).await;
     first.await.expect("first delivery");
@@ -2804,7 +2815,7 @@ async fn d5_unary_duplicate_does_not_wait_for_another_delivery() {
     let retry = retry.expect("idempotent success");
     assert!(retry.success);
     assert_eq!(retry.message_id, first.message_id);
-    assert_eq!(retry.message_number, 0);
+    assert_eq!(retry.message_number, first.message_number);
     assert_eq!(retry.error, None);
     assert_eq!(retry.intake_verdict, IntakeVerdict::Unspecified as i32);
     assert!(retry.recipient_active_devices.is_empty());
@@ -3808,68 +3819,30 @@ async fn r2_a_rejection_by_every_environment_ends_the_token() {
 #[tokio::test]
 #[serial]
 async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
-    use construct_server_shared::shared::proto::services::v1::{
-        SendMessageRequest, SendMessageResponse, messaging_service_server::MessagingService,
-    };
+    use construct_server_shared::shared::proto::services::v1::message_stream_response::Response;
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
-    let service = crate::grpc::MessagingGrpcService {
-        context: h.ctx.clone(),
-    };
     let (sender, recipient) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    let device = hex::encode(&random_bytes32()[..16]);
-    let (token, _, _) = h
-        .ctx
-        .auth_manager
-        .create_token_for_device(&sender, Some(&device))
-        .expect("authenticated sender");
+    let device = random_device();
     let mut conn = h.ctx.redis_conn.clone();
     let stream_key = format!("delivery:offline:{recipient}");
-    let send = async |id: &str| -> SendMessageResponse {
-        let env = construct_message::MessageEnvelope::new_direct_message(
-            id.to_string(),
-            sender.to_string(),
-            recipient.to_string(),
-            vec![0; 32],
-            0,
-            b"ciphertext".to_vec(),
-            String::new(),
-        );
-        let mut req = tonic::Request::new(SendMessageRequest {
-            message: Some(crate::envelope::convert_envelope_to_proto(env).unwrap()),
-            ..Default::default()
-        });
-        req.metadata_mut()
-            .insert("authorization", format!("Bearer {token}").parse().unwrap());
-        let response = service
-            .send_message(req)
-            .await
-            .expect("unary send")
-            .into_inner();
-        assert!(response.success, "{response:?}");
-        response
+    let message = direct_envelope(&sender, &recipient, vec![7; 8], None);
+    let first = unary_send(&h, sender, &device, message.clone())
+        .await
+        .unwrap();
+    let retry = unary_send(&h, sender, &device, message.clone())
+        .await
+        .unwrap();
+    assert!(first.success && retry.success);
+    let position = (first.server_timestamp, first.message_number);
+    assert_eq!((retry.server_timestamp, retry.message_number), position);
+    let (result, frame) = stream_send(&h, sender, Some(&device), message).await;
+    result.unwrap();
+    let Some(Response::Ack(ack)) = frame else {
+        panic!("missing stream ACK")
     };
-    let position = |r: &SendMessageResponse| construct_message::OrderPosition {
-        server_ms: r.server_timestamp,
-    };
-
-    let (first_id, second_id) = (
-        uuid::Uuid::new_v4().to_string(),
-        uuid::Uuid::new_v4().to_string(),
-    );
-    // A burst first: the position runs ahead of the clock, so an answer that reads the clock
-    // instead of the stored position cannot match it by landing in the same millisecond.
-    for _ in 0..1_000 {
-        crate::core::stamp_order_position();
-    }
-    let first = send(&first_id).await;
-    let retry = send(&first_id).await;
-    assert_eq!(
-        position(&retry),
-        position(&first),
-        "a retry keeps the first send's place"
-    );
+    assert_eq!((ack.server_timestamp, ack.message_number), position);
     assert_eq!(stream_len(&mut conn, &recipient).await, 1);
 
     let stored: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
@@ -3882,31 +3855,29 @@ async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
     let payload: Vec<u8> = stored.ids[0].get("payload").expect("payload field");
     let envelope: construct_message::MessageEnvelope =
         rmp_serde::from_slice(&payload).expect("stored envelope");
-    assert_eq!(envelope.order_position, Some(position(&first)));
     let metadata = crate::envelope::convert_envelope_to_proto(envelope)
         .unwrap()
         .server_metadata
-        .expect("the delivered copy carries the position");
+        .expect("missing order in delivered copy");
     assert_eq!(
         (metadata.server_timestamp, metadata.message_number),
-        (first.server_timestamp, first.message_number)
+        position
     );
 
-    let second = send(&second_id).await;
-    assert_eq!(
-        (first.message_number, second.message_number),
-        (0, 0),
-        "no count of what else the server accepted in that millisecond"
-    );
-    assert!(
-        position(&second) > position(&first),
-        "the next message is placed after: {:?} then {:?}",
-        position(&first),
-        position(&second)
-    );
+    let second = unary_send(
+        &h,
+        sender,
+        &device,
+        direct_envelope(&sender, &recipient, vec![8; 8], None),
+    )
+    .await
+    .unwrap();
+    assert!(second.success);
+    assert!(first.message_number < 1000 && second.message_number < 1000);
+    assert!((second.server_timestamp, second.message_number) > position);
 
     let mut cleanup = vec![stream_key];
-    for id in [&first_id, &second_id] {
+    for id in [&first.message_id, &second.message_id] {
         cleanup.push(
             construct_queue::MessageDedupKey::new(
                 &sender.to_string(),
@@ -3918,12 +3889,8 @@ async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
             .to_string(),
         );
     }
-    cleanup.push(format!("trust:{sender}"));
-    cleanup.push(format!("rate:msg:{{{sender}}}:hour"));
-    let day = chrono::Utc::now().timestamp() / 86_400;
-    cleanup.push(format!("fanout:{sender}:{day}"));
-    cleanup.push(format!("fanout:{sender}:{day}:probe"));
     del(&mut conn, &cleanup).await;
+    cleanup_sender(&mut conn, &sender).await;
 }
 
 /// A sealed send's acknowledgement carries the position its mailbox copy was stored with. A
@@ -3943,16 +3910,9 @@ async fn ord2_a_sealed_ack_carries_the_stored_position_and_a_replay_a_new_one() 
     let stream_key = format!("delivery:offline:{recipient}");
     let position =
         |r: &construct_server_shared::shared::proto::services::v1::SendMessageResponse| {
-            construct_message::OrderPosition {
-                server_ms: r.server_timestamp,
-            }
+            (r.server_timestamp, r.message_number)
         };
 
-    // A burst first: the position runs ahead of the clock, so an answer that reads the clock
-    // instead of the stored position cannot match it by landing in the same millisecond.
-    for _ in 0..1_000 {
-        crate::core::stamp_order_position();
-    }
     let first = dispatch_sealed_sender(&h.ctx, &sealed)
         .await
         .expect("delivers");
@@ -3972,7 +3932,14 @@ async fn ord2_a_sealed_ack_carries_the_stored_position_and_a_replay_a_new_one() 
     let payload: Vec<u8> = stored.ids[0].get("payload").expect("payload field");
     let envelope: construct_message::MessageEnvelope =
         rmp_serde::from_slice(&payload).expect("stored envelope");
-    assert_eq!(envelope.order_position, Some(position(&first)));
+    let metadata = crate::envelope::convert_envelope_to_proto(envelope)
+        .unwrap()
+        .server_metadata
+        .expect("missing sealed order");
+    assert_eq!(
+        (metadata.server_timestamp, metadata.message_number),
+        position(&first)
+    );
     assert!(
         position(&replay) > position(&first),
         "a replay is answered like a delivery now: {:?} after {:?}",

@@ -239,24 +239,21 @@ pub(crate) fn select_target_devices(
     }
 }
 
-/// The last order position this process handed out; see [`stamp_order_position`].
-static LAST_ORDER_POSITION: std::sync::Mutex<Option<construct_message::OrderPosition>> =
-    std::sync::Mutex::new(None);
+/// No marker lookup for a control envelope, a blind answer, or a failed dedup read.
+/// Use the mailbox connection even if the anti-abuse store could not be reached.
+pub(crate) async fn fresh_position(
+    context: &MessagingServiceContext,
+) -> anyhow::Result<construct_message::OrderPosition> {
+    let mut conn = context.queue.clone_redis_connection();
+    let (_, position) = construct_queue::dispatch_position(&mut conn, None)
+        .await
+        .context(construct_queue::MailboxUnavailable)?;
+    Ok(position)
+}
 
-/// The next order position: the server clock now, never at or before the one handed out last.
-///
-/// Per process. Production runs one messaging instance (ops/docker-compose.prod.yml), so this is
-/// one order for everything the server accepts. A second instance would need a shared clock: two
-/// instances can hand out the same millisecond, and clients then break the tie by message id, as
-/// they do for any equal key.
-pub(crate) fn stamp_order_position() -> construct_message::OrderPosition {
-    let mut last = LAST_ORDER_POSITION
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let position =
-        construct_message::OrderPosition::next_after(*last, chrono::Utc::now().timestamp_millis());
-    *last = Some(position);
-    position
+/// A legacy marker has no position to restore. No new local copy is being written.
+pub(crate) fn local_position() -> construct_message::OrderPosition {
+    construct_message::OrderPosition::from_micros(chrono::Utc::now().timestamp_micros())
 }
 
 /// The position a dispatch is answered with, from what the dedup marker says about an earlier one:
@@ -268,9 +265,7 @@ pub(crate) fn position_for_retry(
 ) -> Option<construct_message::OrderPosition> {
     match dispatched {
         construct_queue::Dispatched::No => None,
-        construct_queue::Dispatched::Yes(stored) => {
-            Some(stored.unwrap_or_else(stamp_order_position))
-        }
+        construct_queue::Dispatched::Yes(stored) => Some(stored.unwrap_or_else(local_position)),
     }
 }
 
@@ -316,44 +311,37 @@ pub async fn dispatch_envelope(
         message_id,
     );
 
-    // Dedup EXISTS is a fast path only. The SETEX that makes a retry a no-op
-    // happens *after* the mailbox XADD — marking first turned a write failure
-    // into an idempotent success (ACK without a stream entry).
-    if is_user_message {
+    // Checking a marker never creates one. Stamp before routing, including blocked
+    // sends, so the response cannot distinguish them by the source of the position.
+    let position = if is_user_message {
         let mut conn = app_context.redis_conn.clone();
-        match construct_queue::dispatched_position(&mut conn, &dedup_key).await {
-            Ok(dispatched) => {
-                if let Some(position) = position_for_retry(dispatched) {
-                    tracing::debug!(
-                        message_id = %message_id,
-                        "Duplicate message_id — skipping (idempotent retry)",
-                    );
-                    let path = if envelope.is_sealed_sender {
-                        "sealed"
-                    } else {
-                        "dispatch"
-                    };
-                    construct_metrics::MSG_DEDUP_HIT_TOTAL
-                        .with_label_values(&[path])
-                        .inc();
-                    // Anyone holding the bytes can repeat a sealed send, and the first position
-                    // is older than any a delivery is answered with now: it would tell them the
-                    // copy had been delivered. They get a new one.
-                    return Ok(if envelope.is_sealed_sender {
-                        stamp_order_position()
-                    } else {
-                        position
-                    });
-                }
+        match construct_queue::dispatch_position(&mut conn, Some(&dedup_key)).await {
+            Ok((construct_queue::Dispatched::No, fresh)) => fresh,
+            Ok((construct_queue::Dispatched::Yes(stored), fresh)) => {
+                let path = if envelope.is_sealed_sender {
+                    "sealed"
+                } else {
+                    "dispatch"
+                };
+                construct_metrics::MSG_DEDUP_HIT_TOTAL
+                    .with_label_values(&[path])
+                    .inc();
+                // Revealing the original position would distinguish a sealed replay.
+                return Ok(if envelope.is_sealed_sender {
+                    fresh
+                } else {
+                    stored.unwrap_or(fresh)
+                });
             }
             Err(e) => {
-                tracing::warn!(error = %e, "Failed to check dedup key — proceeding anyway");
+                tracing::warn!(error = %e, "Failed to check dedup key, requesting only the position");
                 record_abuse_fail_open("dispatch_dedup");
+                fresh_position(app_context).await?
             }
         }
-    }
-
-    let position = stamp_order_position();
+    } else {
+        fresh_position(app_context).await?
+    };
     envelope.order_position = Some(position);
 
     if is_user_message

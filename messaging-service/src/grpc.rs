@@ -511,8 +511,8 @@ impl MessagingService for MessagingGrpcService {
                             .inc();
                         return Ok(Response::new(proto::SendMessageResponse {
                             message_id,
-                            message_number: 0,
-                            server_timestamp: position.server_ms,
+                            message_number: position.message_number(),
+                            server_timestamp: position.server_ms(),
                             success: true,
                             error: None,
                             attempt_id: attempt_id.clone(),
@@ -731,8 +731,8 @@ impl MessagingService for MessagingGrpcService {
 
         Ok(Response::new(proto::SendMessageResponse {
             message_id,
-            message_number: 0,
-            server_timestamp: position.server_ms,
+            message_number: position.message_number(),
+            server_timestamp: position.server_ms(),
             success: true,
             error: None,
             attempt_id,

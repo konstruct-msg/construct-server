@@ -262,8 +262,8 @@ pub(crate) async fn handle_stream_request(
                     Ok(position) => {
                         let ack = proto::MessageAck {
                             message_id,
-                            message_number: 0,
-                            server_timestamp: position.server_ms,
+                            message_number: position.message_number(),
+                            server_timestamp: position.server_ms(),
                             delivery_count: 1,
                         };
 

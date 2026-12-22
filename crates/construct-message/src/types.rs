@@ -346,51 +346,73 @@ pub struct MessageEnvelope {
     pub order_position: Option<OrderPosition>,
 }
 
-/// A message's place in the server's order: the server clock in milliseconds when it accepted the
-/// message, moved on by one past the last position when the clock has not advanced, so no two
-/// messages share one. Not the sender's clock and not a mailbox cursor: one value per accepted
-/// message, the same in the sender's acknowledgement and in each delivered copy
-/// (`server_timestamp` in both).
-///
-/// No tie-break counter: a count of messages accepted in the same millisecond would tell each
-/// recipient how much else the server was handling. The `message_number` beside
-/// `server_timestamp` stays 0, as it always was.
+/// One logical microsecond position for all copies and the acknowledgement.
+/// The second component is a fraction of time, never a count of other messages.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-pub struct OrderPosition {
-    /// Server clock in milliseconds since the epoch when the message was accepted, or one past the
-    /// last position handed out when that is later.
-    pub server_ms: i64,
+#[serde(try_from = "StoredPosition", into = "StoredPosition")]
+pub struct OrderPosition(i64);
+
+// Keep the existing named MessagePack field readable in both directions. The in-memory
+// position stays one integer even in the mailbox merge's buffered pages.
+#[derive(Serialize, Deserialize)]
+struct StoredPosition {
+    server_ms: i64,
+    #[serde(default)]
+    us: u16,
+}
+
+impl From<OrderPosition> for StoredPosition {
+    fn from(p: OrderPosition) -> Self {
+        Self {
+            server_ms: p.server_ms(),
+            us: p.message_number() as u16,
+        }
+    }
+}
+
+impl TryFrom<StoredPosition> for OrderPosition {
+    type Error = &'static str;
+
+    fn try_from(p: StoredPosition) -> Result<Self, Self::Error> {
+        if p.us >= 1000 {
+            return Err("invalid sub-millisecond position");
+        }
+        p.server_ms
+            .checked_mul(1000)
+            .and_then(|ms| ms.checked_add(i64::from(p.us)))
+            .map(Self)
+            .ok_or("order position outside microsecond range")
+    }
 }
 
 impl OrderPosition {
-    /// Prefix of [`Self::to_marker`]: a marker written before positions existed holds a bare `1`,
-    /// which must not read as the position one millisecond after the epoch.
-    const MARKER_PREFIX: &'static str = "pos:";
-
-    /// The position after `last` when the clock reads `now_ms`: the clock, or one past `last` when
-    /// the clock stands still or stepped back, so two messages accepted one after the other never
-    /// swap places or share one. A burst of more than one message per millisecond runs ahead of
-    /// the clock by at most its own length and falls back once the clock passes it.
-    pub fn next_after(last: Option<OrderPosition>, now_ms: i64) -> OrderPosition {
-        match last {
-            Some(last) if now_ms <= last.server_ms => OrderPosition {
-                server_ms: last.server_ms + 1,
-            },
-            _ => OrderPosition { server_ms: now_ms },
-        }
+    pub const fn from_micros(us: i64) -> Self {
+        Self(us)
     }
 
-    /// The text form kept as a dedup marker's value: `pos:<server_ms>`.
+    pub fn server_ms(self) -> i64 {
+        self.0.div_euclid(1000)
+    }
+
+    pub fn message_number(self) -> u64 {
+        self.0.rem_euclid(1000) as u64
+    }
+
     pub fn to_marker(self) -> String {
-        format!("{}{}", Self::MARKER_PREFIX, self.server_ms)
+        format!("us:{}", self.0)
     }
 
-    /// Reads [`Self::to_marker`]'s form. `None` for anything else, including the bare `1` a marker
-    /// written before positions existed holds.
-    pub fn from_marker(marker: &str) -> Option<OrderPosition> {
-        Some(OrderPosition {
-            server_ms: marker.strip_prefix(Self::MARKER_PREFIX)?.parse().ok()?,
-        })
+    /// Earlier servers stored milliseconds. A bare 1 confirms delivery without a position.
+    pub fn from_marker(marker: &str) -> Option<Self> {
+        if let Some(us) = marker.strip_prefix("us:") {
+            return us.parse().ok().map(Self);
+        }
+        marker
+            .strip_prefix("pos:")?
+            .parse::<i64>()
+            .ok()?
+            .checked_mul(1000)
+            .map(Self)
     }
 }
 
@@ -1236,45 +1258,42 @@ mod tests {
 mod order_position_tests {
     use super::*;
 
-    fn at(server_ms: i64) -> OrderPosition {
-        OrderPosition { server_ms }
-    }
-
-    /// The first position, and one after a clock that moved on, is the clock. Mutation: take
-    /// `last + 1` when the clock moved forward.
     #[test]
-    fn a_clock_that_moved_on_is_the_position() {
-        assert_eq!(OrderPosition::next_after(None, 1_000), at(1_000));
-        assert_eq!(OrderPosition::next_after(Some(at(1_000)), 1_005), at(1_005));
-    }
-
-    /// Two messages accepted in one millisecond, or across a clock that stepped back, still take
-    /// strictly increasing positions. Mutation: `<` for `<=` in `next_after` (the same
-    /// millisecond repeats a position); `last.server_ms` without `+ 1`.
-    #[test]
-    fn a_clock_that_stood_still_or_stepped_back_never_repeats_or_goes_back() {
-        let first = at(1_000);
-        let same_ms = OrderPosition::next_after(Some(first), 1_000);
-        assert_eq!(same_ms, at(1_001));
-        let stepped_back = OrderPosition::next_after(Some(same_ms), 900);
-        assert_eq!(stepped_back, at(1_002));
-        assert!(first < same_ms && same_ms < stepped_back);
-    }
-
-    /// A retry's answer comes from the marker, so the marker must read back as the same position;
-    /// a marker from before positions (`1`) and anything malformed read as none. Mutation: drop
-    /// the prefix (the old `1` reads as a position).
-    #[test]
-    fn a_marker_reads_back_as_the_position_it_was_written_from() {
-        let position = at(1_797_076_502_546);
-        assert_eq!(position.to_marker(), "pos:1797076502546");
+    fn old_milliseconds_and_new_fractions_sort_together() {
+        let old = OrderPosition::from_marker("pos:1797076502546").unwrap();
+        let p = OrderPosition::from_micros(1_797_076_502_546_907);
+        assert!(old < p && p < OrderPosition::from_micros(1_797_076_502_547_000));
         assert_eq!(
-            OrderPosition::from_marker(&position.to_marker()),
-            Some(position)
+            (old.server_ms(), old.message_number()),
+            (1_797_076_502_546, 0)
         );
-        for legacy in ["1", "", "pos:", "pos:x", "1797076502546", "x:1"] {
-            assert_eq!(OrderPosition::from_marker(legacy), None, "{legacy:?}");
+        assert_eq!((p.server_ms(), p.message_number()), (old.server_ms(), 907));
+        assert_eq!(OrderPosition::from_marker(&p.to_marker()), Some(p));
+        for legacy in [
+            "1",
+            "",
+            "pos:",
+            "us:x",
+            "1797076502546",
+            "pos:9223372036854775807",
+        ] {
+            assert_eq!(OrderPosition::from_marker(legacy), None);
         }
+    }
+
+    #[test]
+    fn named_mailbox_positions_are_readable_in_both_directions() {
+        #[derive(Serialize, Deserialize)]
+        struct Old {
+            server_ms: i64,
+        }
+        let bytes = rmp_serde::to_vec_named(&Old { server_ms: 123 }).unwrap();
+        assert_eq!(
+            rmp_serde::from_slice::<OrderPosition>(&bytes).unwrap(),
+            OrderPosition::from_micros(123_000)
+        );
+        let bytes = rmp_serde::to_vec_named(&OrderPosition::from_micros(123_456)).unwrap();
+        assert_eq!(rmp_serde::from_slice::<Old>(&bytes).unwrap().server_ms, 123);
     }
 
     /// The position survives the mailbox's MessagePack, and an entry written before the field
@@ -1294,9 +1313,12 @@ mod order_position_tests {
         let read: MessageEnvelope = rmp_serde::from_slice(&older).unwrap();
         assert_eq!(read.order_position, None);
 
-        envelope.order_position = Some(at(1_000));
+        envelope.order_position = Some(OrderPosition::from_micros(1_000_123));
         let bytes = rmp_serde::encode::to_vec_named(&envelope).unwrap();
         let read: MessageEnvelope = rmp_serde::from_slice(&bytes).unwrap();
-        assert_eq!(read.order_position, Some(at(1_000)));
+        assert_eq!(
+            read.order_position,
+            Some(OrderPosition::from_micros(1_000_123))
+        );
     }
 }
