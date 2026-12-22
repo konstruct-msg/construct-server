@@ -4,6 +4,8 @@
 Requires caddy, openssl, protoc and Python with grpcio and protobuf.
 The default responders echo the destination and method. Use --handlers to test
 the Rust binaries with generated clients against disposable local databases.
+Use --silent (about 70 s) to hold a MessageStream whose client says nothing: Caddy
+2.11.6 began to end such a request after a minute (vault task 390).
 """
 
 import argparse
@@ -11,6 +13,8 @@ import json
 import os
 import socket
 import subprocess
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -33,6 +37,8 @@ PROD = {
     "veil:50056": "Veil",
 }
 INTERNAL = {"SendBlindNotification", "SendVoipIncomingCall", "SendKeyRotationWake"}
+STREAM = "/shared.proto.services.v1.MessagingService/MessageStream"
+HOLD = 68  # seconds: past the one-minute default
 OPTIONS = (("grpc.enable_http_proxy", 0),)
 
 
@@ -106,7 +112,7 @@ def loopback():
 
 
 @contextmanager
-def profile(tmp, name, targets):
+def profile(tmp, name, targets, body_idle=True):
     def redirect(obj):
         if "dial" in obj:
             obj["dial"] = targets[obj["dial"]]
@@ -131,6 +137,8 @@ def profile(tmp, name, targets):
     for server in ingress.values():
         server["listen"] = [loopback()]
         server["automatic_https"] = {"disable": True}
+        if not body_idle:
+            del server["read_idle_timeout"]
     tls = {"certificates": {"load_files": [{"certificate": str(cert), "key": str(key)}]}}
     config = tmp / "caddy.json"
     config.write_text(
@@ -200,12 +208,91 @@ def check_routes(name, port, channel, routes, direct, clients):
     print(f"{name} {port}: {len(routes) - blocked} forwarded, {blocked} rejected", flush=True)
 
 
+class Silent(grpc.GenericRpcHandler):
+    """Answers MessageStream at once, and again after HOLD without a word from the client."""
+
+    def service(self, details):
+        def hold(_request, context):
+            yield b"open"
+            done = threading.Event()
+            context.add_callback(done.set)
+            if not done.wait(HOLD):
+                yield b"still open"
+
+        return grpc.stream_stream_rpc_method_handler(hold) if details.method == STREAM else None
+
+
+def held(channel):
+    """None when the silent stream outlives HOLD, else what ended it."""
+    quiet = threading.Event()
+
+    def requests():
+        yield b""
+        quiet.wait()
+
+    start = time.monotonic()
+    replies = []
+    try:
+        for reply in channel.stream_stream(STREAM)(requests(), timeout=HOLD + 15):
+            replies.append(reply)
+    except grpc.RpcError as error:
+        return f"{error.code().name} after {time.monotonic() - start:.0f} s, {len(replies)} replies"
+    finally:
+        quiet.set()
+    return None if replies == [b"open", b"still open"] else f"replies {replies}"
+
+
+def check_silent(tmp):
+    """Each ingress keeps a silent stream. The control, ops/Caddyfile without `read_body_idle`,
+    must lose it: otherwise the run has not shown that the setting does anything."""
+    server = grpc.server(ThreadPoolExecutor(8), handlers=[Silent()])
+    targets = {owner: loopback() for owner in PROD} | {
+        "gateway:3000": loopback(),
+        "messaging:8083": loopback(),
+        "messaging:50053": f"127.0.0.1:{server.add_insecure_port('127.0.0.1:0')}",
+    }
+    server.start()
+
+    def run(case):
+        name, body_idle = case
+        directory = tmp / f"{name}-{body_idle}"
+        directory.mkdir()
+        with (
+            profile(directory, name, targets, body_idle) as channels,
+            ThreadPoolExecutor(2) as pool,
+        ):
+            return dict(zip(channels, pool.map(held, channels.values())))
+
+    cases = [("Caddyfile", True), ("Caddyfile.relay", True), ("Caddyfile", False)]
+    try:
+        with ThreadPoolExecutor(3) as pool:
+            results = list(zip(cases, pool.map(run, cases)))
+    finally:
+        server.stop(0)
+    wrong = []
+    for (name, body_idle), ports in results:
+        for port, ended in ports.items():
+            label = f"{name} {port}{'' if body_idle else ' without read_body_idle'}"
+            print(f"{label}: {ended or f'silent for {HOLD} s, still open'}", flush=True)
+            if (ended is None) != body_idle:
+                wrong.append(label)
+    if wrong:
+        raise AssertionError(f"unexpected: {', '.join(wrong)}")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--handlers", action="store_true", help="start real services (see rpc_handlers.py)"
     )
+    parser.add_argument(
+        "--silent", action="store_true", help="hold a stream whose client says nothing"
+    )
     args = parser.parse_args()
+    if args.silent:
+        with TemporaryDirectory() as directory:
+            check_silent(Path(directory))
+        return
     with TemporaryDirectory() as directory, ThreadPoolExecutor(4) as pool, ExitStack() as stack:
         tmp = Path(directory)
         routes = methods(tmp)
