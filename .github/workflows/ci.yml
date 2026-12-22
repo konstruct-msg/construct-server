@@ -96,6 +96,7 @@ jobs:
       - run: python3 scripts/check-log-fields.py
       - run: python3 scripts/check-log-retention.py
       - run: python3 scripts/check-caddy-logs.py
+      - run: python3 scripts/check-caddy-streams.py
       - run: bash scripts/test-wait-for-command.sh
       - run: GIT_DIR=.git GIT_WORK_TREE="$PWD" bash scripts/test-mutate-package.sh
       - name: Test Prometheus alert rules
@@ -341,10 +342,13 @@ jobs:
           source "$RUNNER_TEMP/rpc/bin/activate"
           python -m pip install grpcio-tools==1.78.0
           # Use the same image as both compose files. Only the binary is needed.
-          docker run --rm --entrypoint cat caddy:alpine /usr/bin/caddy > "$VIRTUAL_ENV/bin/caddy"
+          docker run --rm --entrypoint cat caddy:2.11.9-alpine /usr/bin/caddy > "$VIRTUAL_ENV/bin/caddy"
           chmod +x "$VIRTUAL_ENV/bin/caddy"
+          python -B scripts/test-rpc-routes.py --silent &
+          silent=$!
           python -B scripts/test-rpc-routes.py
           python -B scripts/test-rpc-routes.py --handlers
+          wait "$silent"
 
       - name: Run tests
         run: cargo test --all-targets -- --test-threads=1

@@ -623,8 +623,8 @@ impl MessageQueue {
 
     /// Trim all offline message streams to remove entries older than `max_age_seconds`.
     ///
-    /// Delegates to `DeliveryManager::trim_streams_by_age`. Intended to be called from
-    /// a periodic background task (every hour) to enforce `MAILBOX_MAX_AGE_DAYS`.
+    /// Returns the number of removed entries on a complete sweep. An error may
+    /// still leave some streams trimmed. Called hourly to enforce `MAILBOX_MAX_AGE_DAYS`.
     pub async fn trim_streams_by_age(&mut self, max_age_seconds: u64) -> Result<u64> {
         self.delivery().trim_streams_by_age(max_age_seconds).await
     }

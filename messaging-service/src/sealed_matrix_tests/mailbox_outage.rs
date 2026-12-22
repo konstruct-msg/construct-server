@@ -315,3 +315,79 @@ async fn r4_a_send_while_the_token_check_hangs_is_queued_and_the_retry_delivers(
     assert!(after.is_ok(), "{after:?}");
     assert_eq!(copies, 1);
 }
+
+/// Redis is gone: connections are refused, not left silent. Phones 390, 2026-12-22: every command
+/// waited out the reconnect backoff of about 7.5 s, a sealed send runs several, and CANCELLED came
+/// after 36 s to an iPhone that gives up at 21 s and had already blamed the route. The answer has to
+/// come while someone is still listening for it.
+#[tokio::test]
+#[serial]
+async fn r5_a_stopped_redis_is_answered_while_the_phone_still_waits() {
+    const ANSWERED_WITHIN: std::time::Duration = std::time::Duration::from_secs(5);
+    let proxy = FaultyRedis::start(&redis_url()).await;
+    let Some(h) = build_harness_on(StealthTokenPolicy::Off, &proxy.url, &proxy.url).await else {
+        return;
+    };
+    let mut conn = try_redis().await.expect("the Redis behind the proxy");
+    for sealed in [true, false] {
+        let (recipient, sender) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+        let device = random_device();
+        let (ip, window) = fresh_address();
+        let tag = random_bytes32();
+        let sealed_envelope = build_sealed_envelope(&recipient, &tag, None, None);
+        let direct = direct_envelope(&sender, &recipient, vec![1], None);
+        let send = async || {
+            if sealed {
+                sealed_send(&h, &ip, &sealed_envelope).await
+            } else {
+                unary_send(&h, sender, &device, direct.clone())
+                    .await
+                    .map(|response| assert!(response.success))
+            }
+        };
+
+        proxy.stop();
+        let asked = std::time::Instant::now();
+        let during = send().await;
+        let answered = asked.elapsed();
+        proxy.recover();
+        // The phone's first retry is 5 s away; the connection has to be back well before it.
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        let after = send().await;
+        let copies = stream_len(&mut conn, &recipient).await;
+
+        let Some(core_proto::envelope::MessageIdType::MessageId(id)) = &direct.message_id_type
+        else {
+            panic!("the fixture names its message");
+        };
+        let dedup = construct_queue::MessageDedupKey::new(
+            &sender.to_string(),
+            &recipient.to_string(),
+            None,
+            id,
+        );
+        del(
+            &mut conn,
+            &[
+                format!("delivery:offline:{recipient}"),
+                sealed_marker(&recipient.to_string(), "", &tag),
+                dedup.as_str().into(),
+                window,
+            ],
+        )
+        .await;
+        cleanup_sender(&mut conn, &sender).await;
+
+        let refused = during.expect_err("Redis is stopped");
+        assert_eq!(refused.code(), tonic::Code::Cancelled, "sealed={sealed}");
+        assert!(
+            answered < ANSWERED_WITHIN,
+            "sealed={sealed}: answered after {answered:?}"
+        );
+        assert!(after.is_ok(), "sealed={sealed}: {after:?}");
+        assert_eq!(
+            copies, 1,
+            "sealed={sealed}: nothing was written while it was gone"
+        );
+    }
+}

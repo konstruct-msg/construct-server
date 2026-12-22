@@ -41,6 +41,12 @@
 		max_header_size 64KB
 		timeouts {
 			read_header 10s
+			# Since 2.11.6 Caddy ends a request whose body has brought nothing for a minute.
+			# On MessageStream and Signal silence from the client is normal: with that default
+			# every stream was cut each 60 s on two phones (2026-12-22, Caddy 2.11.7, vault
+			# task 390). `0` is dropped by the parser and leaves the default on, hence a
+			# long value. Checked by scripts/check-caddy-streams.py.
+			read_body_idle 24h
 		}
 	}
 }

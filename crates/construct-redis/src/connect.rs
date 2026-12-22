@@ -26,11 +26,18 @@
 //! effect, so adopting this module changes no behaviour — it only stops the behaviour from
 //! being someone else's decision. Changing them is a separate, measured decision.
 //!
-//! `MAX_RECONNECT_DELAY` is the one addition. The library caps nothing by default
-//! (`max_delay: None`), so the backoff is base 2 from 100 ms for 6 attempts — about 6.3 s
-//! of sleeping on top of the connection timeouts, and unbounded growth the moment anyone
-//! raises the retry count. A cap is what makes "how long can a reconnect hold a request"
-//! a number rather than a product of two other knobs.
+//! ## No retries inside a request
+//!
+//! When the socket is gone, every command waits for one shared reconnect, and the library
+//! retries that reconnect 6 times with a growing delay: about 7.5 s per command while Redis
+//! refuses connections. A sealed send runs several commands in a row, so on 2026-12-22 a
+//! stopped Redis was answered `CANCELLED` after 36 s, to a phone that gives up at 21 s and had
+//! already counted the silence against a healthy route (vault 390).
+//!
+//! So a reconnect is one attempt, at most `CONNECT_TIMEOUT` long, and a command that finds
+//! Redis gone says so. Bringing the connection back is the job of the [`LIVENESS_INTERVAL`]
+//! ping, which asks for a new attempt every second. Only start-up waits for Redis, because
+//! there nobody is waiting for an answer.
 
 use std::time::Duration;
 
@@ -55,15 +62,16 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(1);
 /// stream poll fallback: the window in which a command can still meet the dead socket.
 pub const LIVENESS_INTERVAL: Duration = Duration::from_secs(1);
 
-/// Ceiling on the exponential reconnect backoff between attempts.
-pub const MAX_RECONNECT_DELAY: Duration = Duration::from_secs(2);
+/// How many times start-up tries to reach Redis, [`LIVENESS_INTERVAL`] apart, before the
+/// process exits and its supervisor decides.
+const START_ATTEMPTS: u32 = 8;
 
 /// The connection settings every Redis client in this server uses.
 pub fn connection_config() -> ConnectionManagerConfig {
     ConnectionManagerConfig::new()
         .set_response_timeout(Some(RESPONSE_TIMEOUT))
         .set_connection_timeout(Some(CONNECT_TIMEOUT))
-        .set_max_delay(MAX_RECONNECT_DELAY)
+        .set_number_of_retries(0)
 }
 
 /// Connect to `url` with those settings.
@@ -82,7 +90,17 @@ pub async fn connect(url: &str) -> redis::RedisResult<ConnectionManager> {
 /// Every manager made here is kept alive by [`LIVENESS_INTERVAL`] pings for the life of the
 /// process: production makes them once at start-up.
 pub async fn manager_for(client: redis::Client) -> redis::RedisResult<ConnectionManager> {
-    let manager = ConnectionManager::new_with_config(client, connection_config()).await?;
+    let mut attempt = 1;
+    let manager = loop {
+        match ConnectionManager::new_with_config(client.clone(), connection_config()).await {
+            Ok(manager) => break manager,
+            Err(error) if attempt == START_ATTEMPTS => return Err(error),
+            Err(_) => {
+                attempt += 1;
+                tokio::time::sleep(LIVENESS_INTERVAL).await;
+            }
+        }
+    };
     tokio::spawn(keep_alive(manager.clone()));
     Ok(manager)
 }
@@ -132,7 +150,6 @@ mod tests {
         assert!(RESPONSE_TIMEOUT >= Duration::from_millis(100));
         assert!(RESPONSE_TIMEOUT <= Duration::from_secs(2));
         assert!(CONNECT_TIMEOUT >= RESPONSE_TIMEOUT);
-        assert!(MAX_RECONNECT_DELAY <= Duration::from_secs(5));
     }
 
     // ── With Redis ───────────────────────────────────────────────────────────────
@@ -147,7 +164,15 @@ mod tests {
         String,
         std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
     ) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        relay_on(tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap())
+    }
+
+    fn relay_on(
+        listener: tokio::net::TcpListener,
+    ) -> (
+        String,
+        std::sync::Arc<std::sync::Mutex<Vec<tokio::task::JoinHandle<()>>>>,
+    ) {
         let port = listener.local_addr().unwrap().port();
         let upstream = redis_url()
             .trim_start_matches("redis://")
@@ -194,5 +219,24 @@ mod tests {
             .expect("the first command after an idle disconnect succeeds");
         assert_eq!(value.as_deref(), Some("before"));
         let _: () = conn.del(&key).await.unwrap();
+    }
+
+    /// A reconnect inside a request does not wait for Redis, so start-up has to do it: a box that
+    /// boots brings services up beside Redis, not after it.
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn a_service_that_starts_before_redis_waits_for_it() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let redis_starts = async {
+            tokio::time::sleep(Duration::from_millis(2500)).await;
+            relay_on(tokio::net::TcpListener::bind(address).await.unwrap())
+        };
+        let url = format!("redis://{address}");
+        let (connected, _relay) = tokio::join!(connect(&url), redis_starts);
+        let mut conn = connected.expect("start-up outlives a late Redis");
+        let pong: String = redis::cmd("PING").query_async(&mut conn).await.unwrap();
+        assert_eq!(pong, "PONG");
     }
 }

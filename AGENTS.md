@@ -5,6 +5,9 @@ group, media, signaling. The server relays and stores ciphertext; it decides not
 sessions and must learn as little as possible. If a rule here and your plan disagree, the rule
 wins until a `decisions/` note says otherwise.
 
+Start at `~/Code/construct-docs/NOW.md`: what is in progress, what is next, what waits for the owner.
+Update your lines there when you finish.
+
 | Area | Read first |
 |---|---|
 | Why these rules exist; checklist before any new protocol feature | `~/Code/construct-docs/decisions/rules-from-the-first-year.md` |
@@ -68,6 +71,7 @@ Send: `XADD delivery:offline:{user}` (legacy, gated by `MSG_MAILBOX_USER_WRITE`)
 - A user-stream entry whose `recipient_device` names another device is skipped at the merge and counted in `construct_msg_mailbox_sibling_entries_skipped_total`. The opaque mailbox cursor carries independent device/user prefixes, including examined sibling skips; never take a maximum across sources. Every MessageStream frame carries only its own completed prefix, not the final page cursor (`decisions/mailbox-cursor-names-each-source.md`). Legacy numeric cursors remain readable; rollback must retain the full source-cursor fix (decoder, prefix tracking and per-frame encoder), not merely accept the new token.
 - Cutover gate for `MSG_MAILBOX_USER_WRITE` (default `1`): `construct_msg_mailbox_user_only_entries_total` flat zero for 7 days (not `mailbox_read_total{mode=…}`). Rollback = set it back to `1`. With the flag off, reaching no stream is a hard error, never a silent `Ok`.
 - A write Redis did not confirm (`construct_queue::MailboxUnavailable`) is answered `CANCELLED`, not `UNAVAILABLE`: both queue the message on the phone, but `UNAVAILABLE` also counts against a healthy route (`dispatch_status`, vault todo 390). It may have landed, so a retry may write a second copy; the recipient's core drops it.
+- A command that finds Redis gone fails at once: a reconnect is one attempt, and the 1 s `keep_alive` ping brings the connection back (`construct_redis::connect`). Retries inside a request add up over a send's commands past the 21 s an iPhone waits, and `CANCELLED` reaches nobody.
 - Serialization: `rmp_serde::encode::to_vec_named` / `rmp_serde::from_slice`. No Kafka as the offline queue without a new ADR.
 - Keys: `msg:dedup:v2:{scope_hash}` is set after the mailbox XADD and lives as long as the mailbox keeps the copy (`MESSAGE_DEDUP_TTL_SECS` from `MAILBOX_MAX_AGE_DAYS`; never a separate number). `MessageDedupKey` scopes sender account + recipient account + recipient device (or none) + message id; unary fast-path, dispatch and mailbox merge share it. Never dual-read old global keys: another sender can plant them. Nothing routes by server instance. Other namespaces (`rate:*`, `pow:*`, `spent:*`, `pp:unit:*`, `sealed:*`, `invalidated_token:*`) are in the code that owns them.
 - `MessageStream` drains pages while `has_more`, including empty sibling-only pages; rechecks revocation between pages and respects channel closure/backpressure. Reads never delete mailbox entries.
@@ -91,7 +95,7 @@ Send: `XADD delivery:offline:{user}` (legacy, gated by `MSG_MAILBOX_USER_WRITE`)
   The claim takes the account in one transaction (`recovery::take_account`): cooldown first,
   Redis before the commit, markers last. Nothing is refused after the old devices are gone.
 - messaging gRPC uses `extract_authed_user_id()`: Bearer required, verify + blocklist, fail-closed on Redis error: the caller is not let in and gets `CANCELLED`, never `UNAUTHENTICATED`, which is for a token known to be worth nothing (`AuthRefusal`). `MessageStream` is refused the same way: opened without an identity it heartbeats and delivers nothing. `x-user-id` / `x-device-id` must match claims; headers alone are never trusted. Caddy injects no `x-user-id`; gateway `:9443` has no token auth. Each service validates with `construct-auth::AuthManager`.
-- `ops/Caddyfile`: `flush_interval -1` only for streaming RPCs (`MessageStream`, `SignalingService`); on unary RPCs it emits DATA+END_STREAM and grpc-swift reports "EOS alongside a data frame" instead of `privacy_pass:…`. Caddyfile is a single-file bind mount: `up -d --force-recreate caddy` after edits.
+- `ops/Caddyfile`: `flush_interval -1` only for streaming RPCs (`MessageStream`, `SignalingService`); on unary RPCs it emits DATA+END_STREAM and grpc-swift reports "EOS alongside a data frame" instead of `privacy_pass:…`. `read_body_idle 24h` in every Caddyfile and a pinned Caddy image: since 2.11.6 Caddy cuts a stream whose client is silent for a minute (`scripts/check-caddy-streams.py`). Caddyfile is a single-file bind mount: `up -d --force-recreate caddy` after edits.
 
 ### Sealed sender and Privacy Pass
 
@@ -168,4 +172,4 @@ scripts/check-architecture.sh   # deslop-please 0.1.6 + rust-analyzer; new findi
 
 - **Never commit or push to `main`.** Topic branch (`feat|fix|chore|docs/<topic>`) from up-to-date `main`, `git push -u origin HEAD`, `gh pr create`. No exceptions for docs-only work (`.grok/rules/no-direct-main.md`). The owner merges.
 - Check `git branch --show-current` and `git status` before every commit; other sessions share the tree. Never `checkout -- .`, `restore .`, `reset --hard` or `stash`; name files. Never rewrite pushed history.
-- Docs: vault `AGENTS.md` is authoritative. A decision that constrains future work goes into `decisions/`; one line into `log.md`.
+- Docs: vault `AGENTS.md` is authoritative. A decision that constrains future work goes into `decisions/`; progress, reasons and measurements go into the task note, `todo/NNN`.
