@@ -653,11 +653,11 @@ impl MessagingService for MessagingGrpcService {
 
         let t_dispatch = std::time::Instant::now();
         let rate_ms = t_dispatch.duration_since(t_rate).as_millis();
-        let msg_envelope = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let msg_envelope = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: sender_id.to_string(),
-            recipient_id: recipient.user_id.clone(),
+            recipient_id: recipient.user_id,
             message_id: message_id.clone(),
-            encrypted_payload: envelope.encrypted_payload.to_vec(),
+            encrypted_payload: envelope.encrypted_payload,
             content_type: envelope.content_type,
             // Carried across the boundary rather than dropped: until now the only
             // reader of this field was the Sentinel check above, so a sender that
