@@ -10,7 +10,7 @@ use anyhow::{Result, ensure};
 use construct_config::LogRedactor;
 use construct_config::{Config, QueueConfig, SecretNeeds};
 use construct_message::MessageEnvelope;
-use construct_queue::{MailboxCursor, MessageDedupKey, MessageQueue};
+use construct_queue::{MailboxCursor, MessageQueue};
 
 use construct_measure::{AllocationDelta, AllocationSample, CountingAllocator};
 
@@ -132,12 +132,6 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
                         vec![255; 1024],
                         String::new(),
                     );
-                    let key = MessageDedupKey::new(
-                        "profile-sender",
-                        &recipient,
-                        None,
-                        &message.message_id,
-                    );
                     let writes = queue
                         .write_message_to_device_streams(&recipient, &devices, &message)
                         .await?;
@@ -145,10 +139,6 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
                         writes.user_stream == Some(true) && writes.device_streams == devices.len(),
                         "fan-out was incomplete"
                     );
-                    let position = construct_message::OrderPosition {
-                        server_ms: n as i64,
-                    };
-                    queue.mark_message_dispatched(&key, position).await?;
                 }
                 Ok::<_, anyhow::Error>(())
             });
@@ -202,20 +192,6 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
                 .query_async(&mut conn)
                 .await?;
             ensure!(left == 0, "deleted mailbox keys still exist");
-            for n in 0..SENDS {
-                let key = MessageDedupKey::new(
-                    "profile-sender",
-                    recipient,
-                    None,
-                    &format!("message-{n}"),
-                );
-                reader.delete(key.as_str()).await?;
-                let exists: bool = redis::cmd("EXISTS")
-                    .arg(key.as_str())
-                    .query_async(&mut conn)
-                    .await?;
-                ensure!(!exists, "dedup cleanup failed");
-            }
             let remaining = reader
                 .read_mailbox_messages(recipient, Some(&devices[0]), None, None, 1)
                 .await?;

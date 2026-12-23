@@ -484,50 +484,6 @@ impl MessagingService for MessagingGrpcService {
 
         use construct_server_shared::message::types::{MessageEnvelope, ProtoEnvelopeContext};
         let recipient_device = core::named_recipient_device(envelope.recipient_device.as_ref());
-        let dedup_key = construct_queue::MessageDedupKey::new(
-            &sender_id.to_string(),
-            &recipient.user_id,
-            recipient_device.as_deref(),
-            &message_id,
-        );
-
-        // ── Early idempotency fast-path ─────────────────────────────────────────
-        // Check if this message_id was already dispatched BEFORE touching rate
-        // counters.  Client retries after a disconnect share the same message_id,
-        // so without this check every retry inflates the hourly rate counter.
-        {
-            let mut conn = self.context.redis_conn.clone();
-            match construct_queue::dispatched_position(&mut conn, &dedup_key).await {
-                Ok(dispatched) => {
-                    // First time: proceed to the rate check. A retry is answered with the
-                    // position the first send was given, so the sender keeps its place.
-                    if let Some(position) = core::position_for_retry(dispatched) {
-                        tracing::debug!(
-                            message_id = %message_id,
-                            "send_message: duplicate retry — returning cached success"
-                        );
-                        construct_metrics::MSG_DEDUP_HIT_TOTAL
-                            .with_label_values(&["unary"])
-                            .inc();
-                        return Ok(Response::new(proto::SendMessageResponse {
-                            message_id,
-                            message_number: 0,
-                            server_timestamp: position.server_ms,
-                            success: true,
-                            error: None,
-                            attempt_id: attempt_id.clone(),
-                            intake_verdict: proto::IntakeVerdict::Unspecified as i32,
-                            recipient_active_devices: Vec::new(),
-                        }));
-                    }
-                }
-                Err(_) => {
-                    // Fail-open: Redis unavailable — proceed (may double-count rate).
-                    construct_metrics::record_abuse_fail_open("send_dedup");
-                }
-            }
-        }
-
         // Block check: if recipient has blocked sender → return BLOCKED (not an error status).
         let recipient_id_uuid = uuid::Uuid::parse_str(&recipient.user_id)
             .map_err(|_| Status::invalid_argument("invalid recipient.user_id"))?;

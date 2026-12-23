@@ -102,7 +102,7 @@ limits, PoW tiers, retention or cutover policy still require measured evidence.
 | Privacy identifiers | `USERNAME_HMAC_SECRET`, `CONTACT_HMAC_SECRET`, `REQUEST_ENVELOPE_KEY`, `LOG_HASH_SALT`; `construct-config/src/security.rs`, `logging.rs`, `secret_needs.rs`. Requirements stay unchanged for all six remaining role bits. |
 | DB pools | `DB_MAX_CONNECTIONS`, `DB_MIN_CONNECTIONS`, `DB_ACQUIRE_TIMEOUT_SECS`, `DB_IDLE_TIMEOUT_SECS`; `crates/construct-config/src/database.rs` and service entry points. |
 | Redis timeouts | Pinned code constants in `crates/construct-redis/src/connect.rs`: response 500 ms, connect 1 s, reconnect cap 2 s. These are not env settings. |
-| Presence/mailbox | **`REDIS_KEY_PREFIX_USER`**, **`DELIVERY_QUEUE_PREFIX`**, `DEDUP_SAFETY_MARGIN_HOURS`; config loaders and `construct-queue`. Active namespaces are unchanged. Mailbox age retention remains the code constant, not a newly introduced env knob. |
+| Presence/mailbox | **`REDIS_KEY_PREFIX_USER`**, **`DELIVERY_QUEUE_PREFIX`**; config loaders and `construct-queue`. Active namespaces are unchanged. Mailbox age retention remains the code constant, not a newly introduced env knob. |
 | gRPC | `GRPC_KEEPALIVE_INTERVAL_SECS`, `GRPC_KEEPALIVE_TIMEOUT_SECS`, plus service-specific bind variables `IDENTITY_GRPC_BIND_ADDRESS`, `MESSAGING_GRPC_BIND_ADDRESS`, `MEDIA_GRPC_BIND_ADDRESS`, `KEY_SERVICE_GRPC_ADDR`, `KEY_SERVICE_HTTP_ADDR`, `VEIL_GRPC_BIND_ADDRESS`; `construct-utils::net` and service entry points. |
 | Message trust/send limits | `MSG_TRUST_NEW_MAX_AGE_HOURS`, `MSG_TRUST_WARMING_MAX_AGE_HOURS`, `MSG_HOURLY_LIMIT_NEW`, `MSG_HOURLY_LIMIT_WARMING`, `MSG_HOURLY_LIMIT_TRUSTED`, `MSG_FANOUT_LIMIT_NEW`, `MSG_FANOUT_LIMIT_WARMING`; `construct-config/src/messaging.rs` and `messaging-service/src/trust.rs`. |
 | Message streams | `MSG_QUEUE_MAXLEN_STANDARD`, `MSG_STREAM_HEARTBEAT_INTERVAL_SECS`, `MSG_STREAM_XREAD_SLOW_MS`; `construct-config/src/messaging.rs`, queue and stream code. |
@@ -201,9 +201,7 @@ Client → MessagingService::SendMessage
   └─► messaging-service/src/grpc.rs
       async fn send_message(...)
         ├─ extract message_id from envelope.message_id (echo back to client)
-        ├─ idempotency check: EXISTS msg:dedup:v2:{scope_hash} (set with SET EX 7d only
-        │    after the mailbox XADD — check-then-set, not SETNX)
-        │    scope = sender account + recipient account + recipient device (or none) + message_id
+        │    no check for a repeat: a second send is a second entry, the recipient drops it by id
         └─► messaging-service/src/core.rs
             pub async fn dispatch_envelope(...)   (local only — federation is the sealed path, §7)
               └─ write directly to Redis Stream (XADD delivery:offline:{user}[:{device}] + PUBLISH wakeup)
@@ -269,7 +267,7 @@ Client sends SealedSenderEnvelope
         │      (labels: missing_token/invalid_token/double_spent/decrypt_failed/
         │       redis_error/not_configured; client retries once, never de-anonymizes)
         └─ local delivery → mailbox; the id is derived from delivery_tag, so a repeated copy
-             is refused by the dispatch marker (msg:dedup:v2, written after the mailbox entry)
+             is stored under the same id and the recipient's core drops it
 ```
 
 Token issuance lives in **identity-service** (`IssueTokens`, authed): hourly cap
@@ -595,7 +593,7 @@ enum spellings, remain unchanged.
 | `construct-federation` | Remove uncalled old identified-send client and write-only trust timestamps. Keep inbound identified/sealed routes, outbound sealed send, signing, SSRF and TLS. A narrow `expect(dead_code)` preserves required remote `messageId` deserialization instead of weakening the response contract. |
 | `construct-config` | Remove unused `error-types` feature and redundant suppressions. Other dormant env/config candidates remain task 242. |
 | `construct-metrics` | Remove a redundant suppression on the actively observed delivery histogram. Keep registry and live series. |
-| `construct-queue` | Reviewed after 240; active implementation unchanged. Mailbox, retention, scoped dedup, token operations and fresh Privacy Pass retry rule remain. |
+| `construct-queue` | Reviewed after 240; active implementation unchanged. Mailbox, retention, token operations and fresh Privacy Pass retry rule remain. |
 | `construct-server-shared` | Remove dead re-exports, unused combined identity extractor, unused health wrapper/build timestamp constant and empty `integration-tests` feature. Keep proto/adapters, metrics registration and build SHA reporting. |
 | `identity-service` | Remove unused `RecoveryResult` and pool-provider implementation. Keep all identity/recovery/certificate/token/invite consumers. |
 | `messaging-service` | Remove blanket context suppression and unused pool-provider implementation. Keep all context fields, actual dispatch/stream/receipt/sealed/APNs/Sentinel paths. |
@@ -748,12 +746,10 @@ docker logs construct-caddy --tail 50
 **Messaging:**
 - SendMessage, MessageStream, GetPendingMessages RPCs
 - message_id echo-back (client ID preserved end-to-end)
-- Idempotency via Redis `msg:dedup:v2:{scope_hash}` (`MESSAGE_DEDUP_TTL_SECS` = the 7-day mailbox
-  retention, set after the mailbox write: a retry of an accepted send is a no-op while the copy waits).
-  The length-prefixed hash includes sender account, recipient account, recipient device (or
-  none), and message id. Unary fast-path, dispatch, and mailbox merge use the same scope.
-  Old global keys are not read: they can suppress another sender. A retry spanning the
-  rollout may be delivered again once; mailbox retention is unchanged.
+- Repeats are the recipient's to recognise: a send repeated after a lost answer is stored again
+  under the same id, and the recipient's core, which remembers ids longer than the mailbox holds a
+  message, drops it. The server keeps no per-send key. Within one page the mailbox merge returns the
+  first copy only.
 - Offline delivery (Redis stream `delivery:offline:{user_id}[:{device_id}]`; `since_cursor` = read offset only — **no client XTRIM**; retention via `MAXLEN ~` + age sweep 7d)
 - Dual-read mailbox (device + user merge when token has `device_id`; cutover flag `MSG_MAILBOX_USER_WRITE`)
 - Delivery receipts routed back to sender
@@ -790,11 +786,10 @@ cannot fan out to other users. Empty `token_spend_id` keeps legacy per-envelope 
 - `MSG_STEALTH_TOKEN_POLICY` off/warn/enforce; typed enforce rejection
   `FAILED_PRECONDITION privacy_pass:{label}`
 - A sealed copy's id is derived from its `delivery_tag` (`construct_message::sealed_copy_id`);
-  a repeat is answered with the same id and writes nothing (Redis `msg:dedup:v2`, 7 days)
+  a repeat is stored and answered under the same id
 - Empty delivery tags remain compatible and are counted by
-  `construct_msg_sealed_delivery_tag_missing_total`; a repeat of such a copy is not recognised.
-  Token redemption precedes the check for a repeat: retries use a fresh token, even after a
-  failed mailbox write; no nonce is refunded (234, `sealed_matrix_tests::t2`).
+  `construct_msg_sealed_delivery_tag_missing_total`; the recipient cannot recognise a
+  repeat of such a copy. Retries use a fresh token, even after a failed mailbox write; no nonce is refunded (234, `sealed_matrix_tests::t2`).
 
 **Push:**
 - APNs prod + sandbox clients, routed per-token by `push_environment`

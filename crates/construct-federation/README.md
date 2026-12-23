@@ -31,8 +31,8 @@ unsigned 64-bit big-endian byte length. Both claiming and releasing use this key
 This prevents an origin port from aliasing a prefix of a message identifier.
 Legacy `fed:msg:*` keys expire naturally and are never consulted: accepting an
 ambiguous key can acknowledge a message that was never delivered. On upgrade a
-previously claimed request can reach dispatch again; local mailbox dedup and
-sealed delivery tags still apply. This is not an exactly-once delivery guarantee.
+previously claimed request can reach dispatch again; the copy keeps
+the id its delivery tag gives, so the recipient drops it. This is not an exactly-once delivery guarantee.
 
 A duplicate returns `duplicate`; a claim-store error returns HTTP 503. Failed
 dispatch releases the claim so the origin can retry. Signed timestamps within
