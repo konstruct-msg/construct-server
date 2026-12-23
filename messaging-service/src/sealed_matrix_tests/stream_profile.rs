@@ -24,7 +24,7 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::mpsc;
 use tokio_stream::wrappers::{ReceiverStream, TcpListenerStream};
 use tonic::{
     Request, Streaming,
@@ -822,7 +822,7 @@ async fn run_profile(capacity: Option<usize>) -> Result<()> {
     let ctx = Arc::new(MessagingServiceContext {
         routes: Default::default(),
         db_pool: Arc::new(db),
-        queue: Arc::new(Mutex::new(queue)),
+        queue,
         auth_manager: Arc::new(AuthManager::new(&config)?),
         notification_context: None,
         sentinel: None,

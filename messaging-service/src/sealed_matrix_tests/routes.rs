@@ -41,7 +41,7 @@ async fn warm_key_and_device_delivery_survive_a_closed_pool_but_not_invalidation
 
     let app = AppContext {
         db_pool: h.ctx.db_pool.clone(),
-        queue: h.ctx.queue.clone(),
+        queue: Arc::new(tokio::sync::Mutex::new(h.ctx.queue.clone())),
         auth_manager: h.ctx.auth_manager.clone(),
         config: h.ctx.config.clone(),
     };

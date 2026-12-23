@@ -11,7 +11,6 @@ use construct_queue::MessageQueue;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc, time::Instant};
-use tokio::sync::Mutex;
 use x25519_dalek::StaticSecret;
 
 pub(super) mod allocations {
@@ -69,7 +68,7 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
     let ctx = Arc::new(MessagingServiceContext {
         routes: Default::default(),
         db_pool: Arc::new(db.pool.clone()),
-        queue: Arc::new(Mutex::new(queue.clone())),
+        queue: queue.clone(),
         auth_manager: Arc::new(AuthManager::new(&cfg)?),
         notification_context: None,
         sentinel: None,

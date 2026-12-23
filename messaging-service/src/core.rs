@@ -356,7 +356,6 @@ pub async fn dispatch_envelope(
     let position = stamp_order_position();
     envelope.order_position = Some(position);
 
-    // Block check is Postgres — do not hold the Redis queue Mutex across it.
     if is_user_message
         && let (Ok(sender_uuid), Ok(recipient_uuid)) =
             (Uuid::parse_str(sender_id), Uuid::parse_str(recipient_id))
@@ -394,8 +393,10 @@ pub async fn dispatch_envelope(
             "Envelope named a device that is not active for its recipient — delivering to all              devices rather than dropping it",
         );
     }
-    let t_lock = std::time::Instant::now();
-    let mut queue = app_context.queue.lock().await;
+    // Each dispatch owns a handle to the multiplexed connection. Keep the write and its
+    // marker sequential for this envelope without making other recipients wait for either.
+    let t_redis = std::time::Instant::now();
+    let mut queue = app_context.queue.clone();
     let write_user = queue.mailbox_user_write_enabled();
     // One round trip for every mailbox of this recipient, plus the presence read that used to be
     // a command of its own (see `write_message_to_mailboxes`).
@@ -428,9 +429,8 @@ pub async fn dispatch_envelope(
     // subscription an active MessageStream holds on this (or another) instance. A failed read is
     // offline: fail-open, the wake push is still sent.
     let wake = wake_push(&active_devices, &device_ids, &writes.live);
-    drop(queue);
     tracing::debug!(
-        redis_ms = t_lock.elapsed().as_millis(),
+        redis_ms = t_redis.elapsed().as_millis(),
         "dispatch redis batch done"
     );
 
