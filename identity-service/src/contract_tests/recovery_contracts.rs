@@ -187,13 +187,13 @@ async fn a_refused_recovery_leaves_the_account_as_it_was() {
 #[ignore = "requires Redis and migrated PostgreSQL"]
 async fn a_recovery_the_store_interrupts_can_be_tried_again() {
     for (failing, has_session) in [
+        ("route:version:", true),
         ("revoked_device:", true),
         ("user_tokens:", true),
         ("refresh_token:", true),
         // Not knowing which sessions there are is not having ended them.
         ("SMEMBERS", true),
-        // With no session to end, the marker is the only write (the first row); the new device
-        // gets no refresh token to store since 2026-12-01.
+        // Even without a session to end, writing the revocation marker can fail.
         ("revoked_device:", false),
     ] {
         let mut config = test_config::config();
@@ -235,7 +235,11 @@ async fn a_recovery_the_store_interrupts_can_be_tried_again() {
         let after = account(&f, user, &device, &jti).await;
         f.cleanup().await;
 
-        assert_eq!(refused, Code::Internal, "{failing} {has_session}");
+        let expected = match failing {
+            "route:version:" => Code::Unavailable,
+            _ => Code::Internal,
+        };
+        assert_eq!(refused, expected, "{failing} {has_session}");
         assert_eq!(between.active, before.active, "{failing} {has_session}");
         assert_eq!(between.primary, before.primary, "{failing} {has_session}");
         assert!(!between.recovered, "{failing} {has_session}");
@@ -302,4 +306,63 @@ async fn one_of_several_recoveries_at_once_gets_the_account() {
     assert_eq!(won.len(), 1);
     assert_eq!(active, won);
     assert!(!marked, "the new device is out of messaging");
+}
+
+/// The stolen-phone case: after recovery the old device is out everywhere, the new one is in.
+#[tokio::test]
+#[ignore = "requires Redis and migrated PostgreSQL"]
+async fn recovery_takes_every_old_device_out_of_messaging_and_the_rest() {
+    let mut f = Fixture::new().await;
+    let user = f.user().await;
+    let (old, _, _) = f.device(user).await;
+    f.keys.push(format!("revoked_device:{old}"));
+    let old_token = f
+        .service
+        .context
+        .auth_manager
+        .create_token_for_device(&user, Some(&old))
+        .unwrap()
+        .0;
+
+    let route = seed_route(&f, user).await;
+    let recovered = recover(&f, user).await.expect("recovery succeeds");
+    assert_invalidated(route).await;
+    assert_eq!(recovered.devices_revoked, 1);
+    assert_eq!(
+        recovered.tokens.as_ref().map(|t| t.refresh_token.as_str()),
+        Some(""),
+        "the recovered device renews its access with its key"
+    );
+
+    let marked = f
+        .service
+        .context
+        .queue
+        .lock()
+        .await
+        .is_device_revoked(&old)
+        .await
+        .unwrap();
+    assert!(
+        marked,
+        "messaging reads this marker: without it the old device's token still reads the mailbox"
+    );
+
+    let users = guard(&f).layer(UserServiceServer::new(f.service.clone()));
+    let export = proto::ExportUserDataRequest::default();
+    let path = format!("{USER}/ExportUserData");
+    assert_eq!(
+        grpc_support::call(users.clone(), &path, Some(&old_token), &export)
+            .await
+            .0,
+        Code::Unauthenticated
+    );
+    let new_token = recovered.tokens.expect("tokens").access_token;
+    assert_eq!(
+        grpc_support::call(users, &path, Some(&new_token), &export)
+            .await
+            .0,
+        Code::Ok
+    );
+    f.cleanup().await;
 }

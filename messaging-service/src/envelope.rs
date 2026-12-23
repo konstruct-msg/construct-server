@@ -296,7 +296,11 @@ pub(crate) async fn dispatch_sealed_sender(
         let Some(route_id) = parsed.route_id() else {
             anyhow::bail!("Sealed recipient address did not produce a route_id");
         };
-        match context.routes.account(context, route_id.as_str()).await? {
+        match context
+            .routes
+            .account(&context.db_pool, route_id.as_str())
+            .await?
+        {
             Some(recipient_id) => {
                 construct_metrics::MSG_SEALED_KEY_ADDRESS_TOTAL
                     .with_label_values(&["resolved"])

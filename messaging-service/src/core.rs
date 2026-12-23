@@ -45,7 +45,11 @@ pub(crate) async fn fetch_recipient_device_ids_for_user(
     let Ok(uid) = Uuid::parse_str(recipient_id) else {
         return vec![];
     };
-    match ctx.routes.devices(ctx, uid).await {
+    match ctx
+        .routes
+        .devices(&ctx.db_pool, &ctx.config.redis_url, uid)
+        .await
+    {
         Ok(devices) => devices,
         Err(e) => {
             tracing::warn!(

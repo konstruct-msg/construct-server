@@ -1,7 +1,7 @@
 //! Only positive directory answers live here. Redis holds an opaque version, never
 //! the mapping between a key address, an account and its devices. A lost version
 //! costs a database read. No negative answers or authorization decisions are cached.
-use crate::context::MessagingServiceContext as Context;
+use construct_db::DbPool;
 use hashlink::LruCache;
 use std::sync::{Arc, Mutex};
 use uuid::Uuid;
@@ -62,12 +62,18 @@ impl Routes {
         }
     }
 
-    async fn remember(&self, ctx: &Context, user: Uuid, alias: Option<String>, devices: &[String]) {
+    async fn remember(
+        &self,
+        redis_url: &str,
+        user: Uuid,
+        alias: Option<String>,
+        devices: &[String],
+    ) {
         let directory = self.directory();
         let Some(socket) = directory
             .socket
             .get_or_init(|| async {
-                construct_redis::connect::single_connection(&ctx.config.redis_url)
+                construct_redis::connect::single_connection(redis_url)
                     .await
                     .ok()
             })
@@ -106,14 +112,19 @@ impl Routes {
         }
     }
 
-    pub(crate) async fn account(&self, ctx: &Context, route: &str) -> anyhow::Result<Option<Uuid>> {
+    pub(crate) async fn account(&self, db: &DbPool, route: &str) -> anyhow::Result<Option<Uuid>> {
         if let Some(hit) = self.lookup(route).await {
             return Ok(Some(hit.user));
         }
-        construct_db::get_user_id_by_route_id(&ctx.db_pool, route).await
+        construct_db::get_user_id_by_route_id(db, route).await
     }
 
-    pub(crate) async fn devices(&self, ctx: &Context, user: Uuid) -> anyhow::Result<Vec<String>> {
+    pub(crate) async fn devices(
+        &self,
+        db: &DbPool,
+        redis_url: &str,
+        user: Uuid,
+    ) -> anyhow::Result<Vec<String>> {
         let id = user.to_string();
         if let Some(hit) = self.lookup(&id).await {
             return Ok(hit.devices.clone());
@@ -121,13 +132,13 @@ impl Routes {
         // Never let an old snapshot refill a new version. Writers hold the
         // conflicting user lock across DEL and commit. A fill delayed after
         // releasing the lock can publish only the version it read under lock.
-        let mut tx = ctx.db_pool.begin().await?;
+        let mut tx = db.begin().await?;
         let route = construct_db::lock_delivery_route(&mut tx, &user).await?;
         let devices = construct_db::get_active_device_ids(&mut *tx, &user).await?;
         if let Some(alias) = route
             && !devices.is_empty()
         {
-            self.remember(ctx, user, alias, &devices).await;
+            self.remember(redis_url, user, alias, &devices).await;
         }
         tx.commit().await?;
         Ok(devices)

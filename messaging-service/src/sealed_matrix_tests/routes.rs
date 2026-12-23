@@ -59,7 +59,9 @@ async fn warm_key_and_device_delivery_survive_a_closed_pool_but_not_invalidation
     // Invalidation must already be visible. A new snapshot cannot pass
     // through the writer lock and refill the old version before commit.
     assert!(dispatch_sealed_sender(&warm, &send()).await.is_err());
-    let reader = another.routes.devices(&another, id);
+    let reader = another
+        .routes
+        .devices(&another.db_pool, &another.config.redis_url, id);
     tokio::pin!(reader);
     assert!(
         tokio::time::timeout(std::time::Duration::from_millis(100), &mut reader)

@@ -799,10 +799,12 @@ async fn approval_refuses_header_spoof_without_consuming_join_and_accepts_once()
             .unwrap()
             .is_some()
     );
+    let route = seed_route(&f, user).await;
     f.service
         .approve_join_request(f.request(user, Some(&device), body.clone()))
         .await
         .unwrap();
+    assert_invalidated(route).await;
     assert_eq!(
         f.service
             .approve_join_request(f.request(user, Some(&device), body))
@@ -1733,65 +1735,6 @@ async fn revoking_an_inactive_device_again_restores_a_lost_marker() {
         .await
         .unwrap();
     assert!(marked);
-    f.cleanup().await;
-}
-
-/// The stolen-phone case: after recovery the old device is out everywhere, the new one is in.
-#[tokio::test]
-#[ignore = "requires Redis and migrated PostgreSQL"]
-async fn recovery_takes_every_old_device_out_of_messaging_and_the_rest() {
-    let mut f = Fixture::new().await;
-    let user = f.user().await;
-    let (old, _, _) = f.device(user).await;
-    f.keys.push(format!("revoked_device:{old}"));
-    let old_token = f
-        .service
-        .context
-        .auth_manager
-        .create_token_for_device(&user, Some(&old))
-        .unwrap()
-        .0;
-
-    let route = seed_route(&f, user).await;
-    let recovered = recover(&f, user).await.expect("recovery succeeds");
-    assert_invalidated(route).await;
-    assert_eq!(recovered.devices_revoked, 1);
-    assert_eq!(
-        recovered.tokens.as_ref().map(|t| t.refresh_token.as_str()),
-        Some(""),
-        "the recovered device renews its access with its key"
-    );
-
-    let marked = f
-        .service
-        .context
-        .queue
-        .lock()
-        .await
-        .is_device_revoked(&old)
-        .await
-        .unwrap();
-    assert!(
-        marked,
-        "messaging reads this marker: without it the old device's token still reads the mailbox"
-    );
-
-    let users = guard(&f).layer(UserServiceServer::new(f.service.clone()));
-    let export = proto::ExportUserDataRequest::default();
-    let path = format!("{USER}/ExportUserData");
-    assert_eq!(
-        grpc_support::call(users.clone(), &path, Some(&old_token), &export)
-            .await
-            .0,
-        Code::Unauthenticated
-    );
-    let new_token = recovered.tokens.expect("tokens").access_token;
-    assert_eq!(
-        grpc_support::call(users, &path, Some(&new_token), &export)
-            .await
-            .0,
-        Code::Ok
-    );
     f.cleanup().await;
 }
 

@@ -317,19 +317,7 @@ pub async fn deactivate_device_unless_primary(
         return Ok(DeviceDeactivation::RefusedPrimary);
     }
 
-    let mut tx = membership_change(app_context, user_id)
-        .await
-        .map_err(|_| AppError::internal("Cannot invalidate delivery route"))?;
-    let deactivated = construct_db::deactivate_device(&mut tx, user_id, device_id)
-        .await
-        .map_err(|e| {
-            tracing::error!(error = %e, op, "device deactivate: failed");
-            AppError::internal("Cannot complete request (device deactivation failed)")
-        })?;
-
-    tx.commit()
-        .await
-        .map_err(|_| AppError::internal("Cannot commit device deactivation"))?;
+    let deactivated = remove_from_directory(app_context, user_id, device_id, op).await?;
 
     // Before the early return: when the marker failed on the first attempt the row is already
     // inactive, and a retry that skipped it would leave messaging accepting the device.
@@ -356,6 +344,29 @@ pub async fn deactivate_device_unless_primary(
 
     tracing::info!(device_hash = %construct_config::log_id(device_id), op, "device unregistered");
     Ok(DeviceDeactivation::Deactivated)
+}
+
+// The SQL transaction ends before the separate, retryable revocation marker.
+async fn remove_from_directory(
+    app_context: &AppContext,
+    user_id: &Uuid,
+    device_id: &str,
+    op: &'static str,
+) -> Result<bool, AppError> {
+    let mut tx = membership_change(app_context, user_id)
+        .await
+        .map_err(|_| AppError::internal("Cannot invalidate delivery route"))?;
+    let deactivated = construct_db::deactivate_device(&mut tx, user_id, device_id)
+        .await
+        .map_err(|e| {
+            tracing::error!(error = %e, op, "device deactivate: failed");
+            AppError::internal("Cannot complete request (device deactivation failed)")
+        })?;
+
+    tx.commit()
+        .await
+        .map_err(|_| AppError::internal("Cannot commit device deactivation"))?;
+    Ok(deactivated)
 }
 
 fn access_token_ttl_secs(app_context: &AppContext) -> i64 {
@@ -496,6 +507,76 @@ mod deactivation_guard_tests {
                 out.push((path, text));
             }
         }
+    }
+
+    /// Inventory the SQL and its entry points. The RPC tests exercise their
+    /// effects. A writer added in another file must also join that coverage.
+    #[test]
+    fn membership_writers_are_known_to_the_route_cache() {
+        let root = workspace_root();
+        let mut writers = Vec::new();
+        for (path, text) in workspace_sources() {
+            let path = path.strip_prefix(&root).unwrap().to_string_lossy();
+            if !path.contains("/src/") || path.contains("test") {
+                continue;
+            }
+            // Rustfmt keeps the closing brace of a top-level test module at column zero.
+            let mut chunks = text.split("#[cfg(test)]\nmod ");
+            let mut production = chunks.next().unwrap().to_owned();
+            for chunk in chunks {
+                if let Some((_, rest)) = chunk.split_once("\n}") {
+                    production.push_str(rest);
+                }
+            }
+            let code = production
+                .lines()
+                .map(|line| line.split("//").next().unwrap())
+                .flat_map(str::split_whitespace)
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let writes = [
+                "insertintodevices(",
+                "updatedevicessetis_active=",
+                "deletefromdeviceswhere",
+                "deletefromuserswhere",
+                "create_device_in(",
+                "create_device(",
+                "delete_user_account_in(",
+                "delete_user_account(",
+                "take_account(",
+                "deactivate_device(",
+                "link_device(",
+            ];
+            let count: usize = writes
+                .iter()
+                .map(|pattern| code.matches(pattern).count())
+                .sum();
+            let invalidations = code.matches("membership_change(").count()
+                + code.matches("invalidate_route(").count();
+            if count + invalidations > 0 {
+                writers.push((path.into_owned(), count, invalidations));
+            }
+        }
+        writers.sort();
+        assert_eq!(
+            writers,
+            [
+                ("crates/construct-auth-service/src/core.rs", 1, 3),
+                ("crates/construct-db/src/devices.rs", 5, 0),
+                ("crates/construct-db/src/users.rs", 6, 0),
+                ("crates/construct-queue/src/lib.rs", 0, 1),
+                ("identity-service/src/auth_rpc.rs", 2, 1),
+                ("identity-service/src/device_link_rpc.rs", 1, 0),
+                ("identity-service/src/recovery.rs", 3, 0),
+                ("identity-service/src/service.rs", 2, 1),
+                ("identity-service/src/user_rpc.rs", 1, 1),
+            ]
+            .map(|(path, writes, invalidations)| (
+                path.to_owned(),
+                writes,
+                invalidations
+            ))
+        );
     }
 
     /// **The defect, stated as a test.**
