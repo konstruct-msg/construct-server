@@ -120,6 +120,9 @@ pub(crate) fn make_config(
 ) -> Config {
     let messaging = MessagingConfig {
         stealth_token_policy: policy,
+        // Not the default. Most tests here address an account that has no device and look for the
+        // copy in its account mailbox; what the default does is `no_account_mailbox`.
+        mailbox_user_write: true,
         ..MessagingConfig::default()
     };
 
