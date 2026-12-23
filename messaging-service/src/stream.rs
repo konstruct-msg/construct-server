@@ -571,10 +571,6 @@ pub(crate) const STREAM_MAILBOX_PAGE: usize = 50;
 
 /// Poll for new messages from Redis Streams
 ///
-/// Takes `queue` as a per-stream clone rather than locking the global
-/// `context.queue` mutex. This allows concurrent XREAD calls from multiple
-/// connected users without serializing on a single lock.
-///
 /// `subscribe_with_cursor_seen`: true if this connection already processed a
 /// Subscribe that carried a valid `since_cursor`. Polling with `last_stream_id
 /// == None` in that state is a regression canary (S2).

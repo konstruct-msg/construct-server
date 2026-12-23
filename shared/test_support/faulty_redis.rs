@@ -1,5 +1,12 @@
 //! A Redis that fails the commands a test names, shared by the services that must survive it.
-use tokio::sync::Mutex;
+use std::sync::Arc;
+use tokio::sync::{Mutex, Notify};
+
+#[derive(Clone)]
+struct Fault {
+    fragment: Vec<u8>,
+    held: Option<Arc<Notify>>,
+}
 
 /// A TCP forwarder to the test Redis that answers `-ERR` to any command naming the armed key
 /// fragment and forwards everything else. Isolates one read from others on the same connection,
@@ -14,7 +21,7 @@ use tokio::sync::Mutex;
 /// the Redis process is gone.
 pub(crate) struct FaultyRedis {
     pub(crate) url: String,
-    armed: tokio::sync::watch::Sender<Option<Vec<u8>>>,
+    armed: tokio::sync::watch::Sender<Option<Fault>>,
     stalled: tokio::sync::watch::Sender<bool>,
     stopped: tokio::sync::watch::Sender<bool>,
 }
@@ -30,7 +37,7 @@ impl FaultyRedis {
             .expect("bind a local port");
         let address = listener.local_addr().expect("local addr");
         let url = format!("redis://{address}");
-        let (armed, armed_rx) = tokio::sync::watch::channel(None::<Vec<u8>>);
+        let (armed, armed_rx) = tokio::sync::watch::channel(None::<Fault>);
         let (stalled, stalled_rx) = tokio::sync::watch::channel(false);
         let (stopped, mut stopped_rx) = tokio::sync::watch::channel(false);
         tokio::spawn(async move {
@@ -80,7 +87,22 @@ impl FaultyRedis {
     }
 
     pub(crate) fn fail_commands_naming(&self, fragment: &str) {
-        let _ = self.armed.send(Some(fragment.as_bytes().to_vec()));
+        let _ = self.armed.send(Some(Fault {
+            fragment: fragment.as_bytes().to_vec(),
+            held: None,
+        }));
+    }
+
+    /// Signal when a matching command arrives and keep it out of Redis. Drop the
+    /// proxy to discard that request along with the connection.
+    #[allow(dead_code)] // Only messaging tests cancel a pending write.
+    pub(crate) fn hold_commands_naming(&self, fragment: &str) -> Arc<Notify> {
+        let held = Arc::new(Notify::new());
+        let _ = self.armed.send(Some(Fault {
+            fragment: fragment.as_bytes().to_vec(),
+            held: Some(held.clone()),
+        }));
+        held
     }
 
     #[allow(dead_code)] // not every service that fails it brings it back
@@ -102,7 +124,7 @@ async fn is(switch: &mut tokio::sync::watch::Receiver<bool>, value: bool) {
 async fn forward(
     inbound: tokio::net::TcpStream,
     target: String,
-    armed: tokio::sync::watch::Receiver<Option<Vec<u8>>>,
+    mut armed: tokio::sync::watch::Receiver<Option<Fault>>,
     mut stalled: tokio::sync::watch::Receiver<bool>,
 ) {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -133,15 +155,24 @@ async fn forward(
             if n == 0 {
                 return;
             }
-            let hit = armed.borrow().as_ref().is_some_and(|needle| {
-                buf[..n]
-                    .windows(needle.len())
-                    .any(|w| w == needle.as_slice())
-            });
+            let hit = armed
+                .borrow()
+                .as_ref()
+                .filter(|fault| {
+                    buf[..n]
+                        .windows(fault.fragment.len())
+                        .any(|w| w == fault.fragment)
+                })
+                .cloned();
+            if let Some(held) = hit.as_ref().and_then(|fault| fault.held.as_ref()) {
+                held.notify_one();
+                let _ = armed.wait_for(Option::is_none).await;
+                return;
+            }
             if stalled.wait_for(|stalled| !*stalled).await.is_err() {
                 return;
             }
-            let sent = if hit {
+            let sent = if hit.is_some() {
                 client_write
                     .lock()
                     .await
