@@ -4,8 +4,7 @@
 # container memory limit of twice its `maxmemory`.
 #
 # Why a check: one Redis holds the offline mailboxes (`delivery:offline:*`), revoked tokens
-# (`invalidated_token:*`), spent Privacy Pass tokens (`spent:*`, `pp:unit:*`) and the
-# delivery dedup keys. Under `allkeys-lru` a full Redis silently evicts any of them: a
+# (`invalidated_token:*`) and spent Privacy Pass tokens (`spent:*`, `pp:unit:*`). Under `allkeys-lru` a full Redis silently evicts any of them: a
 # message never arrives and nothing reports it, a revoked token is accepted again, a spent
 # token can be spent twice. Production ran `noeviction` from the start; the relay and data
 # templates shipped `allkeys-lru` until 2026-12-05, when the load stand lost 41 298 keys to

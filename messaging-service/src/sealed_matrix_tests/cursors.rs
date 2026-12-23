@@ -244,15 +244,7 @@ async fn sealed_stream_send_does_not_dispatch() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    del(
-        &mut conn,
-        &[
-            mailbox,
-            window,
-            sealed_marker(&recipient.to_string(), "", &tag),
-        ],
-    )
-    .await;
+    del(&mut conn, &[mailbox, window]).await;
     cleanup_sender(&mut conn, &sender).await;
 
     assert_eq!(
@@ -813,7 +805,7 @@ async fn closing_one_stream_leaves_the_others_live() {
 
     let envelope =
         construct_message::MessageEnvelope::new_key_sync("alice".into(), user.to_string());
-    let mut queue = h.ctx.queue.lock().await.clone();
+    let mut queue = h.ctx.queue.clone();
     let mut live = async |want: &[&String]| {
         let mut seen = construct_queue::LiveStreams::default();
         for _ in 0..100 {

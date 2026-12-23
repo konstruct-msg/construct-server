@@ -11,7 +11,6 @@ pub(super) fn config() -> Config {
         health_port: 8081,
         heartbeat_interval_secs: 60_i64,
         server_registry_ttl_secs: 120_i64,
-        dedup_safety_margin_hours: 24,
         access_token_ttl_hours: 1,
         session_ttl_days: 30,
         grpc_keepalive_interval_secs: 45,

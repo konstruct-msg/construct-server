@@ -11,11 +11,9 @@ async fn harness(account_mailbox: bool, directory: bool) -> Option<TestHarness> 
     let ctx = Arc::get_mut(&mut h.ctx).expect("sole owner of the context");
     let mut config = (*ctx.config).clone();
     config.messaging.mailbox_user_write = account_mailbox;
-    ctx.queue = Arc::new(Mutex::new(
-        MessageQueue::new(config.queue_config())
-            .await
-            .expect("queue"),
-    ));
+    ctx.queue = MessageQueue::new(config.queue_config())
+        .await
+        .expect("queue");
     ctx.config = Arc::new(config);
     if !directory {
         ctx.db_pool = Arc::new(

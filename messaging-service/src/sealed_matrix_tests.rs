@@ -24,7 +24,6 @@ use construct_server_shared::shared::proto::services::v1::IntakeVerdict;
 use prost::Message;
 use serial_test::serial;
 use sha2::{Digest, Sha256};
-use tokio::sync::Mutex;
 use x25519_dalek::{PublicKey as X25519PublicKey, StaticSecret as X25519StaticSecret};
 
 #[path = "../../shared/test_support/faulty_redis.rs"]
@@ -137,7 +136,6 @@ pub(crate) fn make_config(
         health_port: 8081,
         heartbeat_interval_secs: 60,
         server_registry_ttl_secs: 120,
-        dedup_safety_margin_hours: 2,
         access_token_ttl_hours: 24,
         session_ttl_days: 30,
         token_issuer: "construct-test".to_string(),
@@ -243,7 +241,7 @@ async fn build_harness(policy: StealthTokenPolicy) -> Option<TestHarness> {
 /// `queue_redis` carries the mailbox (`MessageQueue`); `abuse_redis` the standalone connection
 /// everything that does not need the queue mutex runs on — the sealed path's anti-abuse state
 /// (delivery tags, intake tags, spent tokens) and, since the auth blocklist moved off the mutex, the
-/// token blocklist and dedup reads too. Two addresses so a test can take one down and keep the other. In production
+/// token blocklist too. Two addresses so a test can take one down and keep the other. In production
 /// both are clones of the same `ConnectionManager` (`main.rs`: `message_queue.clone_redis_connection()`).
 async fn build_harness_on(
     policy: StealthTokenPolicy,
@@ -262,14 +260,13 @@ async fn build_harness_on(
         policy,
     ));
 
-    let message_queue = MessageQueue::new(config.queue_config())
+    let queue = MessageQueue::new(config.queue_config())
         .await
         .expect("MessageQueue::new with live redis");
     let abuse_conn =
         construct_redis::manager_for(redis::Client::open(abuse_redis).expect("abuse redis url"))
             .await
             .expect("abuse redis");
-    let queue = Arc::new(Mutex::new(message_queue));
 
     let auth_manager = Arc::new(AuthManager::new(&config).expect("AuthManager"));
 
@@ -401,16 +398,37 @@ fn build_sealed_envelope(
     }
 }
 
-/// The marker a delivered sealed copy leaves; `device` is empty when the envelope named none.
-fn sealed_marker(recipient: &str, device: &str, tag: &[u8]) -> String {
-    construct_queue::MessageDedupKey::new(
-        "",
-        recipient,
-        Some(device),
-        &construct_message::sealed_copy_id(tag).to_string(),
-    )
-    .as_str()
-    .to_string()
+/// The ids the recipient's mailbox holds, in order, and the ids one read of it delivers.
+async fn stored_and_delivered(
+    h: &TestHarness,
+    recipient: &uuid::Uuid,
+) -> (Vec<String>, Vec<String>) {
+    let mut conn = h.ctx.redis_conn.clone();
+    let stored: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
+        .arg(format!("delivery:offline:{recipient}"))
+        .arg("-")
+        .arg("+")
+        .query_async(&mut conn)
+        .await
+        .expect("mailbox entries");
+    let stored = stored
+        .ids
+        .iter()
+        .map(|entry| entry.get::<String>("message_id").expect("message_id field"))
+        .collect();
+    let page = h
+        .ctx
+        .queue
+        .clone()
+        .read_mailbox_messages(&recipient.to_string(), Some("reader"), None, None, 50)
+        .await
+        .expect("mailbox page");
+    let delivered = page
+        .entries
+        .into_iter()
+        .map(|(_, envelope)| envelope.expect("readable entry").message_id)
+        .collect();
+    (stored, delivered)
 }
 
 async fn stream_len(conn: &mut redis::aio::ConnectionManager, recipient: &uuid::Uuid) -> i64 {
@@ -953,47 +971,36 @@ async fn i3_token_ok_then_double_spent_under_enforce() {
         .unwrap_or(());
 }
 
-// ── I4: delivery_tag replay is idempotent success without second stream write ─
+// ── I4: a repeated sealed copy is written again under the same id ─────────────
 
+/// The server does not look for repeats: it answers one like a delivery and stores it, and the
+/// reader is handed the message once, where it first stood. Mutation: let the later entry take over
+/// in `merge_mailbox_pages` — the message moves behind the one sent in between.
 #[tokio::test]
 #[serial]
-async fn i4_delivery_tag_replay_is_silent_success() {
+async fn i4_a_repeated_sealed_copy_is_the_same_message_to_the_reader() {
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
     let recipient = uuid::Uuid::new_v4();
-    let tag = random_bytes32();
-    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
+    let sealed = build_sealed_envelope(&recipient, &random_bytes32(), None, None);
+    let between = build_sealed_envelope(&recipient, &random_bytes32(), None, None);
 
+    let mut answers = Vec::new();
+    for envelope in [&sealed, &between, &sealed] {
+        let answer = dispatch_sealed_sender(&h.ctx, envelope)
+            .await
+            .expect("accepted");
+        assert!(answer.success);
+        answers.push(answer.message_id);
+    }
+    let (stored, delivered) = stored_and_delivered(&h, &recipient).await;
     let mut conn = h.ctx.redis_conn.clone();
-    let first = dispatch_sealed_sender(&h.ctx, &sealed)
-        .await
-        .expect("first delivery");
-    assert!(first.success);
-    let len_after_first = stream_len(&mut conn, &recipient).await;
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
 
-    let second = dispatch_sealed_sender(&h.ctx, &sealed)
-        .await
-        .expect("replay must return success");
-    assert!(second.success);
-    assert_eq!(
-        second.message_id, first.message_id,
-        "the same copy is the same message, whichever answer arrives"
-    );
-    let len_after_second = stream_len(&mut conn, &recipient).await;
-    assert_eq!(
-        len_after_first, len_after_second,
-        "replay must not write a second stream entry"
-    );
-
-    del(
-        &mut conn,
-        &[
-            format!("delivery:offline:{recipient}"),
-            sealed_marker(&recipient.to_string(), "", &tag),
-        ],
-    )
-    .await;
+    assert_eq!(answers[0], answers[2], "the same copy is the same message");
+    assert_eq!(stored, answers);
+    assert_eq!(delivered, answers[..2]);
 }
 
 // ── I5/I6: no receipt map + stream entry present for sealed ──────────────────
@@ -1358,7 +1365,7 @@ async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
     use crate::grpc::{AuthRefusal, extract_authed_identity};
     let proxy = CuttableRedis::start().await;
     // The fault goes on the connection the blocklist is read through, not the mailbox's: the two
-    // reads are one `MGET` on `redis_conn` since the auth path left the queue mutex.
+    // reads are one `MGET` on `redis_conn` on the auth path.
     let Some(h) = build_harness_on(StealthTokenPolicy::Off, &redis_url(), &proxy.url).await else {
         return;
     };
@@ -1386,8 +1393,7 @@ async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
     );
     h.ctx
         .queue
-        .lock()
-        .await
+        .clone()
         .mark_device_revoked(&device, 60)
         .await
         .expect("revoke");
@@ -1405,20 +1411,18 @@ async fn a1_auth_fails_closed_when_the_blocklist_cannot_be_read() {
     );
 }
 
-/// The scoped dedup key is written after the mailbox entry, never before: marking first turned
-/// a failed XADD into an acknowledged message with no stream entry, and the retry into a no-op.
-/// The XADD is made to fail by putting a string where the recipient's stream goes. Mutation: mark
-/// before the write — the key exists after the failed dispatch.
+/// A mailbox write that failed is an error to the sender, and the retry delivers. The XADD is made to
+/// fail by putting a string where the recipient's stream goes. Mutation: answer `Ok` when the write
+/// did not land.
 #[tokio::test]
 #[serial]
-async fn d1_a_message_is_marked_dispatched_only_once_its_stream_entry_exists() {
+async fn d1_a_failed_mailbox_write_is_an_error_and_the_retry_delivers() {
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
     let recipient = uuid::Uuid::new_v4();
-    let message_id = uuid::Uuid::new_v4().to_string();
     let envelope = construct_message::MessageEnvelope::new_direct_message(
-        message_id.clone(),
+        uuid::Uuid::new_v4().to_string(),
         uuid::Uuid::new_v4().to_string(),
         recipient.to_string(),
         vec![0u8; 32],
@@ -1426,117 +1430,31 @@ async fn d1_a_message_is_marked_dispatched_only_once_its_stream_entry_exists() {
         b"ciphertext".to_vec(),
         String::new(),
     );
-    let app_context = h.ctx.clone();
     let mut conn = h.ctx.redis_conn.clone();
     let stream_key = format!("delivery:offline:{recipient}");
-    let dedup_key = construct_queue::MessageDedupKey::new(
-        &envelope.sender_id,
-        &envelope.recipient_id,
-        envelope.recipient_device.as_deref(),
-        &message_id,
-    )
-    .as_str()
-    .to_string();
-    let dedup_exists = async |conn: &mut redis::aio::ConnectionManager| -> bool {
-        redis::cmd("EXISTS")
-            .arg(&dedup_key)
-            .query_async(conn)
-            .await
-            .unwrap()
-    };
-
     let _: () = redis::cmd("SET")
         .arg(&stream_key)
         .arg("not-a-stream")
         .query_async(&mut conn)
         .await
         .unwrap();
-    crate::core::dispatch_envelope(
-        &app_context,
-        envelope.clone(),
-        None,
-        crate::core::DeviceTargets::LookUp,
-    )
-    .await
-    .expect_err("a mailbox write that failed is an error, not a delivery");
-    assert!(
-        !dedup_exists(&mut conn).await,
-        "nothing was written, so a retry must not be swallowed as a duplicate"
-    );
-
-    del(&mut conn, std::slice::from_ref(&stream_key)).await;
-    crate::core::dispatch_envelope(
-        &app_context,
-        envelope.clone(),
-        None,
-        crate::core::DeviceTargets::LookUp,
-    )
-    .await
-    .expect("the retry delivers");
-    assert!(dedup_exists(&mut conn).await);
-    crate::core::dispatch_envelope(
-        &app_context,
-        envelope,
-        None,
-        crate::core::DeviceTargets::LookUp,
-    )
-    .await
-    .expect("a second retry is an idempotent success");
-    assert_eq!(
-        stream_len(&mut conn, &recipient).await,
-        1,
-        "and writes nothing more"
-    );
-
-    del(&mut conn, &[stream_key, dedup_key]).await;
-}
-
-/// A sealed copy is marked only once it is in the mailbox, for as long as the mailbox may hold it.
-/// After a failed write the retry must deliver. Mutation: mark before the write, or leave
-/// `SealedSender` out of the kinds `dispatch_envelope` marks.
-#[tokio::test]
-#[serial]
-async fn t1_a_sealed_copy_is_marked_after_its_write_for_as_long_as_the_mailbox_holds_it() {
-    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
+    let send = async || {
+        crate::core::dispatch_envelope(
+            &h.ctx,
+            envelope.clone(),
+            None,
+            crate::core::DeviceTargets::LookUp,
+        )
+        .await
     };
-    let recipient = uuid::Uuid::new_v4();
-    let tag = random_bytes32();
-    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
-    let marker = sealed_marker(&recipient.to_string(), "", &tag);
-    let stream_key = format!("delivery:offline:{recipient}");
-    let mut conn = h.ctx.redis_conn.clone();
-    let ttl = async |conn: &mut redis::aio::ConnectionManager| -> i64 {
-        redis::cmd("TTL")
-            .arg(&marker)
-            .query_async(conn)
-            .await
-            .unwrap()
-    };
-
-    let _: () = redis::cmd("SET")
-        .arg(&stream_key)
-        .arg("not-a-stream")
-        .query_async(&mut conn)
+    send()
         .await
-        .unwrap();
-    dispatch_sealed_sender(&h.ctx, &sealed)
-        .await
-        .expect_err("the write failed");
-    assert_eq!(ttl(&mut conn).await, -2, "nothing written, nothing marked");
-
+        .expect_err("a mailbox write that failed is an error, not a delivery");
     del(&mut conn, std::slice::from_ref(&stream_key)).await;
-    dispatch_sealed_sender(&h.ctx, &sealed)
-        .await
-        .expect("the retry delivers");
-    let (copies, held) = (
-        stream_len(&mut conn, &recipient).await,
-        ttl(&mut conn).await,
-    );
-    del(&mut conn, &[stream_key, marker.clone()]).await;
+    send().await.expect("the retry delivers");
+    let copies = stream_len(&mut conn, &recipient).await;
+    del(&mut conn, &[stream_key]).await;
     assert_eq!(copies, 1);
-    let week = construct_queue::MESSAGE_DEDUP_TTL_SECS as i64;
-    assert!((week - 5..=week).contains(&held), "{held}");
 }
 
 /// Pin the sequential lookup's decisions before batching it: both carriers must be readable,
@@ -1815,8 +1733,7 @@ async fn n3_intake_epoch_reads_keep_send_verdicts_and_token_spend() {
                 verdict != IntakeVerdict::Accepted,
                 "only a confirmed match spares the token"
             );
-            let marker = sealed_marker(&recipient.to_string(), "", &delivery_tag);
-            del(&mut conn, &[spent, marker]).await;
+            del(&mut conn, &[spent]).await;
         }
         del(&mut conn, &keys).await;
         del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
@@ -1842,7 +1759,7 @@ async fn n4_intake_outage_keeps_local_checks_and_delivers_unchecked() {
     let now = chrono::Utc::now().timestamp() as u64;
     let key = tag_key(&account, intake_epoch(now));
     let tag = vec![9; INTAKE_TAG_LEN];
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     let _: i64 = redis::cmd("SADD")
         .arg(&key)
         .arg(&tag)
@@ -2109,10 +2026,9 @@ async fn n1_under_enforce_only_a_published_intake_tag_spares_the_token() {
     .await;
 }
 
-/// The anti-abuse store down degrades anti-abuse, never delivery: with the delivery-tag cache and
-/// the spent-token store unreachable, a sealed message carrying a token is delivered under
-/// `enforce` and both bypasses are counted. Mutation: refuse on the delivery-tag `Err` arm, or
-/// map `RedisError` to `Reject` — the send fails.
+/// The anti-abuse store down degrades anti-abuse, never delivery: with the
+/// spent-token store unreachable, a sealed message carrying a token is delivered under `enforce` and
+/// the bypass is counted. Mutation: map `RedisError` to `Reject` — the send fails.
 #[tokio::test]
 #[serial]
 async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered() {
@@ -2126,7 +2042,7 @@ async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered()
             .with_label_values(&[control])
             .get()
     };
-    let (tag_before, token_before) = (fail_open("dispatch_dedup"), fail_open("stealth_token"));
+    let token_before = fail_open("stealth_token");
     let recipient = uuid::Uuid::new_v4();
     let nonce = random_bytes32();
     let token = issue_client_token(&h.token_issuer_key, &nonce);
@@ -2142,9 +2058,8 @@ async fn o1_with_the_anti_abuse_store_down_a_sealed_message_is_still_delivered()
         .await
         .expect("delivered without the anti-abuse checks");
     assert!(resp.success);
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
-    assert_eq!(fail_open("dispatch_dedup"), tag_before + 1);
     assert_eq!(fail_open("stealth_token"), token_before + 1);
 
     del(&mut mailbox, &[format!("delivery:offline:{recipient}")]).await;
@@ -2530,322 +2445,44 @@ async fn p2_one_stream_poll_drains_pages_including_an_empty_sibling_page() {
     }
 }
 
-/// A sender chooses its message id. Reusing another sender's id, or addressing a different
-/// recipient/device with that id, must not suppress delivery. Only the same routing scope is
-/// an idempotent retry. The global key let the first sender reserve an id for everybody.
+/// A named send repeated under its id is accepted, stored again and charged again: nothing on the
+/// server tells it from a new one. The reader is handed it once, and another sender's message under
+/// the same id is its own. Mutation: fold by message id alone in `delivery_scope` — Bob's is hidden.
 #[tokio::test]
 #[serial]
-async fn d2_dispatch_dedup_is_scoped_to_sender_recipient_and_device() {
+async fn d2_a_repeated_named_send_reaches_the_reader_once_and_hides_nobody_elses() {
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
     };
-    let app = h.ctx.clone();
-    let (alice, bob, recipient, other) = (
-        uuid::Uuid::new_v4().to_string(),
-        uuid::Uuid::new_v4().to_string(),
+    let (alice, bob, recipient) = (
+        uuid::Uuid::new_v4(),
         uuid::Uuid::new_v4(),
         uuid::Uuid::new_v4(),
     );
-    let id = uuid::Uuid::new_v4().to_string();
-    let mut conn = h.ctx.redis_conn.clone();
-    // Old global keys cannot be dual-read safely: another sender may have planted one.
-    let old_key = format!("msg:dedup:{id}");
-    let _: () = redis::cmd("SET")
-        .arg(&old_key)
-        .arg("1")
-        .arg("EX")
-        .arg(60)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    let mut cleanup = vec![
-        format!("delivery:offline:{recipient}"),
-        format!("delivery:offline:{other}"),
-        old_key,
-    ];
-    for (sender, to, device, expected_len) in [
-        (&alice, recipient, None, 1),
-        (&bob, recipient, None, 2),
-        (&alice, other, None, 1),
-        (&alice, recipient, Some("d2-device-a"), 3),
-        (&alice, recipient, Some("d2-device-b"), 4),
-    ] {
-        let mut env = construct_message::MessageEnvelope::new_direct_message(
-            id.clone(),
-            sender.clone(),
-            to.to_string(),
-            vec![0; 32],
-            0,
-            b"ciphertext".to_vec(),
-            String::new(),
-        );
-        env.recipient_device = device.map(str::to_string);
-        cleanup.push(
-            construct_queue::MessageDedupKey::new(sender, &to.to_string(), device, &id)
-                .as_str()
-                .to_string(),
-        );
-        for _ in 0..2 {
-            crate::core::dispatch_envelope(
-                &app,
-                env.clone(),
-                None,
-                crate::core::DeviceTargets::LookUp,
-            )
+    let device = random_device();
+    let from_alice = direct_envelope(&alice, &recipient, vec![7; 8], None);
+    let mut from_bob = direct_envelope(&bob, &recipient, vec![8; 8], None);
+    from_bob.message_id_type = from_alice.message_id_type.clone();
+    for (sender, envelope) in [(alice, &from_alice), (alice, &from_alice), (bob, &from_bob)] {
+        let answer = unary_send(&h, sender, &device, envelope.clone())
             .await
-            .expect("dispatch");
-            assert_eq!(
-                stream_len(&mut conn, &to).await,
-                expected_len,
-                "sender={sender}, recipient={to}, device={device:?}; only its own retry is a no-op"
-            );
-        }
+            .expect("accepted");
+        assert!(answer.success);
     }
-    del(&mut conn, &cleanup).await;
-}
-
-/// The unary early return and the dispatcher must use the same scope. Exercise the real RPC:
-/// a global key here would acknowledge Bob's send before it ever reaches the dispatcher.
-#[tokio::test]
-#[serial]
-async fn d3_send_message_fast_path_uses_the_same_scoped_dedup_as_dispatch() {
-    use construct_server_shared::shared::proto::services::v1::{
-        SendMessageRequest, messaging_service_server::MessagingService,
-    };
-    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
-    };
-    let service = crate::grpc::MessagingGrpcService {
-        context: h.ctx.clone(),
-    };
-    let recipient = uuid::Uuid::new_v4();
-    let id = uuid::Uuid::new_v4().to_string();
+    let (stored, delivered) = stored_and_delivered(&h, &recipient).await;
     let mut conn = h.ctx.redis_conn.clone();
-    let old_key = format!("msg:dedup:{id}");
-    let _: () = redis::cmd("SET")
-        .arg(&old_key)
-        .arg("1")
-        .arg("EX")
-        .arg(60)
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    let mut cleanup = vec![format!("delivery:offline:{recipient}"), old_key];
-    for (index, sender) in [uuid::Uuid::new_v4(), uuid::Uuid::new_v4()]
-        .into_iter()
-        .enumerate()
-    {
-        let device = hex::encode(&random_bytes32()[..16]);
-        let (token, _, _) = h
-            .ctx
-            .auth_manager
-            .create_token_for_device(&sender, Some(&device))
-            .expect("authenticated sender");
-        let env = construct_message::MessageEnvelope::new_direct_message(
-            id.clone(),
-            sender.to_string(),
-            recipient.to_string(),
-            vec![0; 32],
-            0,
-            b"ciphertext".to_vec(),
-            String::new(),
-        );
-        let proto_env = crate::envelope::convert_envelope_to_proto(env).unwrap();
-        for _ in 0..2 {
-            let mut req = tonic::Request::new(SendMessageRequest {
-                message: Some(proto_env.clone()),
-                ..Default::default()
-            });
-            req.metadata_mut()
-                .insert("authorization", format!("Bearer {token}").parse().unwrap());
-            assert!(
-                service
-                    .send_message(req)
-                    .await
-                    .expect("unary send")
-                    .into_inner()
-                    .success
-            );
-            assert_eq!(stream_len(&mut conn, &recipient).await, (index + 1) as i64);
-        }
-        let hourly: u64 = redis::cmd("GET")
-            .arg(format!("rate:msg:{{{sender}}}:hour"))
-            .query_async(&mut conn)
-            .await
-            .expect("hourly send count");
-        assert_eq!(
-            hourly, 1,
-            "a cached retry must not charge the hourly limit twice"
-        );
-        cleanup.push(
-            construct_queue::MessageDedupKey::new(
-                &sender.to_string(),
-                &recipient.to_string(),
-                None,
-                &id,
-            )
-            .as_str()
-            .to_string(),
-        );
-        cleanup.push(format!("trust:{sender}"));
-        cleanup.push(format!("rate:msg:{{{sender}}}:hour"));
-        let day = chrono::Utc::now().timestamp() / 86_400;
-        cleanup.push(format!("fanout:{sender}:{day}"));
-        cleanup.push(format!("fanout:{sender}:{day}:probe"));
-    }
-    del(&mut conn, &cleanup).await;
-}
-
-/// A retry already committed to a mailbox must return before rate counters or mailbox writes,
-/// even while another send holds the queue. Mutation: put the ingress dedup read under the mutex.
-#[tokio::test]
-#[serial]
-async fn d5_unary_duplicate_does_not_wait_on_the_mailbox_mutex() {
-    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
-    };
-    let (sender, recipient, device) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), random_device());
-    let envelope = direct_envelope(&sender, &recipient, vec![7; 8], None);
-    let first = unary_send(&h, sender, &device, envelope.clone())
-        .await
-        .expect("first send");
-    assert!(first.success);
-
-    let hits = |path: &str| {
-        construct_metrics::MSG_DEDUP_HIT_TOTAL
-            .with_label_values(&[path])
-            .get()
-    };
-    let (unary_before, dispatch_before) = (hits("unary"), hits("dispatch"));
-    let held = h.ctx.queue.lock().await;
-    let started = std::time::Instant::now();
-    let retry = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        unary_send(&h, sender, &device, envelope),
-    )
-    .await;
-    let elapsed = started.elapsed();
-    drop(held);
-    // The retry is counted once, where it stopped. Mutation: drop the `unary` increment.
-    assert_eq!(hits("unary") - unary_before, 1, "the retry is counted");
-    assert_eq!(
-        hits("dispatch"),
-        dispatch_before,
-        "it never reached dispatch"
-    );
-
-    let mut conn = h.ctx.redis_conn.clone();
-    let copies = stream_len(&mut conn, &recipient).await;
     let hourly: u64 = redis::cmd("GET")
-        .arg(format!("rate:msg:{{{sender}}}:hour"))
+        .arg(format!("rate:msg:{{{alice}}}:hour"))
         .query_async(&mut conn)
         .await
-        .expect("hourly count");
-    let dedup = construct_queue::MessageDedupKey::new(
-        &sender.to_string(),
-        &recipient.to_string(),
-        None,
-        &first.message_id,
-    );
-    del(
-        &mut conn,
-        &[
-            format!("delivery:offline:{recipient}"),
-            dedup.as_str().to_string(),
-        ],
-    )
-    .await;
-    cleanup_sender(&mut conn, &sender).await;
+        .expect("hourly send count");
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
+    cleanup_sender(&mut conn, &alice).await;
+    cleanup_sender(&mut conn, &bob).await;
 
-    let retry = retry
-        .expect("a cached unary retry must not wait for the mailbox mutex")
-        .expect("idempotent success");
-    assert!(retry.success);
-    assert_eq!(retry.message_id, first.message_id);
-    assert_eq!(retry.message_number, 0);
-    assert_eq!(retry.error, None);
-    assert_eq!(retry.intake_verdict, IntakeVerdict::Unspecified as i32);
-    assert!(retry.recipient_active_devices.is_empty());
-    assert_eq!(copies, 1, "a retry must not add another mailbox entry");
-    assert_eq!(
-        hourly, 1,
-        "a retry must not charge the hourly counter again"
-    );
-    eprintln!("cached unary retry with mailbox mutex held: {elapsed:?}");
-}
-
-/// Dispatch retains its own dedup recheck, but reading it must not queue behind a mailbox write.
-/// Mutation: put the dispatch dedup read under the mutex held below.
-#[tokio::test]
-#[serial]
-async fn d6_dispatch_duplicate_does_not_wait_on_the_mailbox_mutex() {
-    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
-        return;
-    };
-    let (sender, recipient) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
-    let envelope = construct_message::MessageEnvelope::new_direct_message(
-        uuid::Uuid::new_v4().to_string(),
-        sender.to_string(),
-        recipient.to_string(),
-        vec![0; 32],
-        0,
-        b"ciphertext".to_vec(),
-        String::new(),
-    );
-    let dedup = construct_queue::MessageDedupKey::new(
-        &sender.to_string(),
-        &recipient.to_string(),
-        None,
-        &envelope.message_id,
-    );
-    let app = h.ctx.clone();
-    crate::core::dispatch_envelope(
-        &app,
-        envelope.clone(),
-        None,
-        crate::core::DeviceTargets::Known(Vec::new()),
-    )
-    .await
-    .expect("first dispatch");
-
-    let dispatch_hits = || {
-        construct_metrics::MSG_DEDUP_HIT_TOTAL
-            .with_label_values(&["dispatch"])
-            .get()
-    };
-    let dispatch_before = dispatch_hits();
-    let held = h.ctx.queue.lock().await;
-    let started = std::time::Instant::now();
-    let retry = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        crate::core::dispatch_envelope(
-            &app,
-            envelope,
-            None,
-            crate::core::DeviceTargets::Known(Vec::new()),
-        ),
-    )
-    .await;
-    let elapsed = started.elapsed();
-    drop(held);
-
-    let mut conn = h.ctx.redis_conn.clone();
-    let copies = stream_len(&mut conn, &recipient).await;
-    del(
-        &mut conn,
-        &[
-            format!("delivery:offline:{recipient}"),
-            dedup.as_str().to_string(),
-        ],
-    )
-    .await;
-    retry
-        .expect("a committed dispatch retry must not wait for the mailbox mutex")
-        .expect("idempotent success");
-    assert_eq!(copies, 1, "a dispatch retry must not write another entry");
-    // Mutation: drop the `dispatch` increment.
-    assert_eq!(dispatch_hits() - dispatch_before, 1, "the retry is counted");
-    eprintln!("cached dispatch retry with mailbox mutex held: {elapsed:?}");
+    assert_eq!(stored.len(), 3);
+    assert_eq!(delivered.len(), 2, "one from Alice, one from Bob");
+    assert_eq!(hourly, 2, "each accepted send is charged");
 }
 
 /// Catch-up checks revocation again between pages. Holding the response channel to one item
@@ -2892,8 +2529,7 @@ async fn p3_a_device_revoked_during_catchup_receives_no_next_page() {
         .expect("first message");
     h.ctx
         .queue
-        .lock()
-        .await
+        .clone()
         .mark_device_revoked(&device, 60)
         .await
         .expect("revoke");
@@ -2970,7 +2606,7 @@ async fn t2_enforce_retries_use_a_fresh_token_after_a_failed_write_or_a_replay()
         "double_spent"
     );
     assert_eq!(stream_len(&mut conn, &recipient).await, 0);
-    for envelope in &envelopes[1..] {
+    for (sent, envelope) in envelopes[1..].iter().enumerate() {
         assert!(
             dispatch_sealed_sender(&h.ctx, envelope)
                 .await
@@ -2979,8 +2615,8 @@ async fn t2_enforce_retries_use_a_fresh_token_after_a_failed_write_or_a_replay()
         );
         assert_eq!(
             stream_len(&mut conn, &recipient).await,
-            1,
-            "retry delivers once; replay adds nothing"
+            sent as i64 + 1,
+            "each paid attempt is stored"
         );
     }
     for key in &cleanup[1..] {
@@ -2993,7 +2629,6 @@ async fn t2_enforce_retries_use_a_fresh_token_after_a_failed_write_or_a_replay()
             "every attempt spent its fresh token"
         );
     }
-    cleanup.push(sealed_marker(&recipient.to_string(), "", &tag));
     del(&mut conn, &cleanup).await;
 }
 
@@ -3027,14 +2662,7 @@ async fn t3_a_missing_delivery_tag_is_counted_and_does_not_block_delivery() {
     );
     let mut conn = h.ctx.redis_conn.clone();
     assert_eq!(stream_len(&mut conn, &recipient).await, 3);
-    del(
-        &mut conn,
-        &[
-            format!("delivery:offline:{recipient}"),
-            sealed_marker(&recipient.to_string(), "", &tag),
-        ],
-    )
-    .await;
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
 }
 
 // ── Audit residuals: stream wiring, SendMessage gates, fail-open arms, push rejections ───────
@@ -3430,7 +3058,7 @@ async fn f1_send_message_delivers_and_counts_when_the_limit_store_is_down() {
     assert!(resp.success);
 
     assert!(abuse_fail_open("rate_trust") > before);
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
     del(&mut mailbox, &[format!("delivery:offline:{recipient}")]).await;
 }
@@ -3463,7 +3091,7 @@ async fn f2_send_message_delivers_when_sentinel_cannot_read_its_store() {
     assert!(resp.success);
     assert!(abuse_fail_open("sentinel") > before);
 
-    let mut mailbox = h.ctx.queue.lock().await.clone_redis_connection();
+    let mut mailbox = h.ctx.queue.clone_redis_connection();
     assert_eq!(stream_len(&mut mailbox, &recipient).await, 1);
     del(&mut mailbox, &[format!("delivery:offline:{recipient}")]).await;
 }
@@ -3516,7 +3144,7 @@ async fn d4_a_device_list_the_caller_read_is_not_asked_for_again() {
     .await
     .expect("dispatched to the devices the caller already had");
 
-    let mut conn = ctx.queue.lock().await.clone_redis_connection();
+    let mut conn = ctx.queue.clone_redis_connection();
     let device_stream = format!("delivery:offline:{recipient}:{device}");
     let landed: i64 = redis::cmd("XLEN")
         .arg(&device_stream)
@@ -3529,20 +3157,7 @@ async fn d4_a_device_list_the_caller_read_is_not_asked_for_again() {
     );
     del(
         &mut conn,
-        &[
-            device_stream,
-            format!("delivery:offline:{recipient}"),
-            // The dispatch marks the scoped dedup key after the write; leaving it would make a
-            // later run of this test (same recipient? no — a fresh uuid) harmless but untidy.
-            construct_queue::MessageDedupKey::new(
-                &sender.to_string(),
-                &recipient.to_string(),
-                Some(&device),
-                &message_id,
-            )
-            .as_str()
-            .to_string(),
-        ],
+        &[device_stream, format!("delivery:offline:{recipient}")],
     )
     .await;
 }
@@ -3590,16 +3205,65 @@ async fn a2_auth_fails_closed_when_only_the_device_revocation_cannot_be_read() {
     );
 }
 
-/// The cheapest check every authenticated call makes does not queue behind the mailbox. An open
-/// `MessageStream` already keeps its own queue clone for the same reason, and a send holds the mutex
-/// across a whole per-device fan-out — so reading the blocklist under it made authentication wait
-/// for somebody else's delivery.
-///
-/// Mutation: read the two markers through `context.queue.lock()` — this call then times out behind
-/// the guard held below instead of answering.
+/// Leave one dispatch suspended after submitting its writes. The connection driver
+/// keeps running, so Redis can confirm the first XADD independently of that task.
+async fn during_another_delivery<T>(h: &TestHarness, other: impl Future<Output = T>) -> T {
+    use crate::core::{DeviceTargets, dispatch_envelope};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let recipient = uuid::Uuid::new_v4();
+    // A control envelope with known targets has no earlier I/O before the mailbox.
+    let envelope = construct_message::MessageEnvelope::new_key_sync(
+        uuid::Uuid::new_v4().to_string(),
+        recipient.to_string(),
+    );
+    let mut first = std::pin::pin!(dispatch_envelope(
+        &h.ctx,
+        envelope,
+        None,
+        DeviceTargets::Known(Vec::new()),
+    ));
+    tokio::select! {
+        biased;
+        result = &mut first => panic!("expected a pending write, got {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    // XLEN follows the write on the same connection. No polling or timing guess.
+    let mut conn = h.ctx.queue.clone_redis_connection();
+    assert_eq!(
+        stream_len(&mut conn, &recipient).await,
+        1,
+        "the suspended dispatch must have written its envelope"
+    );
+
+    let result = timeout(Duration::from_secs(5), other).await;
+    first.await.expect("first delivery");
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
+    result.expect("unrelated work waited for the first dispatch to resume")
+}
+
+/// A send to another account must finish even if the first writer has not resumed.
 #[tokio::test]
 #[serial]
-async fn a3_auth_does_not_wait_on_the_mailbox_mutex() {
+async fn d7_one_mailbox_writer_cannot_hold_up_another_recipient() {
+    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
+        return;
+    };
+    let recipient = uuid::Uuid::new_v4();
+    let tag = random_bytes32();
+    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
+    let response = during_another_delivery(&h, dispatch_sealed_sender(&h.ctx, &sealed)).await;
+    assert!(response.expect("second delivery").success);
+    let mut conn = h.ctx.redis_conn.clone();
+    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
+}
+
+/// Authentication can proceed while another delivery waits for its mailbox reply.
+#[tokio::test]
+#[serial]
+async fn a3_auth_does_not_wait_for_another_delivery() {
     use crate::grpc::extract_authed_identity;
     let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
         return;
@@ -3614,51 +3278,8 @@ async fn a3_auth_does_not_wait_on_the_mailbox_mutex() {
     let mut md = tonic::metadata::MetadataMap::new();
     md.insert("authorization", format!("Bearer {token}").parse().unwrap());
 
-    let held = h.ctx.queue.lock().await;
-    let answer = tokio::time::timeout(
-        std::time::Duration::from_secs(5),
-        extract_authed_identity(&md, &h.ctx),
-    )
-    .await
-    .expect("the blocklist read must not wait for the mailbox mutex");
-    drop(held);
-
+    let answer = during_another_delivery(&h, extract_authed_identity(&md, &h.ctx)).await;
     assert_eq!(answer, Ok((user, Some(device))));
-}
-
-/// The dedup reads fail while the mailbox works: the message is written and both fail-opens are
-/// counted, on the fast path and in dispatch. An unreadable dedup key may double-deliver; it must
-/// not lose the message. Mutation: return early from either `Err` arm — no entry, or no count.
-#[tokio::test]
-#[serial]
-async fn f3_an_unreadable_dedup_key_does_not_stop_delivery() {
-    let proxy = FaultyRedis::start(&redis_url()).await;
-    let Some(h) = build_harness_on(StealthTokenPolicy::Off, &redis_url(), &proxy.url).await else {
-        return;
-    };
-    let (sender, recipient, device) = (uuid::Uuid::new_v4(), uuid::Uuid::new_v4(), random_device());
-    let (send_before, dispatch_before) = (
-        abuse_fail_open("send_dedup"),
-        abuse_fail_open("dispatch_dedup"),
-    );
-
-    proxy.fail_commands_naming("msg:dedup:");
-    let resp = unary_send(
-        &h,
-        sender,
-        &device,
-        direct_envelope(&sender, &recipient, vec![7; 8], None),
-    )
-    .await
-    .expect("delivered without the dedup read");
-    assert!(resp.success);
-    assert!(abuse_fail_open("send_dedup") > send_before);
-    assert!(abuse_fail_open("dispatch_dedup") > dispatch_before);
-
-    let mut conn = h.ctx.redis_conn.clone();
-    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
-    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
-    cleanup_sender(&mut conn, &sender).await;
 }
 
 async fn account_with_push_tokens(
@@ -3781,15 +3402,14 @@ async fn r2_a_rejection_by_every_environment_ends_the_token() {
 }
 
 /// One message, one place: the acknowledgement, the stored mailbox copy and its delivered form
-/// carry the same order position, a retry of the send is answered with that position again, and
-/// the next message is placed after it. Before, the acknowledgement held the time of answering
+/// carry the same order position, and every later send, a retry included, is placed after it. Before, the acknowledgement held the time of answering
 /// (a retry a later one), the copy held none, and the recipient sorted by the sender's clock in
 /// whole seconds (vault decisions/order-position-stamped-once-by-server.md). Mutations: answer
 /// with `Utc::now()` in `send_message`; drop `envelope.order_position = Some(position)` in
-/// `dispatch_envelope`; answer the dedup hit with a fresh stamp.
+/// `dispatch_envelope`.
 #[tokio::test]
 #[serial]
-async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
+async fn ord1_each_ack_carries_the_position_its_stored_copy_has() {
     use construct_server_shared::shared::proto::services::v1::{
         SendMessageRequest, SendMessageResponse, messaging_service_server::MessagingService,
     };
@@ -3847,12 +3467,11 @@ async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
     }
     let first = send(&first_id).await;
     let retry = send(&first_id).await;
-    assert_eq!(
-        position(&retry),
-        position(&first),
-        "a retry keeps the first send's place"
+    assert!(
+        position(&retry) > position(&first),
+        "a retry is stored as a send of its own"
     );
-    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
+    assert_eq!(stream_len(&mut conn, &recipient).await, 2);
 
     let stored: redis::streams::StreamRangeReply = redis::cmd("XRANGE")
         .arg(&stream_key)
@@ -3888,18 +3507,6 @@ async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
     );
 
     let mut cleanup = vec![stream_key];
-    for id in [&first_id, &second_id] {
-        cleanup.push(
-            construct_queue::MessageDedupKey::new(
-                &sender.to_string(),
-                &recipient.to_string(),
-                None,
-                id,
-            )
-            .as_str()
-            .to_string(),
-        );
-    }
     cleanup.push(format!("trust:{sender}"));
     cleanup.push(format!("rate:msg:{{{sender}}}:hour"));
     let day = chrono::Utc::now().timestamp() / 86_400;
@@ -3909,8 +3516,7 @@ async fn ord1_the_ack_the_stored_copy_and_a_retry_carry_one_order_position() {
 }
 
 /// A sealed send's acknowledgement carries the position its mailbox copy was stored with. A
-/// replay of the same envelope gets a new position, never the first one's: the first one's is
-/// older than any a delivery is answered with now and would tell the replay apart. Mutation:
+/// replay of the same envelope is stored and answered like any delivery, with a position of its own. Mutation:
 /// answer the sealed send with `Utc::now()`.
 #[tokio::test]
 #[serial]
@@ -3950,7 +3556,7 @@ async fn ord2_a_sealed_ack_carries_the_stored_position_and_a_replay_a_new_one() 
         .query_async(&mut conn)
         .await
         .expect("mailbox entries");
-    assert_eq!(stored.ids.len(), 1, "the replay writes nothing");
+    assert_eq!(stored.ids.len(), 2, "the replay is stored like a delivery");
     let payload: Vec<u8> = stored.ids[0].get("payload").expect("payload field");
     let envelope: construct_message::MessageEnvelope =
         rmp_serde::from_slice(&payload).expect("stored envelope");
@@ -3962,9 +3568,5 @@ async fn ord2_a_sealed_ack_carries_the_stored_position_and_a_replay_a_new_one() 
         position(&first)
     );
 
-    del(
-        &mut conn,
-        &[stream_key, sealed_marker(&recipient.to_string(), "", &tag)],
-    )
-    .await;
+    del(&mut conn, &[stream_key]).await;
 }

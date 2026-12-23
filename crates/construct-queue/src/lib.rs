@@ -3,24 +3,25 @@
 //! messages. MAXLEN and the seven-day age sweep own mailbox retention.
 
 mod cursor;
-mod dedup;
+
 mod delivery;
 mod gap;
 mod intake_generation;
 mod pow;
 mod push_outstanding;
 mod rate_limiting;
+mod scope;
 mod sessions;
 mod tokens;
 
 use cursor::StreamPosition;
 pub use cursor::{InvalidMailboxCursor, MailboxCursor};
-pub use dedup::{Dispatched, MessageDedupKey, dispatched_position};
 pub use delivery::{LiveStreams, MailboxUnavailable, MailboxWrites, live_channel, wakeup_channel};
 pub use gap::MailboxGap;
 pub use intake_generation::intake_generation_key;
 pub use pow::PowChallengeRecord;
 pub use push_outstanding::{PUSH_OUTSTANDING_TTL_SECONDS, push_outstanding_key};
+use scope::delivery_scope;
 pub use tokens::{
     BlocklistStanding, blocklist_standing, invalidated_token_key, revoked_device_key,
 };
@@ -41,21 +42,6 @@ pub use tokens::{
 /// on 2026-10-05 the literal won and became this constant. The week was the intended
 /// value all along, and the clients' key lifetimes were set against it.
 pub const MAILBOX_MAX_AGE_DAYS: u64 = 7;
-
-/// How long a delivery's idempotency marker (`msg:dedup:v2:…`) lives: as long as the mailbox may
-/// still hold the copy it stands for, so a retry of an accepted send finds it for the whole time
-/// the first copy waits there. A retry after that is a copy of a message no one can open.
-///
-/// It was 24 h until 2026-11-22 (vault todo 019, `decisions/store-and-forward-queue-hardening.md`
-/// phase A): a client that crashed after the server accepted and retried the next day wrote a
-/// second stream entry and sent a second push. Derived, not set: a shorter window reopens that,
-/// and a separate knob would let it drift from the sweep.
-///
-/// Sealed copies are covered too: their id comes from the sender's delivery tag
-/// (`construct_message::sealed_copy_id`). Until 2026-12-19 it was random, and a separate 24 h cache
-/// of tags, marked before the write, refused repeats.
-pub const MESSAGE_DEDUP_TTL_SECS: u64 =
-    MAILBOX_MAX_AGE_DAYS * construct_config::SECONDS_PER_DAY as u64;
 
 #[cfg(test)]
 mod tests;
@@ -379,8 +365,7 @@ impl MessageQueue {
 
         // A failed legacy write fails the send, as it always has: while
         // `MSG_MAILBOX_USER_WRITE` is on the user stream is the copy the dual-read still leans
-        // on, and the caller must not be told the message was accepted. `mark_message_dispatched`
-        // runs only after this returns `Ok`, so a retry is not a no-op.
+        // on, and the caller must not be told the message was accepted.
         if writes.user_stream == Some(false) {
             return Err(anyhow::Error::new(MailboxUnavailable)
                 .context("Failed to write the message to the recipient's user stream"));
@@ -409,7 +394,7 @@ impl MessageQueue {
     ///
     /// - No `device_id`: legacy user stream only.
     /// - With `device_id` (step 3 transitional dual-read): merge device stream + user
-    ///   stream, dedupe by `MessageDedupKey` (prefer device copy), order by Redis stream id
+    ///   stream, fold copies of one delivery (prefer the device copy), order by Redis stream id
     ///   as a time watermark, return at most `count` entries.
     ///
     /// IDs are unique only within a source. Opaque cursors carry both exclusive offsets;
@@ -592,21 +577,6 @@ impl MessageQueue {
         Ok(None)
     }
 
-    /// Whether this scoped delivery was already dispatched, and the position it was given.
-    pub async fn dispatched_position(&mut self, key: &MessageDedupKey) -> Result<Dispatched> {
-        dispatched_position(self.client.connection_mut(), key).await
-    }
-
-    /// Mark a scoped delivery as dispatched (idempotency key, `MESSAGE_DEDUP_TTL_SECS`), keeping
-    /// the order position it was given so a retry is answered with the same one.
-    pub async fn mark_message_dispatched(
-        &mut self,
-        key: &MessageDedupKey,
-        position: construct_message::OrderPosition,
-    ) -> Result<()> {
-        self.delivery().mark_message_dispatched(key, position).await
-    }
-
     /// Clone the internal Redis ConnectionManager for rate-limiting / caching operations.
     ///
     /// `ConnectionManager` is designed to be cloned — the clone shares the same underlying
@@ -731,7 +701,8 @@ impl MailboxPage {
 
 /// Merge device + user mailbox pages for transitional dual-read.
 ///
-/// Prefer the device copy within the same `MessageDedupKey` scope. Order by Redis stream id
+/// Prefer the device copy of one delivery (`delivery_scope`), and within a stream the first: a
+/// repeated send is a second entry, and it must not move the message. Order by Redis stream id
 /// (millisecond watermark). Corrupt/`None` envelopes keep their stream ids for
 /// cursor advance and never collide with a decoded envelope.
 ///
@@ -802,7 +773,7 @@ fn merge_mailbox_pages(
             horizon = Some(horizon.map_or(last, |h| h.min(last)));
         }
     }
-    // User first, then device overwrites: payload preference and dedup scope are unchanged.
+    // User first, then the device copy takes over. Within one stream the first entry stays.
     for (on_device, source) in [(false, user_msgs), (true, device_msgs)] {
         let rows = if on_device {
             &mut device_rows
@@ -826,7 +797,7 @@ fn merge_mailbox_pages(
                 continue;
             }
             let index = if let Some(env) = &envelope {
-                match by_scope.entry(MessageDedupKey::scope_for_envelope(env)) {
+                match by_scope.entry(delivery_scope(env)) {
                     Entry::Occupied(e) => *e.get(),
                     Entry::Vacant(e) => {
                         let index = candidates.len();
@@ -840,12 +811,15 @@ fn merge_mailbox_pages(
                 candidates.push(None); // Corrupt entries have distinct identities.
                 index
             };
-            candidates[index] = Some(Candidate {
-                id,
-                position,
-                envelope,
-                on_device,
-            });
+            let slot = &mut candidates[index];
+            if slot.as_ref().is_none_or(|kept| kept.on_device != on_device) {
+                *slot = Some(Candidate {
+                    id,
+                    position,
+                    envelope,
+                    on_device,
+                });
+            }
             rows.push(SourceRow {
                 position,
                 candidate: index,
@@ -878,7 +852,7 @@ fn merge_mailbox_pages(
     let (mut device_through, mut user_through) = (0, 0);
     // Consume only a contiguous prefix in each source. Nonrepresentative copies may be
     // skipped now: the representative's actual (source, ID) still blocks its component
-    // until delivered. This includes older retries in the SAME source, not only user twins.
+    // until delivered. This includes later repeats in the SAME source, not only user twins.
     // Thus duplicate-filled horizons can progress without losing the unissued representative.
     for rank in 0..=order.len() {
         for (on_device, rows, through, position) in [
@@ -1298,6 +1272,31 @@ mod mailbox_merge_tests {
         assert_eq!(received, ["legacy-only", "next", "own"]);
     }
 
+    /// A send repeated after a lost answer is a second entry. The reader gets the message once and
+    /// where it first stood, not after what was written in between. Mutation: let a later entry of
+    /// the same stream take over (`is_none_or(|_| true)`) — "a" moves to the end.
+    #[test]
+    fn a_repeated_send_keeps_the_place_of_its_first_copy() {
+        let mut again = env("a");
+        again.encrypted_payload = b"second copy".to_vec();
+        let source = vec![
+            ("100-0".into(), Some(env("a"))),
+            ("200-0".into(), Some(env("b"))),
+            ("300-0".into(), Some(again)),
+            ("400-0".into(), Some(env("c"))),
+        ];
+        for (device, user) in [
+            (source.clone(), vec![]),
+            (vec![], source.clone()),
+            (source.clone(), source.clone()),
+        ] {
+            let page = merge_mailbox_pages(device, user, 10, 20, "reader");
+            assert_eq!(ids(&page), ["a", "b", "c"]);
+            assert_eq!(page.entries[0].0, "100-0");
+            assert!(!page.has_more);
+        }
+    }
+
     #[test]
     fn same_source_retries_do_not_hold_a_prefix_behind_an_unissued_representative() {
         let source = vec![
@@ -1313,15 +1312,19 @@ mod mailbox_merge_tests {
                 (vec![], source.clone())
             };
             let first = read_fixture(&device, &user, MailboxCursor::default(), 2, "reader");
-            assert_eq!(ids(&first), ["b", "c"]);
+            assert_eq!(ids(&first), ["a", "b"]);
             let cursor = first.resume_cursor();
             assert_ne!(
                 cursor,
                 MailboxCursor::default(),
-                "the old a is covered by the unissued a at 300"
+                "what was delivered is behind the cursor"
             );
             let second = read_fixture(&device, &user, cursor, 2, "reader");
-            assert_eq!(ids(&second), ["a"], "the representative was not skipped");
+            assert_eq!(
+                ids(&second),
+                ["c", "a"],
+                "c was not skipped; the repeat on a later page is the client's to drop"
+            );
             assert!(!second.has_more);
         }
     }
