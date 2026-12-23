@@ -36,25 +36,30 @@ pub(crate) fn wake_push(
         .then(|| WakePush::new(active.to_vec(), offline, unaddressed))
 }
 
-/// Look up active device IDs for a recipient.
-/// Returns an empty Vec on error so callers fall back to the user-level stream.
-pub(crate) async fn fetch_recipient_device_ids_for_user(
-    db_pool: &construct_db::DbPool,
+/// The recipient's active devices, for the fan-out.
+///
+/// A failed read is not an account without devices. While the account mailbox is written
+/// (`MSG_MAILBOX_USER_WRITE`) the send goes on with no devices and that mailbox holds the message.
+/// Without it there is nowhere to write, so the sender is asked to send again
+/// ([`construct_queue::MailboxUnavailable`]). An id that is not a UUID names nobody.
+pub(crate) async fn recipient_devices(
+    ctx: &MessagingServiceContext,
     recipient_id: &str,
-) -> Vec<String> {
+) -> anyhow::Result<Vec<String>> {
     let Ok(uid) = Uuid::parse_str(recipient_id) else {
-        return vec![];
+        return Ok(Vec::new());
     };
-    match construct_db::get_active_device_ids(db_pool, &uid).await {
-        Ok(devices) => devices,
-        Err(e) => {
+    match construct_db::get_active_device_ids(&ctx.db_pool, &uid).await {
+        Ok(devices) => Ok(devices),
+        Err(e) if ctx.config.messaging.mailbox_user_write => {
             tracing::warn!(
                 error = %e,
                 recipient_hash = %construct_config::log_id(recipient_id),
                 "Failed to fetch recipient devices for fan-out",
             );
-            vec![]
+            Ok(Vec::new())
         }
+        Err(e) => Err(e.context(construct_queue::MailboxUnavailable)),
     }
 }
 
@@ -82,12 +87,12 @@ impl DeviceTargets {
     /// The routing set: what the caller knew, or one read of the account's active devices.
     pub(crate) async fn resolve(
         self,
-        db_pool: &construct_db::DbPool,
+        ctx: &MessagingServiceContext,
         recipient_id: &str,
-    ) -> Vec<String> {
+    ) -> anyhow::Result<Vec<String>> {
         match self {
-            Self::Known(devices) => devices,
-            Self::LookUp => fetch_recipient_device_ids_for_user(db_pool, recipient_id).await,
+            Self::Known(devices) => Ok(devices),
+            Self::LookUp => recipient_devices(ctx, recipient_id).await,
         }
     }
 }
@@ -321,7 +326,7 @@ pub async fn dispatch_envelope(
         }
     }
 
-    let active_devices = targets.resolve(&app_context.db_pool, recipient_id).await;
+    let active_devices = targets.resolve(app_context, recipient_id).await?;
     let (device_ids, routing) =
         select_target_devices(&active_devices, envelope.recipient_device.as_deref());
     MSG_DELIVERY_ROUTING_TOTAL
@@ -534,7 +539,7 @@ mod tests {
 
     #[test]
     fn a_named_device_never_shrinks_an_empty_active_set_into_a_delivery() {
-        // `fetch_recipient_device_ids_for_user` returns an empty vec both for a DB error and
+        // While the account mailbox is written, `recipient_devices` is empty both for a DB error and
         // for a user with no devices, and the two are indistinguishable here. Neither
         // may become "deliver to the device the sender named" on the sender's word:
         // that would let a lookup failure invent a mailbox. Empty stays empty, and

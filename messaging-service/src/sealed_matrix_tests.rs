@@ -36,6 +36,7 @@ use crate::token_redeem::{TokenRedeemResult, redeem_token_checked};
 
 mod cursors;
 mod mailbox_outage;
+mod no_account_mailbox;
 mod retry;
 
 #[cfg(all(unix, feature = "allocation-profile"))]
@@ -415,8 +416,7 @@ async fn stored_and_delivered(
     let page = h
         .ctx
         .queue
-        .lock()
-        .await
+        .clone()
         .read_mailbox_messages(&recipient.to_string(), Some("reader"), None, None, 50)
         .await
         .expect("mailbox page");
@@ -3200,6 +3200,61 @@ async fn a2_auth_fails_closed_when_only_the_device_revocation_cannot_be_read() {
         extract_authed_identity(&bearer(&plain), &h.ctx).await,
         Ok((user, None))
     );
+}
+
+/// Leave one dispatch suspended after submitting its writes. The connection driver
+/// keeps running, so Redis can confirm the first XADD independently of that task.
+async fn during_another_delivery<T>(h: &TestHarness, other: impl Future<Output = T>) -> T {
+    use crate::core::{DeviceTargets, dispatch_envelope};
+    use std::time::Duration;
+    use tokio::time::timeout;
+
+    let recipient = uuid::Uuid::new_v4();
+    // A control envelope with known targets has no earlier I/O before the mailbox.
+    let envelope = construct_message::MessageEnvelope::new_key_sync(
+        uuid::Uuid::new_v4().to_string(),
+        recipient.to_string(),
+    );
+    let mut first = std::pin::pin!(dispatch_envelope(
+        &h.ctx,
+        envelope,
+        None,
+        DeviceTargets::Known(Vec::new()),
+    ));
+    tokio::select! {
+        biased;
+        result = &mut first => panic!("expected a pending write, got {result:?}"),
+        () = std::future::ready(()) => {}
+    }
+    // XLEN follows the write on the same connection. No polling or timing guess.
+    let mut conn = h.ctx.queue.clone_redis_connection();
+    assert_eq!(
+        stream_len(&mut conn, &recipient).await,
+        1,
+        "the suspended dispatch must have written its envelope"
+    );
+
+    let result = timeout(Duration::from_secs(5), other).await;
+    first.await.expect("first delivery");
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
+    result.expect("unrelated work waited for the first dispatch to resume")
+}
+
+/// A send to another account must finish even if the first writer has not resumed.
+#[tokio::test]
+#[serial]
+async fn d7_one_mailbox_writer_cannot_hold_up_another_recipient() {
+    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
+        return;
+    };
+    let recipient = uuid::Uuid::new_v4();
+    let tag = random_bytes32();
+    let sealed = build_sealed_envelope(&recipient, &tag, None, None);
+    let response = during_another_delivery(&h, dispatch_sealed_sender(&h.ctx, &sealed)).await;
+    assert!(response.expect("second delivery").success);
+    let mut conn = h.ctx.redis_conn.clone();
+    assert_eq!(stream_len(&mut conn, &recipient).await, 1);
+    del(&mut conn, &[format!("delivery:offline:{recipient}")]).await;
 }
 
 /// Authentication can proceed while another delivery waits for its mailbox reply.

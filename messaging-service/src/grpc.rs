@@ -1051,9 +1051,9 @@ impl MessagingService for MessagingGrpcService {
         // reads that stream, and `MSG_MAILBOX_USER_WRITE=0` would make KEY_SYNC undeliverable
         // without a single error — the flag exists to be flipped by ops, so this cannot
         // depend on it staying on.
-        let device_ids =
-            core::fetch_recipient_device_ids_for_user(&self.context.db_pool, &recipient_user_id)
-                .await;
+        let device_ids = core::recipient_devices(&self.context, &recipient_user_id)
+            .await
+            .map_err(dispatch_status)?;
         let mut queue = self.context.queue.clone();
         queue
             .write_message_to_device_streams(&recipient_user_id, &device_ids, &envelope)
