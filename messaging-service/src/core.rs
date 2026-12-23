@@ -42,14 +42,17 @@ pub(crate) fn wake_push(
 /// (`MSG_MAILBOX_USER_WRITE`) the send goes on with no devices and that mailbox holds the message.
 /// Without it there is nowhere to write, so the sender is asked to send again
 /// ([`construct_queue::MailboxUnavailable`]). An id that is not a UUID names nobody.
+///
+/// `named` is the device the send names: the list is never older than that device.
 pub(crate) async fn recipient_devices(
     ctx: &MessagingServiceContext,
     recipient_id: &str,
+    named: Option<&str>,
 ) -> anyhow::Result<Vec<String>> {
     let Ok(uid) = Uuid::parse_str(recipient_id) else {
         return Ok(Vec::new());
     };
-    match construct_db::get_active_device_ids(&ctx.db_pool, &uid).await {
+    match ctx.routes.devices(&ctx.db_pool, &uid, named).await {
         Ok(devices) => Ok(devices),
         Err(e) if ctx.config.messaging.mailbox_user_write => {
             tracing::warn!(
@@ -74,7 +77,8 @@ pub(crate) async fn recipient_devices(
 /// A sender could name a device that this list does not have (revoked or re-registered between the
 /// bundle fetch and the send). That case is unchanged and still lands on
 /// [`select_target_devices`]'s `unknown_device` fallback: what is handed over is a fresher reading
-/// of the same account, not a cache.
+/// of the same account, and a remembered list that lacks the named device is read again
+/// ([`crate::routes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceTargets {
     /// Nobody has read them: dispatch asks.
@@ -89,10 +93,11 @@ impl DeviceTargets {
         self,
         ctx: &MessagingServiceContext,
         recipient_id: &str,
+        named: Option<&str>,
     ) -> anyhow::Result<Vec<String>> {
         match self {
             Self::Known(devices) => Ok(devices),
-            Self::LookUp => recipient_devices(ctx, recipient_id).await,
+            Self::LookUp => recipient_devices(ctx, recipient_id, named).await,
         }
     }
 }
@@ -326,7 +331,13 @@ pub async fn dispatch_envelope(
         }
     }
 
-    let active_devices = targets.resolve(app_context, recipient_id).await?;
+    let active_devices = targets
+        .resolve(
+            app_context,
+            recipient_id,
+            envelope.recipient_device.as_deref(),
+        )
+        .await?;
     let (device_ids, routing) =
         select_target_devices(&active_devices, envelope.recipient_device.as_deref());
     MSG_DELIVERY_ROUTING_TOTAL

@@ -38,6 +38,7 @@ mod cursors;
 mod mailbox_outage;
 mod no_account_mailbox;
 mod retry;
+mod route_cache;
 
 #[cfg(all(unix, feature = "allocation-profile"))]
 mod allocation_profile;
@@ -289,6 +290,7 @@ async fn build_harness_on(
         token_issuer_key: Some(token_issuer_key),
         token_enc_static_secret: Some(token_enc_secret.clone()),
         wakeups,
+        routes: crate::routes::Routes::start("", 0),
     });
 
     Some(TestHarness {

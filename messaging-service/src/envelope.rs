@@ -285,6 +285,13 @@ pub(crate) async fn dispatch_sealed_sender(
     // Resolve it to the internal UUID, then keep all delivery and recipient-bound credential
     // logic UUID-based.
     let addressed_by_key = recipient_address.starts_with("ed25519:");
+    // The one device this envelope was encrypted for, when the sender named it.
+    // Empty means "every active device of the recipient", which is what every sealed
+    // envelope meant before the field existed — and why a second device in one account
+    // received ciphertext it could not decrypt and a certificate it could not unseal.
+    // Same normaliser as the unsealed ingress path — one rule, one place.
+    let recipient_device = core::normalize_device_id(&sealed_inner.recipient_device);
+
     // A key no account here has is charged and answered as one an account has (todo/266): the
     // intake check and the token gate below run against the address itself, a keyspace nobody
     // publishes to and nobody is delivered to, and only then is the envelope dropped. Until
@@ -298,7 +305,13 @@ pub(crate) async fn dispatch_sealed_sender(
         let Some(route_id) = parsed.route_id() else {
             anyhow::bail!("Sealed recipient address did not produce a route_id");
         };
-        match construct_db::get_route(&context.db_pool, route_id.as_str())
+        match context
+            .routes
+            .by_key(
+                &context.db_pool,
+                route_id.as_str(),
+                recipient_device.as_deref(),
+            )
             .await
             .context(construct_queue::MailboxUnavailable)?
         {
@@ -458,17 +471,12 @@ pub(crate) async fn dispatch_sealed_sender(
         });
     }
 
-    // The one device this envelope was encrypted for, when the sender named it.
-    // Empty means "every active device of the recipient", which is what every sealed
-    // envelope meant before the field existed — and why a second device in one account
-    // received ciphertext it could not decrypt and a certificate it could not unseal.
-    // Same normaliser as the unsealed ingress path — one rule, one place.
-    let recipient_device = core::normalize_device_id(&sealed_inner.recipient_device);
-
     // Past this point the recipient is a UUID whether or not it was addressed by one.
     let active_devices = match route_devices {
         Some(devices) => devices,
-        None => core::recipient_devices(context, &recipient_id).await?,
+        None => {
+            core::recipient_devices(context, &recipient_id, recipient_device.as_deref()).await?
+        }
     };
     let names_a_device_of_recipient = addressed_by_key
         && core::names_a_device_of(

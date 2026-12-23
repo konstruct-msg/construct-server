@@ -382,6 +382,22 @@ pub static MSG_MAILBOX_READ_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Failed to register MSG_MAILBOX_READ_TOTAL metric")
 });
 
+/// Lookups of a recipient's account and devices on the send path, by where the answer came from.
+///
+/// `database` is the query load that `RouteLookupsHigh` watches: it says when to set
+/// `MSG_ROUTE_CACHE_ACCOUNTS`. With it set, `memory` against `database` is the hit share, and
+/// `memory` standing still means the membership announcements are not heard.
+pub static MSG_ROUTE_LOOKUP_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        opts!(
+            "construct_msg_route_lookup_total",
+            "Lookups of a recipient's account and devices, by source of the answer"
+        ),
+        &["source"]
+    )
+    .expect("Failed to register MSG_ROUTE_LOOKUP_TOTAL metric")
+});
+
 /// Delivered mailbox entries that the **device** stream did not have — they survived
 /// only because the legacy user stream is still read.
 ///
@@ -883,6 +899,9 @@ pub fn init_registry() {
     Lazy::force(&SIGNALING_SDP_REFUSED_TOTAL);
     Lazy::force(&MSG_MAILBOX_READ_TOTAL);
     Lazy::force(&MSG_MAILBOX_WRITE_TOTAL);
+    for source in ["memory", "database"] {
+        MSG_ROUTE_LOOKUP_TOTAL.with_label_values(&[source]);
+    }
     // Both children, for the same reason as the two sets below, and with more at stake than
     // either. This is the gate for `MSG_MAILBOX_USER_WRITE=0`, a flag that drops every message
     // this counter would have caught — and its increment sits behind `if page.user_only > 0`, so

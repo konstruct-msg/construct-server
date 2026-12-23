@@ -492,6 +492,20 @@ groups:
             crypto is not the workload here, so CPU pressure usually means something
             is looping.
 
+      # A lookup is one query. Two cores shared with the load generator answered 41k of them a
+      # second (vault todo 382), so this is a quarter of what the smallest host can do.
+      - alert: RouteLookupsHigh
+        expr: sum(rate(construct_msg_route_lookup_total{source="database"}[5m])) > 10000
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Postgres answers more than 10k recipient lookups a second"
+          description: >
+            Set MSG_ROUTE_CACHE_ACCOUNTS to the number of accounts written to in an hour and
+            recreate messaging. Already set: either it is smaller than that, or messaging logs
+            "Membership announcements are not heard" and reads everything from Postgres.
+
       - alert: PostgresConnectionsHigh
         expr: >
           sum(pg_stat_activity_count) / max(pg_settings_max_connections) > 0.70
