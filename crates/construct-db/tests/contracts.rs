@@ -1065,7 +1065,7 @@ async fn every_change_of_a_delivery_route_is_announced_and_nothing_else() {
         ),
         (
             "written, not changed",
-            "UPDATE devices SET is_active = TRUE WHERE device_id = $1",
+            "UPDATE devices SET is_active = is_active WHERE device_id = $1",
             vec![],
         ),
         (
