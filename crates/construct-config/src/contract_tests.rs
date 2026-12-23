@@ -89,7 +89,7 @@ fn queue_slice_uses_the_mailbox_settings_from_env() {
         assert_eq!(queue.redis_url, "redis://queue.test:6380/3");
         assert_eq!(queue.delivery_queue_prefix, "test:queue-slice");
         assert_eq!(queue.queue_maxlen_standard, 137);
-        assert!(!queue.mailbox_user_write);
+        assert!(queue.mailbox_user_write);
         return;
     }
     run(
@@ -98,8 +98,23 @@ fn queue_slice_uses_the_mailbox_settings_from_env() {
             ("REDIS_URL", "redis://queue.test:6380/3".into()),
             ("DELIVERY_QUEUE_PREFIX", "test:queue-slice".into()),
             ("MSG_QUEUE_MAXLEN_STANDARD", "137".into()),
-            ("MSG_MAILBOX_USER_WRITE", "0".into()),
+            ("MSG_MAILBOX_USER_WRITE", "1".into()),
         ],
+        "",
+    );
+}
+
+/// Mutation: write it by default.
+#[test]
+fn the_account_mailbox_is_written_only_when_asked_for() {
+    if child() {
+        let config = Config::from_env_for(SecretNeeds::GATEWAY).expect("valid fixture");
+        assert!(!config.queue_config().mailbox_user_write);
+        return;
+    }
+    run(
+        "the_account_mailbox_is_written_only_when_asked_for",
+        &[],
         "",
     );
 }

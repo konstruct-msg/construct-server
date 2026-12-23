@@ -337,10 +337,11 @@ Capacity backstops: `MAXLEN ~` on XADD (`MSG_QUEUE_MAXLEN_STANDARD`, default 10_
 (7 days, `MAILBOX_MAX_AGE_DAYS` — the window the clients keep keys for). A short session re-delivers; the client
 dedups by `message_id`. Worst case is redelivery, not unrecoverable drop from a bad cursor.
 
-**Step 4 cutover:** `MSG_MAILBOX_USER_WRITE` (default `1`) still writes the legacy user
-stream alongside per-device. Flip to `0` only after
-`construct_msg_mailbox_user_only_entries_total` is flat zero for 7 days (see AGENTS.md /
-minimal-server-delivery). Rollback = set the flag back to `1`.
+**Step 4 cutover:** `MSG_MAILBOX_USER_WRITE` is off by default: a send writes the devices' own
+streams and is accepted only when every one of them took its copy. `1` is the rollback and writes
+the legacy user stream as well. The user stream is still read, for entries written before the
+cutover; that read goes once the flag has been off for 7 days and
+`construct_msg_mailbox_user_only_entries_total` stayed flat.
 
 **Wake push:** `dispatch_envelope` sends APNs `new_message` only to the devices the envelope was
 written to that hold **no** live MessageStream (no subscriber on `inbox:live:{user}:{device}`).

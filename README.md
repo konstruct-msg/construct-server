@@ -71,8 +71,8 @@ Delivery invariants:
 - Retention is handled by `XADD MAXLEN ~` plus the age sweep.
 - A device with a live `MessageStream` is woken by Redis pub/sub; the `new_message`
   push goes only to the devices written to that hold none.
-- `MSG_MAILBOX_USER_WRITE` controls legacy user-stream writes during cutover.
-  When it is disabled, failure to write a target stream is a hard error.
+- A send writes the devices' own streams and is accepted only when each took its copy.
+  `MSG_MAILBOX_USER_WRITE=1` (rollback, off by default) also writes the legacy user stream.
 - Mailbox payloads are written with `rmp_serde::encode::to_vec_named` and read
   with `rmp_serde::from_slice`.
 
