@@ -73,7 +73,7 @@ pub enum Dispatched {
 
 // One anonymous high-water mark per Redis primary. It survives messaging restarts and
 // must be retained with the mailboxes. Even a failed dispatch can leave a gap here.
-// Return an integer over RESP; Lua's default tostring rounds epoch microseconds.
+// Redis 7 preserves numeric command arguments. Lua tostring rounds epoch microseconds.
 const ORDER_CLOCK: &str = "msg:order:us";
 static LOOKUP: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
     redis::Script::new(
@@ -93,7 +93,7 @@ local now = t[1] * 1000000 + t[2]
 local last = tonumber(redis.call('GET', KEYS[1]) or '0')
 local stamp = math.max(now, last + 1)
 if stamp >= 9007199254740992 then return redis.error_reply('order clock overflow') end
-redis.call('SET', KEYS[1], string.format('%.0f', stamp))
+redis.call('SET', KEYS[1], stamp)
 return {prior, stamp}
 "#,
     )
