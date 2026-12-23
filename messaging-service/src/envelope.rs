@@ -315,8 +315,7 @@ pub(crate) async fn dispatch_sealed_sender(
     };
 
     // ── Privacy Pass token redemption (stealth-sealed-sender-v2 Phase 1) ───
-    // Redeem before dispatch, which is where a repeated copy is recognised. The existing retry
-    // contract spends a fresh token on each attempt
+    // Redeem before dispatch. The existing retry contract spends a fresh token on each attempt
     // (decisions/sealed-sender-anti-abuse-economics.md): even a failed write does not refund a
     // nonce. t2 in sealed_matrix_tests holds this ordering.
     // What the sender is told about its intake tag. Unspecified while the policy is off: no
@@ -619,9 +618,7 @@ mod tests {
 #[cfg(test)]
 mod order_position_tests {
     use super::convert_envelope_to_proto;
-    use crate::core::position_for_retry;
     use construct_message::{MessageEnvelope, OrderPosition};
-    use construct_queue::Dispatched;
 
     const POSITION: OrderPosition = OrderPosition {
         server_ms: 1_797_076_502_546,
@@ -682,19 +679,5 @@ mod order_position_tests {
                 None
             );
         }
-    }
-
-    /// A retry of a committed send is answered with the first send's position, a first send with
-    /// none (it takes its own), and a retry whose marker predates positions with a new one.
-    /// Mutation: answer `Dispatched::Yes(Some(_))` with a fresh stamp.
-    #[test]
-    fn a_retry_is_answered_with_the_first_sends_position() {
-        assert_eq!(position_for_retry(Dispatched::No), None);
-        assert_eq!(
-            position_for_retry(Dispatched::Yes(Some(POSITION))),
-            Some(POSITION)
-        );
-        let fresh = position_for_retry(Dispatched::Yes(None)).expect("a retry is answered");
-        assert!(fresh > POSITION, "a new position comes from the clock now");
     }
 }

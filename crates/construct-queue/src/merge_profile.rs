@@ -111,9 +111,9 @@ fn cases(payload: usize) -> Vec<Case> {
                 .map(|i| row(2 * i + 1, own(i % 10)))
                 .collect(),
             user: (0..PER_SOURCE).map(|i| row(2 * i, own(i % 10))).collect(),
-            // The user read ends at 198; the last id's device copy at 199 waits behind it.
-            expect: (9, 0, 0, true),
-            heap: (10, 99_280),
+            // The first copies stand at 1..=19, well inside the page; the later ones add nothing.
+            expect: (10, 0, 0, true),
+            heap: (10, 99_688),
         },
         Case {
             name: "sibling-only 0+100",
@@ -207,7 +207,7 @@ fn profile_mailbox_merge() {
                         let e = e.as_ref().unwrap();
                         // Sibling rows of the user stream are skipped before they are hashed.
                         if e.recipient_device.as_deref() == Some(READER) {
-                            black_box(MessageDedupKey::scope_for_envelope(black_box(e)));
+                            black_box(delivery_scope(black_box(e)));
                         }
                     }
                     t_scope += t.elapsed();

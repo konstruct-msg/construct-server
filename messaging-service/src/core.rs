@@ -9,7 +9,7 @@ use anyhow::Context;
 use construct_message::MessageEnvelope;
 use construct_metrics::{
     MESSAGE_DELIVERY_TIME, MESSAGES_SENT_TOTAL, MSG_DELIVERY_ROUTING_TOTAL,
-    MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL, record_abuse_fail_open,
+    MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL,
 };
 
 /// The wake push for one dispatched envelope, or `None` when nobody needs one.
@@ -259,21 +259,6 @@ pub(crate) fn stamp_order_position() -> construct_message::OrderPosition {
     position
 }
 
-/// The position a dispatch is answered with, from what the dedup marker says about an earlier one:
-/// the stored position for a retry, so the sender keeps the place the first send was given; `None`
-/// when nothing was committed and this dispatch takes a new one. A marker written before markers
-/// held positions has none to give: the retry gets a new one, as every retry did before.
-pub(crate) fn position_for_retry(
-    dispatched: construct_queue::Dispatched,
-) -> Option<construct_message::OrderPosition> {
-    match dispatched {
-        construct_queue::Dispatched::No => None,
-        construct_queue::Dispatched::Yes(stored) => {
-            Some(stored.unwrap_or_else(stamp_order_position))
-        }
-    }
-}
-
 /// Dispatch a pre-built MessageEnvelope to the recipient's Redis offline stream.
 ///
 /// Used by the gRPC path where the envelope is constructed without going
@@ -283,9 +268,12 @@ pub(crate) fn position_for_retry(
 /// answer; see [`DeviceTargets`].
 ///
 /// Returns the message's order position: stamped here once, written into every mailbox copy, and
-/// the one value the sender's acknowledgement carries. A retry of a committed delivery gets the
-/// position the first dispatch was given; a message dropped because its sender is blocked gets one
-/// too, so the sender's answer does not tell it apart from a delivery.
+/// the one value the sender's acknowledgement carries. A message dropped because its sender is
+/// blocked gets one too, so the sender's answer does not tell it apart from a delivery.
+///
+/// A repeated send is written again: the recipient's core drops the second copy by its id, which it
+/// remembers longer than the mailbox holds a message. The server keeps no history of sends
+/// (construct-docs `decisions/the-recipient-recognises-a-repeat.md`).
 pub async fn dispatch_envelope(
     app_context: &MessagingServiceContext,
     mut envelope: MessageEnvelope,
@@ -298,9 +286,6 @@ pub async fn dispatch_envelope(
     let sender_id = &envelope.sender_id;
     let recipient_id = &envelope.recipient_id;
 
-    // Idempotency: reject duplicate message_ids (client retry with same UUID; a sealed copy's id
-    // comes from its sender's tag). Receipt and control envelopes are excluded — they are
-    // server-generated.
     use construct_message::MessageType;
     let is_user_message = matches!(
         envelope.message_type,
@@ -309,50 +294,6 @@ pub async fn dispatch_envelope(
             | MessageType::SenderSync
             | MessageType::SealedSender
     );
-    let dedup_key = construct_queue::MessageDedupKey::new(
-        sender_id,
-        recipient_id,
-        envelope.recipient_device.as_deref(),
-        message_id,
-    );
-
-    // Dedup EXISTS is a fast path only. The SETEX that makes a retry a no-op
-    // happens *after* the mailbox XADD — marking first turned a write failure
-    // into an idempotent success (ACK without a stream entry).
-    if is_user_message {
-        let mut conn = app_context.redis_conn.clone();
-        match construct_queue::dispatched_position(&mut conn, &dedup_key).await {
-            Ok(dispatched) => {
-                if let Some(position) = position_for_retry(dispatched) {
-                    tracing::debug!(
-                        message_id = %message_id,
-                        "Duplicate message_id — skipping (idempotent retry)",
-                    );
-                    let path = if envelope.is_sealed_sender {
-                        "sealed"
-                    } else {
-                        "dispatch"
-                    };
-                    construct_metrics::MSG_DEDUP_HIT_TOTAL
-                        .with_label_values(&[path])
-                        .inc();
-                    // Anyone holding the bytes can repeat a sealed send, and the first position
-                    // is older than any a delivery is answered with now: it would tell them the
-                    // copy had been delivered. They get a new one.
-                    return Ok(if envelope.is_sealed_sender {
-                        stamp_order_position()
-                    } else {
-                        position
-                    });
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to check dedup key — proceeding anyway");
-                record_abuse_fail_open("dispatch_dedup");
-            }
-        }
-    }
-
     let position = stamp_order_position();
     envelope.order_position = Some(position);
 
@@ -403,18 +344,6 @@ pub async fn dispatch_envelope(
         .write_message_to_device_streams(recipient_id, &device_ids, &envelope)
         .await
         .context("Failed to deliver message")?;
-    if is_user_message {
-        // Commit the idempotency key only after the stream entry exists. A
-        // SETEX failure here can double-deliver on retry — better than
-        // ACK-without-write. Log and proceed: the mailbox is the source of
-        // truth.
-        if let Err(e) = queue.mark_message_dispatched(&dedup_key, position).await {
-            tracing::warn!(
-                error = %e,
-                "Failed to mark message dispatched after mailbox write — retry may duplicate",
-            );
-        }
-    }
     if write_user {
         MSG_MAILBOX_WRITE_TOTAL.with_label_values(&["user"]).inc();
     }

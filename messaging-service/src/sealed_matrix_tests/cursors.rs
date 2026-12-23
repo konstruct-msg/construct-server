@@ -244,15 +244,7 @@ async fn sealed_stream_send_does_not_dispatch() {
         .query_async(&mut conn)
         .await
         .unwrap();
-    del(
-        &mut conn,
-        &[
-            mailbox,
-            window,
-            sealed_marker(&recipient.to_string(), "", &tag),
-        ],
-    )
-    .await;
+    del(&mut conn, &[mailbox, window]).await;
     cleanup_sender(&mut conn, &sender).await;
 
     assert_eq!(

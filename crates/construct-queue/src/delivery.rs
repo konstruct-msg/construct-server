@@ -566,26 +566,6 @@ impl<'a> DeliveryManager<'a> {
         ))
     }
 
-    // ── Message deduplication ────────────────────────────────────────────────
-
-    /// Mark the scoped delivery as dispatched to prevent duplicate delivery, for as long as the
-    /// mailbox keeps the copy (`MESSAGE_DEDUP_TTL_SECS`).
-    pub(crate) async fn mark_message_dispatched(
-        &mut self,
-        key: &crate::MessageDedupKey,
-        position: construct_message::OrderPosition,
-    ) -> Result<()> {
-        self.client
-            .set_ex(
-                key.as_str(),
-                position.to_marker(),
-                crate::MESSAGE_DEDUP_TTL_SECS,
-            )
-            .await
-            .context("Failed to mark message as dispatched")?;
-        Ok(())
-    }
-
     /// Delete `user_id`'s user stream and every `{user_id}:{device}` stream.
     /// Returns the number of keys removed.
     pub(crate) async fn delete_mailbox(&mut self, user_id: &str) -> Result<u64> {
