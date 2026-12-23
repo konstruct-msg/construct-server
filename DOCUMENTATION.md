@@ -257,7 +257,7 @@ Client sends SealedSenderEnvelope
         │    sealed_inner opaquely to the recipient's home server. Nothing below runs
         │    on this branch — the home server checks it
         ├─ decode SealedInner; resolve the recipient (an `ed25519:<hex>` key address
-        │    → route_id → UUID via get_user_by_route_id)
+        │    → route_id → UUID via get_user_id_by_route_id)
         ├─ intake credential check (intake.rs) — contact traffic vouched by the
         │    recipient may owe no token (construct-docs
         │    decisions/contact-traffic-is-vouched-not-purchased.md)

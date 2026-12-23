@@ -340,21 +340,14 @@ pub async fn backfill_account_addresses(pool: &DbPool) -> Result<u64> {
     Ok(changed)
 }
 
-/// Find a user by their route_id (64 hex chars, Epic E).
-pub async fn get_user_by_route_id(pool: &DbPool, route_id: &str) -> Result<Option<User>> {
-    let user = sqlx::query_as::<_, User>(
-        r#"
-        SELECT id, username_hash, recovery_public_key, identity_public_key,
-               identity_key_type, route_id, last_recovery_at, primary_device_id
-        FROM users
-        WHERE route_id = $1
-        "#,
+/// Resolve a sealed delivery address without fetching the account's keys or profile.
+pub async fn get_user_id_by_route_id(pool: &DbPool, route_id: &str) -> Result<Option<Uuid>> {
+    Ok(
+        sqlx::query_scalar("SELECT id FROM users WHERE route_id = $1")
+            .bind(route_id)
+            .fetch_optional(pool)
+            .await?,
     )
-    .bind(route_id)
-    .fetch_optional(pool)
-    .await?;
-
-    Ok(user)
 }
 
 /// Check if `user_id` has enabled discoverable search (`searchable = TRUE`).

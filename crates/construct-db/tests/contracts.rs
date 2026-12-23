@@ -361,7 +361,7 @@ async fn active_device_ids_are_the_set_the_full_rows_named() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn route_lookup_returns_the_exact_account_and_directory_fields() {
+async fn route_lookup_resolves_the_exact_account_without_reading_directory_fields() {
     let db = Database::new(&MIGRATIONS).await;
     let (a, b) = (user(&db.pool).await, user(&db.pool).await);
     let d = device(&db.pool, a).await;
@@ -370,22 +370,6 @@ async fn route_lookup_returns_the_exact_account_and_directory_fields() {
     let route = route.as_str();
     sqlx::query("UPDATE users SET route_id=$1,identity_key_type=3,identity_public_key=$2,primary_device_id=$3 WHERE id=$4")
         .bind(route).bind(&key).bind(&d).bind(a).execute(&db.pool).await.unwrap();
-    let row = get_user_by_route_id(&db.pool, route)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.id, a);
-    assert_eq!(row.identity_key_type, 3);
-    assert_eq!(row.identity_public_key, Some(key));
-    assert_eq!(row.route_id.as_deref(), Some(route));
-    assert_eq!(row.primary_device_id.as_deref(), Some(d.as_str()));
-    assert!(
-        get_user_by_route_id(&db.pool, &"f".repeat(64))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(get_user_by_route_id(&db.pool, "").await.unwrap().is_none());
     let duplicate = sqlx::query("UPDATE users SET route_id=$1 WHERE id=$2")
         .bind(route)
         .bind(b)
@@ -396,6 +380,32 @@ async fn route_lookup_returns_the_exact_account_and_directory_fields() {
         duplicate.as_database_error().unwrap().code().as_deref(),
         Some("23505")
     );
+
+    let row = get_user_by_id(&db.pool, &a).await.unwrap().unwrap();
+    assert_eq!(row.identity_key_type, 3);
+    assert_eq!(row.identity_public_key, Some(key));
+    assert_eq!(row.route_id.as_deref(), Some(route));
+    assert_eq!(row.primary_device_id.as_deref(), Some(d.as_str()));
+
+    // Limit the router to its two columns in this isolated schema. Reading
+    // account keys or the full row must fail even when the caller uses only id.
+    sqlx::raw_sql(
+        "ALTER TABLE users RENAME TO accounts;
+         CREATE VIEW users AS SELECT route_id, id FROM accounts",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    assert_eq!(
+        get_user_id_by_route_id(&db.pool, route).await.unwrap(),
+        Some(a)
+    );
+    for missing in ["f".repeat(64), String::new()] {
+        assert_eq!(
+            get_user_id_by_route_id(&db.pool, &missing).await.unwrap(),
+            None
+        );
+    }
     db.cleanup().await;
 }
 
