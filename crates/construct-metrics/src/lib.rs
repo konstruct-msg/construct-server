@@ -383,13 +383,13 @@ pub static MSG_MAILBOX_READ_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 });
 
 /// Delivered mailbox entries that the **device** stream did not have — they survived
-/// only because the legacy user stream is still written and still read.
+/// only because the legacy user stream is still read.
 ///
-/// This is the gate for `MSG_MAILBOX_USER_WRITE=0`, and `MSG_MAILBOX_READ_TOTAL` is not:
-/// counting reads that *used* dual-read says clients send a `device_id`, and says nothing
-/// about whether the device streams are complete. Completeness is the entire question,
-/// because every message counted here is one the cutover would drop. Flip the flag only
-/// after this has been flat zero for the gate window.
+/// This is the gate for removing that read (and was the gate for no longer writing the stream,
+/// `MSG_MAILBOX_USER_WRITE`), and `MSG_MAILBOX_READ_TOTAL` is not: counting reads that *used*
+/// dual-read says clients send a `device_id`, and says nothing about whether the device streams
+/// are complete. Completeness is the entire question, because every message counted here is one
+/// that would be lost without the read.
 pub static MSG_MAILBOX_USER_ONLY_ENTRIES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         opts!(

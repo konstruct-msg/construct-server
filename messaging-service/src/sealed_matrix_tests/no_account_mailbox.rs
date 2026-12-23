@@ -130,3 +130,85 @@ async fn m3_an_unreadable_directory_queues_the_send() {
         assert_eq!((by_id, stored), expected, "{account_mailbox}");
     }
 }
+
+/// An identified send and a KEY_SYNC name no device: each active device gets a copy of its own.
+/// Mutation: write only the first device.
+#[tokio::test]
+#[serial]
+async fn m4_a_send_that_names_no_device_reaches_every_device() {
+    let Some(h) = harness(false, true).await else {
+        return;
+    };
+    let (user, devices, _) = account_addressed_by_key(&h).await;
+    let (sender, device) = (uuid::Uuid::new_v4(), random_device());
+    let sent = unary_send(
+        &h,
+        sender,
+        &device,
+        direct_envelope(&sender, &user, vec![1], None),
+    )
+    .await;
+    let mut request = tonic::Request::new(
+        construct_server_shared::shared::proto::services::v1::RequestKeySyncRequest {
+            recipient_user_id: user.to_string(),
+        },
+    );
+    let (token, _, _) = h
+        .ctx
+        .auth_manager
+        .create_token_for_device(&sender, Some(&device))
+        .expect("token");
+    request
+        .metadata_mut()
+        .insert("authorization", format!("Bearer {token}").parse().unwrap());
+    let synced = crate::grpc::MessagingGrpcService {
+        context: h.ctx.clone(),
+    }
+    .request_key_sync(request)
+    .await;
+    let stored = (
+        copies(&h, user.to_string()).await,
+        copies(&h, format!("{user}:{}", devices[0])).await,
+        copies(&h, format!("{user}:{}", devices[1])).await,
+    );
+    forget_account(&h, user, &devices).await;
+    cleanup_sender(&mut h.ctx.redis_conn.clone(), &sender).await;
+    assert!(sent.expect("sent").success);
+    synced.expect("key sync");
+    assert_eq!(stored, (0, 2, 2), "(account, first, second)");
+}
+
+/// Redis takes the copy of one device and refuses the other's. Answering "sent" would leave that
+/// device without the message and nobody would know; CANCELLED makes the phone send again.
+/// Mutation: accept the send when any device took it.
+#[tokio::test]
+#[serial]
+async fn m5_a_send_one_device_did_not_get_is_queued_and_the_retry_reaches_it() {
+    let Some(h) = harness(false, true).await else {
+        return;
+    };
+    let (user, devices, _) = account_addressed_by_key(&h).await;
+    let (sender, device) = (uuid::Uuid::new_v4(), random_device());
+    let mut conn = h.ctx.redis_conn.clone();
+    let refusing = format!("delivery:offline:{user}:{}", devices[1]);
+    // XADD on a string is refused; the other device's XADD in the same pipeline is not.
+    let _: () = redis::cmd("SET")
+        .arg(&refusing)
+        .arg("not a stream")
+        .query_async(&mut conn)
+        .await
+        .expect("block one mailbox");
+    let envelope = direct_envelope(&sender, &user, vec![1], None);
+    let during = unary_send(&h, sender, &device, envelope.clone()).await;
+    del(&mut conn, &[refusing]).await;
+    let after = unary_send(&h, sender, &device, envelope).await;
+    let second = copies(&h, format!("{user}:{}", devices[1])).await;
+    forget_account(&h, user, &devices).await;
+    cleanup_sender(&mut conn, &sender).await;
+    assert_eq!(
+        during.expect_err("one device has no copy").code(),
+        tonic::Code::Cancelled
+    );
+    assert!(after.expect("the retry").success);
+    assert_eq!(second, 1);
+}

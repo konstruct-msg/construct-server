@@ -346,13 +346,11 @@ impl MessageQueue {
     /// The single `inbox:wakeup:{user_id}` wakeup publish is sufficient — all connected
     /// devices for a user subscribe to the same channel and wake up together.
     ///
-    /// **Errors when the message reached no stream at all.** After the step-4 cutover
-    /// (`MSG_MAILBOX_USER_WRITE=0`) the device streams are the only mailbox, and
-    /// `device_ids` is empty whenever the device lookup failed — `fetch_recipient_device_ids_for_user`
-    /// returns `vec![]` on a DB error and on an unparseable user id alike. Returning `Ok`
-    /// there would let `dispatch_envelope` report a delivered message that was never
-    /// written: the same silent loss the cursor trim was removed to prevent, re-entered
-    /// from the write side. A hard error surfaces it to the sender instead.
+    /// **Errors when a device was left without its copy.** While the user stream is written
+    /// (`MSG_MAILBOX_USER_WRITE=1`) it covers a device write that Redis refused. Without it the
+    /// device streams are the only mailbox: one refused write out of two is a message that device
+    /// never sees, so the send is not accepted and the retry writes every copy again. No device at
+    /// all is an error of its own, since a retry would not change it.
     pub async fn write_message_to_device_streams(
         &mut self,
         user_id: &str,
@@ -373,18 +371,15 @@ impl MessageQueue {
                 .context("Failed to write the message to the recipient's user stream"));
         }
 
-        // The "nowhere to land" check, in one place. Covers both shapes at once: no devices known
-        // (a failed lookup and a user with none are indistinguishable here) and every device write
-        // refused by Redis.
-        if !write_user && writes.device_streams == 0 {
-            if !device_ids.is_empty() {
-                return Err(anyhow::Error::new(MailboxUnavailable)
-                    .context("None of the recipient's device streams took the message"));
-            }
+        if !write_user && device_ids.is_empty() {
             anyhow::bail!(
                 "No mailbox to write: user-stream writes are disabled (MSG_MAILBOX_USER_WRITE=0) \
                  and the recipient has no known device"
             );
+        }
+        if !write_user && writes.device_streams < device_ids.len() {
+            return Err(anyhow::Error::new(MailboxUnavailable)
+                .context("A recipient's device stream did not take the message"));
         }
 
         Ok(writes)

@@ -403,12 +403,9 @@ groups:
   # rolled back by config), which is exactly when finding out late is expensive.
   - name: cutover_gates
     rules:
-      # The blocker for MSG_MAILBOX_USER_WRITE=0 (rung 55.3). Every entry counted here
-      # is a message the cutover would have dropped: it was delivered only because the
-      # legacy per-user stream is still written and still read, so the per-device
-      # stream is not yet complete. The exit criterion is a flat zero across the gate
-      # window — which means a single tick has to be visible when it happens, not at
-      # the end of seven days when someone graphs it.
+      # The legacy per-user stream is no longer written by default (rung 55.3) but is still
+      # read. Every entry counted here reached a device only through that read, so it cannot
+      # be removed yet. The exit criterion is a flat zero for seven days.
       - alert: MailboxCutoverBlocked
         expr: increase(construct_msg_mailbox_user_only_entries_total[1h]) > 0
         for: 0m
@@ -418,8 +415,8 @@ groups:
           summary: "Per-device mailbox is incomplete — 55.3 gate window restarts"
           description: >
             A delivered entry ({{ $labels.path }}) was missing from the per-device stream.
-            MSG_MAILBOX_USER_WRITE=0 would have dropped it. The seven-day zero window
-            starts again from now.
+            If it was written after the cutover, set MSG_MAILBOX_USER_WRITE=1. The seven-day
+            zero window before the legacy read is removed starts again from now.
 
   # ── Capacity: the triggers for scaling, so the answer is not a guess ────────
   - name: capacity

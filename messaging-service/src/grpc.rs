@@ -1046,11 +1046,7 @@ impl MessagingService for MessagingGrpcService {
         let envelope =
             MessageEnvelope::new_key_sync(sender_id.to_string(), recipient_user_id.clone());
 
-        // Fan out like every other delivery. Writing the user stream directly was the last
-        // path that bypassed the mailbox: it survives today only because dual-read still
-        // reads that stream, and `MSG_MAILBOX_USER_WRITE=0` would make KEY_SYNC undeliverable
-        // without a single error — the flag exists to be flipped by ops, so this cannot
-        // depend on it staying on.
+        // Fan out like every other delivery: the devices' own streams are the mailbox.
         let device_ids = core::recipient_devices(&self.context, &recipient_user_id)
             .await
             .map_err(dispatch_status)?;
@@ -1058,7 +1054,7 @@ impl MessagingService for MessagingGrpcService {
         queue
             .write_message_to_device_streams(&recipient_user_id, &device_ids, &envelope)
             .await
-            .map_err(|e| Status::internal(format!("Failed to queue KEY_SYNC: {e}")))?;
+            .map_err(dispatch_status)?;
 
         // One person per line: who asked whom is an edge (vault task 391).
         tracing::info!(
