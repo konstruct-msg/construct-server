@@ -200,8 +200,15 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
                 let removed: usize = redis::cmd("DEL").arg(spent).query_async(&mut conn).await?;
                 ensure!(removed == 1, "enforced send must spend a fresh token");
                 let marker = sealed_marker(&recipient, &devices[0], tag);
-                let removed: usize = redis::cmd("DEL").arg(marker).query_async(&mut conn).await?;
-                ensure!(removed == 1, "a delivered copy must leave its marker");
+                ensure!(
+                    super::marker_ttl(&mut conn, &marker).await > 0,
+                    "a delivered copy must leave an expiring marker"
+                );
+                super::del(&mut conn, std::slice::from_ref(&marker)).await;
+                ensure!(
+                    super::marker_ttl(&mut conn, &marker).await == -2,
+                    "marker cleanup failed"
+                );
             }
             ensure!(
                 delta.calls > 0 && delta.bytes > 0,
