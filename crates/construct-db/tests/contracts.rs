@@ -361,7 +361,7 @@ async fn active_device_ids_are_the_set_the_full_rows_named() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn route_lookup_resolves_the_exact_account_without_reading_directory_fields() {
+async fn a_route_is_the_exact_account_and_its_active_devices_and_reads_no_keys() {
     let db = Database::new(&MIGRATIONS).await;
     let (a, b) = (user(&db.pool).await, user(&db.pool).await);
     let d = device(&db.pool, a).await;
@@ -387,25 +387,38 @@ async fn route_lookup_resolves_the_exact_account_without_reading_directory_field
     assert_eq!(row.route_id.as_deref(), Some(route));
     assert_eq!(row.primary_device_id.as_deref(), Some(d.as_str()));
 
-    // Limit the router to its two columns in this isolated schema. Reading
-    // account keys or the full row must fail even when the caller uses only id.
+    // The active devices, newest first; a signed-out one and another account's are not among them.
+    let (newer, gone) = (device(&db.pool, a).await, device(&db.pool, a).await);
+    let _other = device(&db.pool, b).await;
+    for (id, age, active) in [(&d, 2, true), (&newer, 1, true), (&gone, 0, false)] {
+        sqlx::query("UPDATE devices SET registered_at = now() - $2 * interval '1 day', is_active = $3 WHERE device_id = $1")
+            .bind(id).bind(age).bind(active).execute(&db.pool).await.unwrap();
+    }
+    // Only the routing columns are visible: reading account or device keys must fail here.
     sqlx::raw_sql(
         "ALTER TABLE users RENAME TO accounts;
-         CREATE VIEW users AS SELECT route_id, id FROM accounts",
+         CREATE VIEW users AS SELECT route_id, id FROM accounts;
+         ALTER TABLE devices RENAME TO device_rows;
+         CREATE VIEW devices AS SELECT device_id, user_id, is_active, registered_at FROM device_rows",
     )
     .execute(&db.pool)
     .await
     .unwrap();
-    assert_eq!(
-        get_user_id_by_route_id(&db.pool, route).await.unwrap(),
-        Some(a)
-    );
+    let route_of = async |route: &str| get_route(&db.pool, route).await.unwrap();
+    assert_eq!(route_of(route).await, Some((a, vec![newer, d])));
     for missing in ["f".repeat(64), String::new()] {
-        assert_eq!(
-            get_user_id_by_route_id(&db.pool, &missing).await.unwrap(),
-            None
-        );
+        assert_eq!(route_of(&missing).await, None);
     }
+    sqlx::query("UPDATE device_rows SET is_active = FALSE WHERE user_id = $1")
+        .bind(a)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        route_of(route).await,
+        Some((a, vec![])),
+        "an account with no active device is still an account"
+    );
     db.cleanup().await;
 }
 

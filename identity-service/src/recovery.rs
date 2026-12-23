@@ -525,7 +525,7 @@ mod address_tests {
             .unwrap();
         assert_eq!(identity.as_deref(), Some(&public[..32]));
         assert_eq!(key_type, 1, "Ed25519");
-        let found = construct_db::get_user_id_by_route_id(&db, route_id.as_deref().unwrap())
+        let (found, _) = construct_db::get_route(&db, route_id.as_deref().unwrap())
             .await
             .unwrap()
             .expect("the address resolves to the account");

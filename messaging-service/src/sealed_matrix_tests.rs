@@ -37,6 +37,7 @@ use crate::token_redeem::{TokenRedeemResult, redeem_token_checked};
 
 mod cursors;
 mod mailbox_outage;
+mod no_account_mailbox;
 mod retry;
 
 #[cfg(all(unix, feature = "allocation-profile"))]
