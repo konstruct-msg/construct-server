@@ -62,7 +62,6 @@ fn test_config() -> Config {
         health_port: 8081,
         heartbeat_interval_secs: 60,
         server_registry_ttl_secs: 120,
-        dedup_safety_margin_hours: 2,
         access_token_ttl_hours: 24,
         session_ttl_days: 30,
         token_issuer: "construct-server".to_string(),

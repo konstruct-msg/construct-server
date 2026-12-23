@@ -14,13 +14,12 @@ use construct_db::DbPool;
 use construct_federation::ServerSigner;
 use construct_queue::MessageQueue;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 
 /// Messaging Service context
 #[derive(Clone)]
 pub struct MessagingServiceContext {
     pub db_pool: Arc<DbPool>,
-    pub queue: Arc<Mutex<MessageQueue>>,
+    pub queue: MessageQueue,
     pub auth_manager: Arc<AuthManager>,
     /// Embedded notification context for direct push (APNs) — replaces former gRPC round-trip to notification-service
     pub notification_context: Option<Arc<NotificationServiceContext>>,
@@ -31,8 +30,7 @@ pub struct MessagingServiceContext {
     pub config: Arc<Config>,
     /// Server signer for S2S federation authentication (sealed sender forwarding)
     pub server_signer: Option<Arc<ServerSigner>>,
-    /// Standalone Redis ConnectionManager for rate-limiting and caching.
-    /// Cloned lock-free without acquiring the queue Mutex.
+    /// Blocklist, dedup and rate checks share the mailbox's multiplexed connection.
     pub redis_conn: redis::aio::ConnectionManager,
     /// Privacy Pass token issuer scalar `k` (`TOKEN_ISSUER_KEY`), shared with
     /// identity-service's `IssueTokens`. `None` disables redemption regardless

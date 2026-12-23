@@ -84,12 +84,6 @@ pub struct Config {
     pub heartbeat_interval_secs: i64,
     pub server_registry_ttl_secs: i64,
 
-    /// Deduplication key safety margin in hours
-    /// Added to the message dedup window to prevent edge-case race conditions
-    /// between the delivery write and the dedup key SETEX.
-    /// Recommendation: 2-4 hours for typical network/restart delays
-    pub dedup_safety_margin_hours: i64,
-
     /// Access token TTL in hours (for REST API - short-lived for security)
     pub access_token_ttl_hours: i64,
 
@@ -247,11 +241,6 @@ impl Config {
                 .ok()
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(DEFAULT_SERVER_REGISTRY_TTL_SECS),
-
-            dedup_safety_margin_hours: std::env::var("DEDUP_SAFETY_MARGIN_HOURS")
-                .ok()
-                .and_then(|h| h.parse().ok())
-                .unwrap_or(2), // Default: 2 hours safety margin
 
             access_token_ttl_hours: std::env::var("ACCESS_TOKEN_TTL_HOURS")
                 .ok()

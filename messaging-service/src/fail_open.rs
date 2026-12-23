@@ -15,8 +15,6 @@
 //!
 //! | control              | Where                         | Effect when Redis/err        |
 //! |----------------------|-------------------------------|------------------------------|
-//! | `send_dedup`         | `grpc` SendMessage            | skip idempotency, may rate-inflate |
-//! | `dispatch_dedup`     | `core` dispatch_envelope      | skip dedup mark/check (sealed copies too) |
 //! | `sentinel`           | `grpc` + `stream`             | allow send (ban/rate skipped)|
 //! | `rate_trust`         | `grpc` trust/hourly/fanout    | TrustLevel::Trusted, no caps |
 //! | `sealed_ip`          | `grpc` SendSealedMessage      | skip per-IP sealed limit     |

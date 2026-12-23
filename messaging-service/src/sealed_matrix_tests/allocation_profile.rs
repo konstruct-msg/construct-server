@@ -1,7 +1,7 @@
 //! Opt-in, isolated measurement of the production local sealed dispatch path.
 use super::{
     account_with_two_devices, core_proto, issue_client_token, make_config, make_ed25519_pems,
-    random_bytes32, seal_token_for_server, sealed_marker,
+    random_bytes32, seal_token_for_server,
 };
 use crate::{context::MessagingServiceContext, envelope::dispatch_sealed_sender};
 use anyhow::{Context, Result, ensure};
@@ -11,7 +11,6 @@ use construct_queue::MessageQueue;
 use prost::Message;
 use sha2::{Digest, Sha256};
 use std::{collections::HashMap, sync::Arc, time::Instant};
-use tokio::sync::Mutex;
 use x25519_dalek::StaticSecret;
 
 pub(super) mod allocations {
@@ -68,7 +67,7 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
     let wakeups = crate::wakeups::WakeupHub::start(&cfg.redis_url).expect("wakeup hub");
     let ctx = Arc::new(MessagingServiceContext {
         db_pool: Arc::new(db.pool.clone()),
-        queue: Arc::new(Mutex::new(queue.clone())),
+        queue: queue.clone(),
         auth_manager: Arc::new(AuthManager::new(&cfg)?),
         notification_context: None,
         sentinel: None,
@@ -197,12 +196,9 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
                 reader.delete_mailbox(&recipient).await? == 2,
                 "expected exactly user and target streams to be removed"
             );
-            for (_, tag, spent) in &expected_inputs {
+            for (_, _, spent) in &expected_inputs {
                 let removed: usize = redis::cmd("DEL").arg(spent).query_async(&mut conn).await?;
                 ensure!(removed == 1, "enforced send must spend a fresh token");
-                let marker = sealed_marker(&recipient, &devices[0], tag);
-                let removed: usize = redis::cmd("DEL").arg(marker).query_async(&mut conn).await?;
-                ensure!(removed == 1, "a delivered copy must leave its marker");
             }
             ensure!(
                 delta.calls > 0 && delta.bytes > 0,
