@@ -434,7 +434,7 @@ pub static MSG_MAILBOX_GAP_REPORTED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Failed to register MSG_MAILBOX_GAP_REPORTED_TOTAL metric")
 });
 
-/// Sends refused as a retry of a delivery already in a mailbox (`msg:dedup:v2:…`,
+/// Sends refused as a retry of a delivery already in a mailbox (`msg:dedup:h:…` or scoped v2,
 /// `MESSAGE_DEDUP_TTL_SECS`). Labels: `path` = `unary` (the `SendMessage` fast path, before
 /// rate counters) | `dispatch` (the recheck in `dispatch_envelope`) | `sealed` (the same check for a
 /// sealed copy, which is how nearly every message is sent). How often clients resend

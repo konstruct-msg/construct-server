@@ -208,11 +208,15 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
                     &format!("message-{n}"),
                 );
                 reader.delete(key.as_str()).await?;
-                let exists: bool = redis::cmd("EXISTS")
-                    .arg(key.as_str())
-                    .query_async(&mut conn)
+                redis::cmd("HDEL")
+                    .arg(key.bucket())
+                    .arg(key.field())
+                    .query_async::<()>(&mut conn)
                     .await?;
-                ensure!(!exists, "dedup cleanup failed");
+                ensure!(
+                    reader.dispatched_position(&key).await? == construct_queue::Dispatched::No,
+                    "dedup cleanup failed"
+                );
             }
             let remaining = reader
                 .read_mailbox_messages(recipient, Some(&devices[0]), None, None, 1)

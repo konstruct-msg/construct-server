@@ -3,7 +3,10 @@ use sha2::{Digest, Sha256};
 /// Idempotency for one sender's delivery to one account/device. A client-selected message id
 /// is never a reservation for other senders or for the other ciphertext copies of a message.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub struct MessageDedupKey(String);
+pub struct MessageDedupKey {
+    legacy: String,
+    scope: [u8; 32],
+}
 
 impl MessageDedupKey {
     /// Hash the existing routing fields with length prefixes so field boundaries are unambiguous.
@@ -14,15 +17,19 @@ impl MessageDedupKey {
         recipient_device: Option<&str>,
         message_id: &str,
     ) -> Self {
-        Self(format!(
-            "msg:dedup:v2:{}",
-            hex::encode(Self::scope_hash(
-                sender_id,
-                recipient_id,
-                recipient_device,
-                message_id,
-            ))
+        Self::from_scope(Self::scope_hash(
+            sender_id,
+            recipient_id,
+            recipient_device,
+            message_id,
         ))
+    }
+
+    fn from_scope(scope: [u8; 32]) -> Self {
+        Self {
+            legacy: format!("msg:dedup:v2:{}", hex::encode(scope)),
+            scope,
+        }
     }
 
     fn scope_hash(
@@ -44,9 +51,18 @@ impl MessageDedupKey {
         hash.finalize().into()
     }
 
-    /// Redis key, without plaintext account or device identifiers.
+    /// Scoped string key for Redis before 7.4 and existing markers.
     pub fn as_str(&self) -> &str {
-        &self.0
+        &self.legacy
+    }
+
+    /// The prefix only distributes fields. No match is ever decided by a prefix.
+    pub fn bucket(&self) -> String {
+        format!("msg:dedup:h:{:02x}{:02x}", self.scope[0], self.scope[1])
+    }
+
+    pub fn field(&self) -> &[u8] {
+        &self.scope
     }
 
     /// Same scope as the Redis key, without allocating its hex/string carrier for a local merge.
@@ -71,6 +87,46 @@ pub enum Dispatched {
     Yes(Option<construct_message::OrderPosition>),
 }
 
+// A hash field expires independently. Redis scripts are isolated but do not roll
+// back on command errors. Check permissions before HSET and undo an unbounded
+// field on expiry failure. Older Redis keeps writing the scoped string format.
+static MARK: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
+    redis::Script::new(
+        r#"
+local field, us, ttl = ARGV[1], ARGV[2], ARGV[3]
+if (redis.REDIS_VERSION_NUM or 0) < 0x70400 then
+    return redis.call('SET', KEYS[2], 'us:' .. us, 'EX', ttl)
+end
+if not redis.acl_check_cmd('HEXPIRE', KEYS[1], ttl, 'FIELDS', 1, field)
+    or not redis.acl_check_cmd('HDEL', KEYS[1], field) then
+    return redis.error_reply('field expiry unavailable')
+end
+redis.call('HSET', KEYS[1], field, us)
+local result = redis.pcall('HEXPIRE', KEYS[1], ttl, 'FIELDS', 1, field)
+if result[1] ~= 1 then
+    redis.call('HDEL', KEYS[1], field)
+    return redis.error_reply('field expiry failed')
+end
+return 'OK'
+"#,
+    )
+});
+
+pub(super) async fn mark(
+    conn: &mut redis::aio::ConnectionManager,
+    key: &MessageDedupKey,
+    position: construct_message::OrderPosition,
+) -> anyhow::Result<()> {
+    MARK.key(key.bucket())
+        .key(key.as_str())
+        .arg(key.field())
+        .arg(position.as_micros())
+        .arg(crate::MESSAGE_DEDUP_TTL_SECS)
+        .invoke_async::<()>(conn)
+        .await?;
+    Ok(())
+}
+
 // One anonymous high-water mark per Redis primary. It survives messaging restarts and
 // must be retained with the mailboxes. Even a failed dispatch can leave a gap here.
 // Redis 7 preserves numeric command arguments. Lua tostring rounds epoch microseconds.
@@ -78,16 +134,19 @@ const ORDER_CLOCK: &str = "msg:order:us";
 static LOOKUP: std::sync::LazyLock<redis::Script> = std::sync::LazyLock::new(|| {
     redis::Script::new(
         r#"
-local function marker(key)
+local function marker(index)
+    local key = KEYS[index]
     if not key then return false end
+    local us = redis.call('HGET', KEYS[index+1], ARGV[2])
+    if us then return 'us:' .. us end
     local kind = redis.call('TYPE', key)['ok']
     if kind == 'none' then return false end
     if kind == 'string' then return redis.call('GET', key) end
     return ''
 end
-if ARGV[1] == 'read' then return marker(KEYS[1]) end
+if ARGV[1] == 'read' then return marker(1) end
 
-local prior = marker(KEYS[2])
+local prior = marker(2)
 local t = redis.call('TIME')
 local now = t[1] * 1000000 + t[2]
 local last = tonumber(redis.call('GET', KEYS[1]) or '0')
@@ -115,7 +174,9 @@ pub async fn dispatched_position(
     Ok(dispatched(
         LOOKUP
             .key(key.as_str())
+            .key(key.bucket())
             .arg("read")
+            .arg(key.field())
             .invoke_async(conn)
             .await?,
     ))
@@ -138,7 +199,10 @@ pub(super) async fn stamp(
 ) -> anyhow::Result<(Dispatched, construct_message::OrderPosition)> {
     let mut call = LOOKUP.key(clock);
     if let Some(key) = key {
-        call.key(key.as_str());
+        call.key(key.as_str())
+            .key(key.bucket())
+            .arg("stamp")
+            .arg(key.field());
     }
     let (marker, us): (Option<String>, i64) = call.invoke_async(conn).await?;
     Ok((
@@ -191,5 +255,67 @@ mod tests {
             MessageDedupKey::new("ab", "c", None, "m"),
             MessageDedupKey::new("a", "bc", None, "m")
         );
+    }
+}
+
+#[cfg(test)]
+mod field_tests {
+    use super::*;
+    use construct_message::OrderPosition;
+
+    // Colliding buckets must still behave like two independent keys. Shorten
+    // one field alone and verify the other survives its expiry and a re-read.
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn dedup_fields_expire_independently() {
+        let url = std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let mut conn = construct_redis::connect_manager(&url).await.unwrap();
+        let version: u64 = redis::cmd("EVAL")
+            .arg("return redis.REDIS_VERSION_NUM")
+            .arg(0)
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        if version < 0x70400 {
+            return;
+        }
+        let base = format!("field-test-{}", std::process::id());
+        let a = MessageDedupKey::new(&base, "alice", None, "a");
+        let mut scope = a.scope;
+        scope[31] ^= 1;
+        let b = MessageDedupKey::from_scope(scope);
+        assert_eq!(a.bucket(), b.bucket());
+        let p = OrderPosition::from_micros(1_800_000_000_000_999);
+        let q = OrderPosition::from_micros(1_800_000_000_001_000);
+        mark(&mut conn, &a, p).await.unwrap();
+        mark(&mut conn, &b, q).await.unwrap();
+        assert_eq!(
+            dispatched_position(&mut conn, &a).await.unwrap(),
+            Dispatched::Yes(Some(p))
+        );
+        let expired = redis::cmd("HEXPIRE")
+            .arg(a.bucket())
+            .arg(0)
+            .arg("FIELDS")
+            .arg(1)
+            .arg(a.field())
+            .query_async::<Vec<i64>>(&mut conn)
+            .await
+            .unwrap();
+        assert_eq!(expired, vec![2]);
+        assert_eq!(
+            dispatched_position(&mut conn, &a).await.unwrap(),
+            Dispatched::No
+        );
+        assert_eq!(
+            dispatched_position(&mut conn, &b).await.unwrap(),
+            Dispatched::Yes(Some(q))
+        );
+        redis::cmd("HDEL")
+            .arg(b.bucket())
+            .arg(b.field())
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
     }
 }

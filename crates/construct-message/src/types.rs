@@ -398,6 +398,10 @@ impl OrderPosition {
         self.0.rem_euclid(1000) as u64
     }
 
+    pub fn as_micros(self) -> i64 {
+        self.0
+    }
+
     pub fn to_marker(self) -> String {
         format!("us:{}", self.0)
     }

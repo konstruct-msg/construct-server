@@ -42,7 +42,7 @@ pub use tokens::{
 /// value all along, and the clients' key lifetimes were set against it.
 pub const MAILBOX_MAX_AGE_DAYS: u64 = 7;
 
-/// How long a delivery's idempotency marker (`msg:dedup:v2:…`) lives: as long as the mailbox may
+/// How long a delivery's idempotency marker (`msg:dedup:h:…` or scoped v2) lives: as long as the mailbox may
 /// still hold the copy it stands for, so a retry of an accepted send finds it for the whole time
 /// the first copy waits there. A retry after that is a copy of a message no one can open.
 ///
@@ -609,7 +609,7 @@ impl MessageQueue {
         key: &MessageDedupKey,
         position: construct_message::OrderPosition,
     ) -> Result<()> {
-        self.delivery().mark_message_dispatched(key, position).await
+        dedup::mark(self.client.connection_mut(), key, position).await
     }
 
     /// Clone the internal Redis ConnectionManager for rate-limiting / caching operations.

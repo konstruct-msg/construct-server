@@ -1334,7 +1334,42 @@ impl CuttableRedis {
     }
 }
 
+// These fixtures retain the scoped v2 name in their cleanup lists. Check and
+// remove only the corresponding field, never the whole shared bucket.
+fn marker_field(name: &str) -> Option<(String, Vec<u8>)> {
+    let digest = name.strip_prefix("msg:dedup:v2:")?;
+    Some((
+        format!("msg:dedup:h:{}", &digest[..4]),
+        hex::decode(digest).unwrap(),
+    ))
+}
+
+async fn marker_ttl(conn: &mut redis::aio::ConnectionManager, name: &str) -> i64 {
+    let (bucket, field) = marker_field(name).unwrap();
+    redis::Script::new(
+        r#"
+if redis.REDIS_VERSION_NUM >= 0x70400 then
+    return redis.call('HTTL', KEYS[1], 'FIELDS', 1, ARGV[1])[1]
+end
+return redis.call('TTL', KEYS[2])
+"#,
+    )
+    .key(bucket)
+    .key(name)
+    .arg(field)
+    .invoke_async(conn)
+    .await
+    .unwrap()
+}
+
 async fn del(conn: &mut redis::aio::ConnectionManager, keys: &[String]) {
+    for (bucket, field) in keys.iter().filter_map(|k| marker_field(k)) {
+        let _ = redis::cmd("HDEL")
+            .arg(bucket)
+            .arg(field)
+            .query_async::<()>(conn)
+            .await;
+    }
     let _: () = redis::cmd("DEL")
         .arg(keys)
         .query_async(conn)
@@ -1433,11 +1468,7 @@ async fn d1_a_message_is_marked_dispatched_only_once_its_stream_entry_exists() {
     .as_str()
     .to_string();
     let dedup_exists = async |conn: &mut redis::aio::ConnectionManager| -> bool {
-        redis::cmd("EXISTS")
-            .arg(&dedup_key)
-            .query_async(conn)
-            .await
-            .unwrap()
+        marker_ttl(conn, &dedup_key).await != -2
     };
 
     let _: () = redis::cmd("SET")
@@ -1501,14 +1532,6 @@ async fn t1_a_sealed_copy_is_marked_after_its_write_for_as_long_as_the_mailbox_h
     let marker = sealed_marker(&recipient.to_string(), "", &tag);
     let stream_key = format!("delivery:offline:{recipient}");
     let mut conn = h.ctx.redis_conn.clone();
-    let ttl = async |conn: &mut redis::aio::ConnectionManager| -> i64 {
-        redis::cmd("TTL")
-            .arg(&marker)
-            .query_async(conn)
-            .await
-            .unwrap()
-    };
-
     let _: () = redis::cmd("SET")
         .arg(&stream_key)
         .arg("not-a-stream")
@@ -1518,7 +1541,11 @@ async fn t1_a_sealed_copy_is_marked_after_its_write_for_as_long_as_the_mailbox_h
     dispatch_sealed_sender(&h.ctx, &sealed)
         .await
         .expect_err("the write failed");
-    assert_eq!(ttl(&mut conn).await, -2, "nothing written, nothing marked");
+    assert_eq!(
+        marker_ttl(&mut conn, &marker).await,
+        -2,
+        "nothing written, nothing marked"
+    );
 
     del(&mut conn, std::slice::from_ref(&stream_key)).await;
     dispatch_sealed_sender(&h.ctx, &sealed)
@@ -1526,7 +1553,7 @@ async fn t1_a_sealed_copy_is_marked_after_its_write_for_as_long_as_the_mailbox_h
         .expect("the retry delivers");
     let (copies, held) = (
         stream_len(&mut conn, &recipient).await,
-        ttl(&mut conn).await,
+        marker_ttl(&mut conn, &marker).await,
     );
     del(&mut conn, &[stream_key, marker.clone()]).await;
     assert_eq!(copies, 1);

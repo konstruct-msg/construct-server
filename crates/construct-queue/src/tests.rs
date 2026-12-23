@@ -1563,16 +1563,64 @@ async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
     );
     let position = construct_message::OrderPosition::from_micros(1_800_000_000_000_123);
     queue.mark_message_dispatched(&key, position).await.unwrap();
-    let ttl: i64 = redis::cmd("TTL")
-        .arg(key.as_str())
+    let version: u64 = redis::cmd("EVAL")
+        .arg("return redis.REDIS_VERSION_NUM")
+        .arg(0)
         .query_async(&mut conn)
         .await
         .unwrap();
-    let _: () = redis::cmd("DEL")
-        .arg(key.as_str())
-        .query_async(&mut conn)
+    let expected = Dispatched::Yes(Some(position));
+    assert_eq!(queue.dispatched_position(&key).await.unwrap(), expected);
+    let clock = format!("test:marker:{}", std::process::id());
+    assert_eq!(
+        dedup::stamp(&mut conn, &clock, Some(&key)).await.unwrap().0,
+        expected
+    );
+    redis::cmd("DEL")
+        .arg(clock)
+        .query_async::<()>(&mut conn)
         .await
         .unwrap();
+    let ttl: i64 = if version >= 0x70400 {
+        assert!(
+            !redis::cmd("EXISTS")
+                .arg(key.as_str())
+                .query_async::<bool>(&mut conn)
+                .await
+                .unwrap()
+        );
+        let ttl = redis::cmd("HTTL")
+            .arg(key.bucket())
+            .arg("FIELDS")
+            .arg(1)
+            .arg(key.field())
+            .query_async::<Vec<i64>>(&mut conn)
+            .await
+            .unwrap();
+        redis::cmd("HDEL")
+            .arg(key.bucket())
+            .arg(key.field())
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        ttl[0]
+    } else {
+        let ttl = redis::cmd("TTL")
+            .arg(key.as_str())
+            .query_async(&mut conn)
+            .await
+            .unwrap();
+        redis::cmd("DEL")
+            .arg(key.as_str())
+            .query_async::<()>(&mut conn)
+            .await
+            .unwrap();
+        ttl
+    };
+    assert_eq!(
+        queue.dispatched_position(&key).await.unwrap(),
+        Dispatched::No
+    );
 
     let sweep_age = (MAILBOX_MAX_AGE_DAYS * construct_config::SECONDS_PER_DAY as u64) as i64;
     // A few seconds for the round-trip; never more than the window it was set with.
