@@ -42,6 +42,8 @@ pub struct MessagingServiceContext {
     pub token_enc_static_secret: Option<x25519_dalek::StaticSecret>,
     /// The process's one pub/sub connection: every MessageStream's wakeup and presence.
     pub wakeups: crate::wakeups::WakeupHub,
+    /// Every lookup of a recipient's account and devices on the send path.
+    pub routes: crate::routes::Routes,
 }
 
 impl MessagingServiceContext {

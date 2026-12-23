@@ -10,6 +10,7 @@ mod notification_context;
 mod notification_core;
 mod notification_grpc;
 mod receipts;
+mod routes;
 mod sealed_ip;
 mod send_checks;
 mod sentinel;
@@ -214,6 +215,8 @@ async fn main() -> Result<()> {
 
     // Create service context
     let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
+    let routes =
+        crate::routes::Routes::start(&config.database_url, config.messaging.route_cache_accounts);
     let context = Arc::new(MessagingServiceContext {
         db_pool,
         queue: queue.clone(),
@@ -226,6 +229,7 @@ async fn main() -> Result<()> {
         token_issuer_key,
         token_enc_static_secret,
         wakeups,
+        routes,
     });
 
     // handlers module is local (messaging-service/src/handlers.rs)

@@ -831,6 +831,7 @@ async fn run_profile(capacity: Option<usize>) -> Result<()> {
         token_issuer_key: None,
         token_enc_static_secret: None,
         wakeups,
+        routes: crate::routes::Routes::start("", 0),
     });
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let endpoint = Endpoint::from_shared(format!("http://{}", listener.local_addr()?))?;

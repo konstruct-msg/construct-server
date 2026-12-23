@@ -1047,7 +1047,7 @@ impl MessagingService for MessagingGrpcService {
             MessageEnvelope::new_key_sync(sender_id.to_string(), recipient_user_id.clone());
 
         // Fan out like every other delivery: the devices' own streams are the mailbox.
-        let device_ids = core::recipient_devices(&self.context, &recipient_user_id)
+        let device_ids = core::recipient_devices(&self.context, &recipient_user_id, None)
             .await
             .map_err(dispatch_status)?;
         let mut queue = self.context.queue.clone();

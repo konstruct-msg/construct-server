@@ -77,6 +77,7 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
         token_issuer_key: Some(issuer),
         token_enc_static_secret: Some(token_secret.clone()),
         wakeups,
+        routes: crate::routes::Routes::start("", 0),
     });
     let (user, devices) = account_with_two_devices(&db.pool, &random_bytes32()).await;
     let recipient = user.to_string();

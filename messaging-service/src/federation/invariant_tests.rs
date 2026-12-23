@@ -71,6 +71,7 @@ impl Harness {
             token_issuer_key: None,
             token_enc_static_secret: None,
             wakeups,
+            routes: crate::routes::Routes::start("", 0),
         });
         Self {
             ctx,

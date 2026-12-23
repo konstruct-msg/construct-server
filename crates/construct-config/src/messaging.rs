@@ -107,6 +107,11 @@ pub struct MessagingConfig {
     /// `MSG_MAILBOX_USER_WRITE=1` is the rollback, and goes with the flag once no user
     /// stream holds an entry. See construct-docs decisions/minimal-server-delivery.md.
     pub mailbox_user_write: bool,
+
+    /// How many recipient accounts messaging remembers with their devices, instead of asking
+    /// Postgres on every send. 0, the default, remembers none. Turn it on when `RouteLookupsHigh`
+    /// fires. See construct-docs decisions/membership-changes-are-announced-by-postgres.md.
+    pub route_cache_accounts: usize,
 }
 
 impl MessagingConfig {
@@ -190,6 +195,11 @@ impl MessagingConfig {
                 ),
                 Err(_) => false,
             },
+
+            route_cache_accounts: std::env::var("MSG_ROUTE_CACHE_ACCOUNTS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
         }
     }
 }
