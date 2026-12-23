@@ -56,7 +56,7 @@ CI explicitly executes the pure `cursor --check` mode: compiling the example wit
 `cargo test --all-targets` alone does not run its main/allocation assertions.
 
 This is not an end-to-end RPC, throughput forecast or VPS capacity claim: auth,
-SQL, crypto, APNs, dispatch-mutex contention and full subscriber response buffers
+SQL, crypto, APNs and full subscriber response buffers
 are outside this probe. In particular, a single-thread runtime and a heap guard
 are **not** OS CPU/RAM quotas. A constrained Linux/VPS load stand remains necessary
 before sizing groups or tuning concurrency/retention limits.

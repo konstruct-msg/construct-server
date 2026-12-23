@@ -805,7 +805,7 @@ async fn closing_one_stream_leaves_the_others_live() {
 
     let envelope =
         construct_message::MessageEnvelope::new_key_sync("alice".into(), user.to_string());
-    let mut queue = h.ctx.queue.lock().await.clone();
+    let mut queue = h.ctx.queue.clone();
     let mut live = async |want: &[&String]| {
         let mut seen = construct_queue::LiveStreams::default();
         for _ in 0..100 {

@@ -32,11 +32,10 @@ mod tests {
     use construct_config::QueueConfig;
     use construct_message::types::MessageEnvelope;
     use std::time::Duration;
-    use tokio::sync::Mutex;
 
     #[tokio::test]
     #[ignore = "requires Redis"]
-    async fn mailbox_age_sweep_can_trim_while_delivery_holds_its_queue() {
+    async fn mailbox_age_sweep_trims_old_entries_and_preserves_a_concurrent_delivery() {
         let redis_url =
             std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
         let prefix = format!("test_sweep_{}", uuid::Uuid::new_v4());
@@ -56,10 +55,8 @@ mod tests {
             .await
             .unwrap();
 
-        let maintenance_queue = queue.clone();
-        let queue = Mutex::new(queue);
-        let mut delivery = queue.lock().await;
-        let sweep = spawn(maintenance_queue);
+        let sweep = spawn(queue.clone());
+        let mut delivery = queue;
         let message = MessageEnvelope::new_key_sync("sender".into(), "recipient".into());
         let writes = delivery
             .write_message_to_device_streams("recipient", &["device".into()], &message)
@@ -67,7 +64,6 @@ mod tests {
             .unwrap();
         assert_eq!(writes.device_streams, 1);
 
-        // The sweep must make progress while delivery still has its mutex.
         let trimmed = time::timeout(Duration::from_secs(2), async {
             loop {
                 let length: u64 = redis::cmd("XLEN")
@@ -93,7 +89,7 @@ mod tests {
             .await
             .unwrap();
 
-        trimmed.expect("age sweep was blocked by the delivery queue");
+        trimmed.expect("age sweep did not trim the old entry");
         assert!(result.is_some(), "the sweep must also record the gap");
     }
 }

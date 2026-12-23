@@ -17,14 +17,23 @@ async fn q1_a_request_cut_before_the_write_does_not_turn_its_retry_into_silence(
     let sealed = build_sealed_envelope(&recipient, &tag, None, None);
     let mut conn = h.ctx.redis_conn.clone();
 
-    let mailbox = h.ctx.queue.lock().await;
-    let cut = tokio::time::timeout(
-        std::time::Duration::from_millis(500),
-        dispatch_sealed_sender(&h.ctx, &sealed),
-    )
-    .await;
-    drop(mailbox);
-    assert!(cut.is_err(), "the request was cut, not answered");
+    {
+        let proxy = FaultyRedis::start(&redis_url()).await;
+        let mut interrupted = (*h.ctx).clone();
+        interrupted.queue = MessageQueue::new(construct_config::QueueConfig {
+            redis_url: &proxy.url,
+            ..h.ctx.config.queue_config()
+        })
+        .await
+        .expect("mailbox through proxy");
+        let ctx = Arc::new(interrupted);
+        let held = proxy.hold_commands_naming("XADD");
+        tokio::select! {
+            result = dispatch_sealed_sender(&ctx, &sealed) => panic!("answered before cancellation: {result:?}"),
+            () = held.notified() => {}
+            () = tokio::time::sleep(std::time::Duration::from_secs(5)) => panic!("no XADD"),
+        }
+    }
     assert_eq!(stream_len(&mut conn, &recipient).await, 0);
 
     let retry = dispatch_sealed_sender(&h.ctx, &sealed).await;

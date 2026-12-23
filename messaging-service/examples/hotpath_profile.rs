@@ -115,8 +115,8 @@ async fn profile_mailboxes(queue: &MessageQueue, namespace: &str) -> Result<()> 
         let devices: Vec<_> = (0..device_count).map(|d| format!("device-{d}")).collect();
         let sample = Sample::start();
         // Exactly four workers on one current-thread runtime: never one task per recipient.
-        // This probes MessageQueue directly; it does not model auth/SQL/crypto, APNs or the
-        // dispatch mutex, and 32 devices is a stress fixture, not a group implementation.
+        // This probes MessageQueue directly. Auth, SQL, crypto and APNs are outside the sample.
+        // The 32-device case measures fan-out under load.
         let mut jobs = tokio::task::JoinSet::new();
         for recipient in &recipients {
             let (mut queue, recipient, devices) =
