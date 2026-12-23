@@ -340,14 +340,25 @@ pub async fn backfill_account_addresses(pool: &DbPool) -> Result<u64> {
     Ok(changed)
 }
 
-/// Resolve a sealed delivery address without fetching the account's keys or profile.
-pub async fn get_user_id_by_route_id(pool: &DbPool, route_id: &str) -> Result<Option<Uuid>> {
-    Ok(
-        sqlx::query_scalar("SELECT id FROM users WHERE route_id = $1")
-            .bind(route_id)
-            .fetch_optional(pool)
-            .await?,
+/// The account a sealed delivery address names and its active device ids, newest first, in one
+/// query. `None` when no account has the address; an account with no active device has an empty
+/// list. The order and the filter are [`crate::get_active_device_ids`]'s.
+pub async fn get_route(pool: &DbPool, route_id: &str) -> Result<Option<(Uuid, Vec<String>)>> {
+    let rows: Vec<(Uuid, Option<String>)> = sqlx::query_as(
+        "SELECT u.id, d.device_id FROM users u \
+         LEFT JOIN devices d ON d.user_id = u.id AND d.is_active \
+         WHERE u.route_id = $1 ORDER BY d.registered_at DESC",
     )
+    .bind(route_id)
+    .fetch_all(pool)
+    .await
+    .context("Failed to read a delivery route")?;
+    Ok(rows.first().map(|(account, _)| *account).map(|account| {
+        (
+            account,
+            rows.into_iter().filter_map(|(_, device)| device).collect(),
+        )
+    }))
 }
 
 /// Check if `user_id` has enabled discoverable search (`searchable = TRUE`).
