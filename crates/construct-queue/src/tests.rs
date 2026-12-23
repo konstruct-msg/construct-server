@@ -144,7 +144,7 @@ fn test_msg_envelope_msgpack_roundtrip() {
         content_type: 0,
         recipient_device: None,
     };
-    let env = MessageEnvelope::from_proto_envelope(&ctx);
+    let env = MessageEnvelope::from_proto_envelope(ctx);
 
     // rmp_serde::to_vec uses the legacy serializer and cannot be read back by
     // from_slice for MessageEnvelope (wrong msgpack marker Str8).
@@ -1394,135 +1394,6 @@ async fn push_outstanding_marks_once_until_cleared() {
         .unwrap();
     assert!(ttl > 0 && ttl <= PUSH_OUTSTANDING_TTL_SECONDS as i64);
     queue.clear_push_outstanding(&device).await.unwrap();
-}
-
-/// A lock-free dedup read keeps EXISTS semantics: any key at the marker's name, of any type,
-/// marks a retry; only a position marker names the place the first send was given; and reads
-/// neither create a marker for a new message nor refresh one. Mutations: answer `No` for a key of
-/// another type (a plain GET fails on it); drop the position parse.
-#[tokio::test]
-#[ignore = "requires Redis"]
-async fn dedup_read_without_the_queue_preserves_exists_semantics() {
-    let mut queue = MessageQueue::new(test_queue_config(&test_redis_url()))
-        .await
-        .expect("queue");
-    let mut conn = queue.clone_redis_connection();
-    let key = MessageDedupKey::new(
-        &format!("test_dedup_reader_{}", std::process::id()),
-        "recipient",
-        None,
-        "message",
-    );
-    let _: () = redis::cmd("DEL")
-        .arg(key.as_str())
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(
-        dispatched_position(&mut conn, &key).await.unwrap(),
-        Dispatched::No
-    );
-    assert_eq!(
-        queue.dispatched_position(&key).await.unwrap(),
-        Dispatched::No
-    );
-
-    let position = construct_message::OrderPosition {
-        server_ms: 1_800_000_000_000,
-    };
-    let marker = position.to_marker();
-    for (command, args, expected) in [
-        ("SET", vec![""], None),
-        ("SET", vec!["1"], None),
-        ("SET", vec![marker.as_str()], Some(position)),
-        ("HSET", vec!["field", "value"], None),
-        ("LPUSH", vec!["value"], None),
-    ] {
-        let _: () = redis::cmd("DEL")
-            .arg(key.as_str())
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        let _: redis::Value = redis::cmd(command)
-            .arg(key.as_str())
-            .arg(&args)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        let _: bool = redis::cmd("EXPIRE")
-            .arg(key.as_str())
-            .arg(60)
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        // Every type is a committed delivery; only a position marker names its place.
-        assert_eq!(
-            dispatched_position(&mut conn, &key).await.unwrap(),
-            Dispatched::Yes(expected),
-            "{command} {args:?}"
-        );
-        assert_eq!(
-            queue.dispatched_position(&key).await.unwrap(),
-            Dispatched::Yes(expected),
-            "{command} {args:?}"
-        );
-        let ttl: i64 = redis::cmd("TTL")
-            .arg(key.as_str())
-            .query_async(&mut conn)
-            .await
-            .unwrap();
-        assert!(ttl > 0 && ttl <= 60, "a read must not change retention");
-    }
-    let _: () = redis::cmd("DEL")
-        .arg(key.as_str())
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    assert_eq!(
-        dispatched_position(&mut conn, &key).await.unwrap(),
-        Dispatched::No
-    );
-}
-
-/// A dispatched delivery's marker outlives the mailbox copy it stands for: the age sweep
-/// (`trim_streams_by_age(MAILBOX_MAX_AGE_DAYS * SECONDS_PER_DAY)` in messaging-service) removes
-/// the copy first, so a retry of an accepted send is a no-op for as long as the copy can be read.
-/// Until todo 019 the marker lived 24 h and a next-day retry wrote a second copy.
-/// Mutation: a 24 h literal in `mark_message_dispatched`, or in `MESSAGE_DEDUP_TTL_SECS`.
-#[tokio::test]
-#[ignore = "requires Redis"]
-async fn a_dispatch_marker_lives_as_long_as_the_mailbox_keeps_the_copy() {
-    let mut queue = MessageQueue::new(test_queue_config(&test_redis_url()))
-        .await
-        .expect("queue");
-    let mut conn = queue.clone_redis_connection();
-    let key = MessageDedupKey::new(
-        &format!("test_dedup_window_{}", std::process::id()),
-        "recipient",
-        Some("device"),
-        "message",
-    );
-    let position = construct_message::OrderPosition {
-        server_ms: 1_800_000_000_000,
-    };
-    queue.mark_message_dispatched(&key, position).await.unwrap();
-    let ttl: i64 = redis::cmd("TTL")
-        .arg(key.as_str())
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-    let _: () = redis::cmd("DEL")
-        .arg(key.as_str())
-        .query_async(&mut conn)
-        .await
-        .unwrap();
-
-    let sweep_age = (MAILBOX_MAX_AGE_DAYS * construct_config::SECONDS_PER_DAY as u64) as i64;
-    // A few seconds for the round-trip; never more than the window it was set with.
-    assert!(
-        ttl >= sweep_age - 5 && ttl <= sweep_age,
-        "marker TTL {ttl}s, mailbox keeps a copy {sweep_age}s"
-    );
 }
 
 // ============================================================================

@@ -9,7 +9,7 @@ use anyhow::Context;
 use construct_message::MessageEnvelope;
 use construct_metrics::{
     MESSAGE_DELIVERY_TIME, MESSAGES_SENT_TOTAL, MSG_DELIVERY_ROUTING_TOTAL,
-    MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL, record_abuse_fail_open,
+    MSG_MAILBOX_WRITE_TOTAL, MSG_PUSH_SKIPPED_ONLINE_TOTAL,
 };
 
 /// The wake push for one dispatched envelope, or `None` when nobody needs one.
@@ -36,25 +36,33 @@ pub(crate) fn wake_push(
         .then(|| WakePush::new(active.to_vec(), offline, unaddressed))
 }
 
-/// Look up active device IDs for a recipient.
-/// Returns an empty Vec on error so callers fall back to the user-level stream.
-pub(crate) async fn fetch_recipient_device_ids_for_user(
-    db_pool: &construct_db::DbPool,
+/// The recipient's active devices, for the fan-out.
+///
+/// A failed read is not an account without devices. While the account mailbox is written
+/// (`MSG_MAILBOX_USER_WRITE`) the send goes on with no devices and that mailbox holds the message.
+/// Without it there is nowhere to write, so the sender is asked to send again
+/// ([`construct_queue::MailboxUnavailable`]). An id that is not a UUID names nobody.
+///
+/// `named` is the device the send names: the list is never older than that device.
+pub(crate) async fn recipient_devices(
+    ctx: &MessagingServiceContext,
     recipient_id: &str,
-) -> Vec<String> {
+    named: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
     let Ok(uid) = Uuid::parse_str(recipient_id) else {
-        return vec![];
+        return Ok(Vec::new());
     };
-    match construct_db::get_active_device_ids(db_pool, &uid).await {
-        Ok(devices) => devices,
-        Err(e) => {
+    match ctx.routes.devices(&ctx.db_pool, &uid, named).await {
+        Ok(devices) => Ok(devices),
+        Err(e) if ctx.config.messaging.mailbox_user_write => {
             tracing::warn!(
                 error = %e,
                 recipient_hash = %construct_config::log_id(recipient_id),
                 "Failed to fetch recipient devices for fan-out",
             );
-            vec![]
+            Ok(Vec::new())
         }
+        Err(e) => Err(e.context(construct_queue::MailboxUnavailable)),
     }
 }
 
@@ -69,7 +77,8 @@ pub(crate) async fn fetch_recipient_device_ids_for_user(
 /// A sender could name a device that this list does not have (revoked or re-registered between the
 /// bundle fetch and the send). That case is unchanged and still lands on
 /// [`select_target_devices`]'s `unknown_device` fallback: what is handed over is a fresher reading
-/// of the same account, not a cache.
+/// of the same account, and a remembered list that lacks the named device is read again
+/// ([`crate::routes`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceTargets {
     /// Nobody has read them: dispatch asks.
@@ -82,12 +91,13 @@ impl DeviceTargets {
     /// The routing set: what the caller knew, or one read of the account's active devices.
     pub(crate) async fn resolve(
         self,
-        db_pool: &construct_db::DbPool,
+        ctx: &MessagingServiceContext,
         recipient_id: &str,
-    ) -> Vec<String> {
+        named: Option<&str>,
+    ) -> anyhow::Result<Vec<String>> {
         match self {
-            Self::Known(devices) => devices,
-            Self::LookUp => fetch_recipient_device_ids_for_user(db_pool, recipient_id).await,
+            Self::Known(devices) => Ok(devices),
+            Self::LookUp => recipient_devices(ctx, recipient_id, named).await,
         }
     }
 }
@@ -259,21 +269,6 @@ pub(crate) fn stamp_order_position() -> construct_message::OrderPosition {
     position
 }
 
-/// The position a dispatch is answered with, from what the dedup marker says about an earlier one:
-/// the stored position for a retry, so the sender keeps the place the first send was given; `None`
-/// when nothing was committed and this dispatch takes a new one. A marker written before markers
-/// held positions has none to give: the retry gets a new one, as every retry did before.
-pub(crate) fn position_for_retry(
-    dispatched: construct_queue::Dispatched,
-) -> Option<construct_message::OrderPosition> {
-    match dispatched {
-        construct_queue::Dispatched::No => None,
-        construct_queue::Dispatched::Yes(stored) => {
-            Some(stored.unwrap_or_else(stamp_order_position))
-        }
-    }
-}
-
 /// Dispatch a pre-built MessageEnvelope to the recipient's Redis offline stream.
 ///
 /// Used by the gRPC path where the envelope is constructed without going
@@ -283,9 +278,12 @@ pub(crate) fn position_for_retry(
 /// answer; see [`DeviceTargets`].
 ///
 /// Returns the message's order position: stamped here once, written into every mailbox copy, and
-/// the one value the sender's acknowledgement carries. A retry of a committed delivery gets the
-/// position the first dispatch was given; a message dropped because its sender is blocked gets one
-/// too, so the sender's answer does not tell it apart from a delivery.
+/// the one value the sender's acknowledgement carries. A message dropped because its sender is
+/// blocked gets one too, so the sender's answer does not tell it apart from a delivery.
+///
+/// A repeated send is written again: the recipient's core drops the second copy by its id, which it
+/// remembers longer than the mailbox holds a message. The server keeps no history of sends
+/// (construct-docs `decisions/the-recipient-recognises-a-repeat.md`).
 pub async fn dispatch_envelope(
     app_context: &MessagingServiceContext,
     mut envelope: MessageEnvelope,
@@ -298,9 +296,6 @@ pub async fn dispatch_envelope(
     let sender_id = &envelope.sender_id;
     let recipient_id = &envelope.recipient_id;
 
-    // Idempotency: reject duplicate message_ids (client retry with same UUID; a sealed copy's id
-    // comes from its sender's tag). Receipt and control envelopes are excluded — they are
-    // server-generated.
     use construct_message::MessageType;
     let is_user_message = matches!(
         envelope.message_type,
@@ -309,54 +304,9 @@ pub async fn dispatch_envelope(
             | MessageType::SenderSync
             | MessageType::SealedSender
     );
-    let dedup_key = construct_queue::MessageDedupKey::new(
-        sender_id,
-        recipient_id,
-        envelope.recipient_device.as_deref(),
-        message_id,
-    );
-
-    // Dedup EXISTS is a fast path only. The SETEX that makes a retry a no-op
-    // happens *after* the mailbox XADD — marking first turned a write failure
-    // into an idempotent success (ACK without a stream entry).
-    if is_user_message {
-        let mut conn = app_context.redis_conn.clone();
-        match construct_queue::dispatched_position(&mut conn, &dedup_key).await {
-            Ok(dispatched) => {
-                if let Some(position) = position_for_retry(dispatched) {
-                    tracing::debug!(
-                        message_id = %message_id,
-                        "Duplicate message_id — skipping (idempotent retry)",
-                    );
-                    let path = if envelope.is_sealed_sender {
-                        "sealed"
-                    } else {
-                        "dispatch"
-                    };
-                    construct_metrics::MSG_DEDUP_HIT_TOTAL
-                        .with_label_values(&[path])
-                        .inc();
-                    // Anyone holding the bytes can repeat a sealed send, and the first position
-                    // is older than any a delivery is answered with now: it would tell them the
-                    // copy had been delivered. They get a new one.
-                    return Ok(if envelope.is_sealed_sender {
-                        stamp_order_position()
-                    } else {
-                        position
-                    });
-                }
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "Failed to check dedup key — proceeding anyway");
-                record_abuse_fail_open("dispatch_dedup");
-            }
-        }
-    }
-
     let position = stamp_order_position();
     envelope.order_position = Some(position);
 
-    // Block check is Postgres — do not hold the Redis queue Mutex across it.
     if is_user_message
         && let (Ok(sender_uuid), Ok(recipient_uuid)) =
             (Uuid::parse_str(sender_id), Uuid::parse_str(recipient_id))
@@ -381,7 +331,13 @@ pub async fn dispatch_envelope(
         }
     }
 
-    let active_devices = targets.resolve(&app_context.db_pool, recipient_id).await;
+    let active_devices = targets
+        .resolve(
+            app_context,
+            recipient_id,
+            envelope.recipient_device.as_deref(),
+        )
+        .await?;
     let (device_ids, routing) =
         select_target_devices(&active_devices, envelope.recipient_device.as_deref());
     MSG_DELIVERY_ROUTING_TOTAL
@@ -394,8 +350,10 @@ pub async fn dispatch_envelope(
             "Envelope named a device that is not active for its recipient — delivering to all              devices rather than dropping it",
         );
     }
-    let t_lock = std::time::Instant::now();
-    let mut queue = app_context.queue.lock().await;
+    // Each dispatch owns a handle to the multiplexed connection. Keep the write and its
+    // marker sequential for this envelope without making other recipients wait for either.
+    let t_redis = std::time::Instant::now();
+    let mut queue = app_context.queue.clone();
     let write_user = queue.mailbox_user_write_enabled();
     // One round trip for every mailbox of this recipient, plus the presence read that used to be
     // a command of its own (see `write_message_to_mailboxes`).
@@ -403,18 +361,6 @@ pub async fn dispatch_envelope(
         .write_message_to_device_streams(recipient_id, &device_ids, &envelope)
         .await
         .context("Failed to deliver message")?;
-    if is_user_message {
-        // Commit the idempotency key only after the stream entry exists. A
-        // SETEX failure here can double-deliver on retry — better than
-        // ACK-without-write. Log and proceed: the mailbox is the source of
-        // truth.
-        if let Err(e) = queue.mark_message_dispatched(&dedup_key, position).await {
-            tracing::warn!(
-                error = %e,
-                "Failed to mark message dispatched after mailbox write — retry may duplicate",
-            );
-        }
-    }
     if write_user {
         MSG_MAILBOX_WRITE_TOTAL.with_label_values(&["user"]).inc();
     }
@@ -428,9 +374,8 @@ pub async fn dispatch_envelope(
     // subscription an active MessageStream holds on this (or another) instance. A failed read is
     // offline: fail-open, the wake push is still sent.
     let wake = wake_push(&active_devices, &device_ids, &writes.live);
-    drop(queue);
     tracing::debug!(
-        redis_ms = t_lock.elapsed().as_millis(),
+        redis_ms = t_redis.elapsed().as_millis(),
         "dispatch redis batch done"
     );
 
@@ -605,7 +550,7 @@ mod tests {
 
     #[test]
     fn a_named_device_never_shrinks_an_empty_active_set_into_a_delivery() {
-        // `fetch_recipient_device_ids_for_user` returns an empty vec both for a DB error and
+        // While the account mailbox is written, `recipient_devices` is empty both for a DB error and
         // for a user with no devices, and the two are indistinguishable here. Neither
         // may become "deliver to the device the sender named" on the sender's word:
         // that would let a lookup failure invent a mailbox. Empty stays empty, and

@@ -59,24 +59,9 @@ async fn r1_a_silent_redis_queues_the_send_and_the_retry_delivers() {
         let after = send().await;
         let copies = stream_len(&mut conn, &recipient).await;
 
-        let Some(core_proto::envelope::MessageIdType::MessageId(id)) = &direct.message_id_type
-        else {
-            panic!("the fixture names its message");
-        };
-        let dedup = construct_queue::MessageDedupKey::new(
-            &sender.to_string(),
-            &recipient.to_string(),
-            None,
-            id,
-        );
         del(
             &mut conn,
-            &[
-                format!("delivery:offline:{recipient}"),
-                sealed_marker(&recipient.to_string(), "", &tag),
-                dedup.as_str().into(),
-                window,
-            ],
+            &[format!("delivery:offline:{recipient}"), window],
         )
         .await;
         cleanup_sender(&mut conn, &sender).await;
@@ -356,24 +341,9 @@ async fn r5_a_stopped_redis_is_answered_while_the_phone_still_waits() {
         let after = send().await;
         let copies = stream_len(&mut conn, &recipient).await;
 
-        let Some(core_proto::envelope::MessageIdType::MessageId(id)) = &direct.message_id_type
-        else {
-            panic!("the fixture names its message");
-        };
-        let dedup = construct_queue::MessageDedupKey::new(
-            &sender.to_string(),
-            &recipient.to_string(),
-            None,
-            id,
-        );
         del(
             &mut conn,
-            &[
-                format!("delivery:offline:{recipient}"),
-                sealed_marker(&recipient.to_string(), "", &tag),
-                dedup.as_str().into(),
-                window,
-            ],
+            &[format!("delivery:offline:{recipient}"), window],
         )
         .await;
         cleanup_sender(&mut conn, &sender).await;

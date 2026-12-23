@@ -349,12 +349,7 @@ pub(crate) fn decide_push(is_message_alert: bool, outstanding: bool) -> PushDeci
 /// would be held back for a banner that was never shown.
 async fn release_marker(context: &NotificationServiceContext, device: Option<&str>) {
     if let Some(device) = device
-        && let Err(e) = context
-            .queue
-            .lock()
-            .await
-            .clear_push_outstanding(device)
-            .await
+        && let Err(e) = context.queue.clone().clear_push_outstanding(device).await
     {
         tracing::warn!(error = %e, "could not clear push-outstanding marker — TTL will");
     }
@@ -499,8 +494,7 @@ pub async fn send_blind_notification(
         if let Some(device) = outstanding_for {
             let acquired = context
                 .queue
-                .lock()
-                .await
+                .clone()
                 .try_mark_push_outstanding(device)
                 .await
                 .unwrap_or_else(|e| {
@@ -1247,7 +1241,7 @@ pub async fn send_voip_incoming_call(
 
     // VoIP push rate limits (recipient + peer pair).
     {
-        let mut queue = context.queue.lock().await;
+        let mut queue = context.queue.clone();
         let recip_key = format!("rate:voip:{}", input.user_id);
         match queue
             .increment_rate_limit(&recip_key, VOIP_PUSH_WINDOW_SECS)

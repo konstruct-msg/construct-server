@@ -361,7 +361,7 @@ async fn active_device_ids_are_the_set_the_full_rows_named() {
 
 #[tokio::test]
 #[ignore = "requires Postgres"]
-async fn route_lookup_returns_the_exact_account_and_directory_fields() {
+async fn a_route_is_the_exact_account_and_its_active_devices_and_reads_no_keys() {
     let db = Database::new(&MIGRATIONS).await;
     let (a, b) = (user(&db.pool).await, user(&db.pool).await);
     let d = device(&db.pool, a).await;
@@ -370,22 +370,6 @@ async fn route_lookup_returns_the_exact_account_and_directory_fields() {
     let route = route.as_str();
     sqlx::query("UPDATE users SET route_id=$1,identity_key_type=3,identity_public_key=$2,primary_device_id=$3 WHERE id=$4")
         .bind(route).bind(&key).bind(&d).bind(a).execute(&db.pool).await.unwrap();
-    let row = get_user_by_route_id(&db.pool, route)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.id, a);
-    assert_eq!(row.identity_key_type, 3);
-    assert_eq!(row.identity_public_key, Some(key));
-    assert_eq!(row.route_id.as_deref(), Some(route));
-    assert_eq!(row.primary_device_id.as_deref(), Some(d.as_str()));
-    assert!(
-        get_user_by_route_id(&db.pool, &"f".repeat(64))
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(get_user_by_route_id(&db.pool, "").await.unwrap().is_none());
     let duplicate = sqlx::query("UPDATE users SET route_id=$1 WHERE id=$2")
         .bind(route)
         .bind(b)
@@ -395,6 +379,45 @@ async fn route_lookup_returns_the_exact_account_and_directory_fields() {
     assert_eq!(
         duplicate.as_database_error().unwrap().code().as_deref(),
         Some("23505")
+    );
+
+    let row = get_user_by_id(&db.pool, &a).await.unwrap().unwrap();
+    assert_eq!(row.identity_key_type, 3);
+    assert_eq!(row.identity_public_key, Some(key));
+    assert_eq!(row.route_id.as_deref(), Some(route));
+    assert_eq!(row.primary_device_id.as_deref(), Some(d.as_str()));
+
+    // The active devices, newest first; a signed-out one and another account's are not among them.
+    let (newer, gone) = (device(&db.pool, a).await, device(&db.pool, a).await);
+    let _other = device(&db.pool, b).await;
+    for (id, age, active) in [(&d, 2, true), (&newer, 1, true), (&gone, 0, false)] {
+        sqlx::query("UPDATE devices SET registered_at = now() - $2 * interval '1 day', is_active = $3 WHERE device_id = $1")
+            .bind(id).bind(age).bind(active).execute(&db.pool).await.unwrap();
+    }
+    // Only the routing columns are visible: reading account or device keys must fail here.
+    sqlx::raw_sql(
+        "ALTER TABLE users RENAME TO accounts;
+         CREATE VIEW users AS SELECT route_id, id FROM accounts;
+         ALTER TABLE devices RENAME TO device_rows;
+         CREATE VIEW devices AS SELECT device_id, user_id, is_active, registered_at FROM device_rows",
+    )
+    .execute(&db.pool)
+    .await
+    .unwrap();
+    let route_of = async |route: &str| get_route(&db.pool, route).await.unwrap();
+    assert_eq!(route_of(route).await, Some((a, vec![newer, d])));
+    for missing in ["f".repeat(64), String::new()] {
+        assert_eq!(route_of(&missing).await, None);
+    }
+    sqlx::query("UPDATE device_rows SET is_active = FALSE WHERE user_id = $1")
+        .bind(a)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        route_of(route).await,
+        Some((a, vec![])),
+        "an account with no active device is still an account"
     );
     db.cleanup().await;
 }
@@ -1005,5 +1028,117 @@ async fn migrations_enforce_resource_constraints_and_deletion_cascades() {
             "{table} must not retain deleted account resources"
         );
     }
+    db.cleanup().await;
+}
+
+/// Messaging forgets an account when Postgres announces it, so every change of what a send reads
+/// must be announced, by the statement itself and not by the code that ran it. What a send does not
+/// read must not be: NOTIFY takes a database-wide lock at commit.
+/// Mutation: drop any one of the four triggers of migration 081.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn every_change_of_a_delivery_route_is_announced_and_nothing_else() {
+    let db = Database::new(&MIGRATIONS).await;
+    let mut heard = sqlx::postgres::PgListener::connect_with(&db.pool)
+        .await
+        .unwrap();
+    heard.listen("delivery_route").await.unwrap();
+    let (a, b) = (user(&db.pool).await, user(&db.pool).await);
+    let mut steps: Vec<(&str, Vec<Uuid>)> = Vec::new();
+    // A marker after each step says where its announcements end.
+    let mark = async || {
+        sqlx::query("SELECT pg_notify('delivery_route', '')")
+            .execute(&db.pool)
+            .await
+            .unwrap();
+    };
+    mark().await;
+    let d = device(&db.pool, a).await;
+    mark().await;
+    steps.push(("a new account and nothing else", vec![]));
+    steps.push(("a device added", vec![a]));
+    for (step, sql, announced) in [
+        (
+            "key upload",
+            "UPDATE devices SET signed_prekey_public = '\\x05', key_updated_at = now() WHERE device_id = $1",
+            vec![],
+        ),
+        (
+            "written, not changed",
+            "UPDATE devices SET is_active = is_active WHERE device_id = $1",
+            vec![],
+        ),
+        (
+            "signed out",
+            "UPDATE devices SET is_active = FALSE WHERE device_id = $1",
+            vec![a],
+        ),
+        (
+            "order",
+            "UPDATE devices SET registered_at = now() + interval '1 day' WHERE device_id = $1",
+            vec![a],
+        ),
+        (
+            "profile",
+            "UPDATE users SET searchable = TRUE WHERE id = (SELECT user_id FROM devices WHERE device_id = $1)",
+            vec![],
+        ),
+        (
+            "address",
+            "UPDATE users SET route_id = 'r' WHERE id = (SELECT user_id FROM devices WHERE device_id = $1)",
+            vec![a],
+        ),
+    ] {
+        let done = sqlx::query(sql).bind(&d).execute(&db.pool).await.unwrap();
+        assert_eq!(done.rows_affected(), 1, "{step}");
+        mark().await;
+        steps.push((step, announced));
+    }
+    sqlx::query("UPDATE devices SET user_id = $2 WHERE device_id = $1")
+        .bind(&d)
+        .bind(b)
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    mark().await;
+    steps.push(("moved to another account", vec![a, b]));
+    let mut tx = db.pool.begin().await.unwrap();
+    sqlx::query("DELETE FROM devices")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.rollback().await.unwrap();
+    mark().await;
+    steps.push(("rolled back", vec![]));
+    for (step, id) in [
+        ("account without devices deleted", a),
+        ("account deleted with its device", b),
+    ] {
+        sqlx::query("DELETE FROM users WHERE id = $1")
+            .bind(id)
+            .execute(&db.pool)
+            .await
+            .unwrap();
+        mark().await;
+        steps.push((step, vec![id]));
+    }
+    for (step, mut expected) in steps {
+        let mut got = Vec::new();
+        loop {
+            let n = tokio::time::timeout(std::time::Duration::from_secs(5), heard.recv())
+                .await
+                .expect("the marker arrives")
+                .unwrap();
+            if n.payload().is_empty() {
+                break;
+            }
+            got.push(Uuid::parse_str(n.payload()).expect("an account id"));
+        }
+        got.sort();
+        got.dedup();
+        expected.sort();
+        assert_eq!(got, expected, "{step}");
+    }
+    drop(heard);
     db.cleanup().await;
 }

@@ -1,3 +1,4 @@
+use anyhow::Context;
 use std::sync::Arc;
 
 use crate::context::MessagingServiceContext;
@@ -284,39 +285,55 @@ pub(crate) async fn dispatch_sealed_sender(
     // Resolve it to the internal UUID, then keep all delivery and recipient-bound credential
     // logic UUID-based.
     let addressed_by_key = recipient_address.starts_with("ed25519:");
+    // The one device this envelope was encrypted for, when the sender named it.
+    // Empty means "every active device of the recipient", which is what every sealed
+    // envelope meant before the field existed — and why a second device in one account
+    // received ciphertext it could not decrypt and a certificate it could not unseal.
+    // Same normaliser as the unsealed ingress path — one rule, one place.
+    let recipient_device = core::normalize_device_id(&sealed_inner.recipient_device);
+
     // A key no account here has is charged and answered as one an account has (todo/266): the
     // intake check and the token gate below run against the address itself, a keyspace nobody
     // publishes to and nobody is delivered to, and only then is the envelope dropped. Until
     // 2026-11-08 it left before the gate, so under `enforce` a send without a token was refused
     // for a key with an account and accepted for one without — whether a key has an account,
     // answered for free.
-    let (recipient_id, no_account_for_key) = if addressed_by_key {
+    // Its active devices come in the same query and are used after the gate.
+    let (recipient_id, no_account_for_key, route_devices) = if addressed_by_key {
         let parsed = construct_server_shared::UserId::parse(&recipient_address)
             .map_err(|e| anyhow::anyhow!("Invalid sealed recipient address: {e}"))?;
         let Some(route_id) = parsed.route_id() else {
             anyhow::bail!("Sealed recipient address did not produce a route_id");
         };
-        match construct_db::get_user_by_route_id(&context.db_pool, route_id.as_str()).await? {
-            Some(recipient) => {
+        match context
+            .routes
+            .by_key(
+                &context.db_pool,
+                route_id.as_str(),
+                recipient_device.as_deref(),
+            )
+            .await
+            .context(construct_queue::MailboxUnavailable)?
+        {
+            Some((recipient_id, devices)) => {
                 construct_metrics::MSG_SEALED_KEY_ADDRESS_TOTAL
                     .with_label_values(&["resolved"])
                     .inc();
-                (recipient.id.to_string(), false)
+                (recipient_id.to_string(), false, Some(devices))
             }
             None => {
                 construct_metrics::MSG_SEALED_KEY_ADDRESS_TOTAL
                     .with_label_values(&["unresolved"])
                     .inc();
-                (recipient_address, true)
+                (recipient_address, true, None)
             }
         }
     } else {
-        (recipient_address, false)
+        (recipient_address, false, None)
     };
 
     // ── Privacy Pass token redemption (stealth-sealed-sender-v2 Phase 1) ───
-    // Redeem before dispatch, which is where a repeated copy is recognised. The existing retry
-    // contract spends a fresh token on each attempt
+    // Redeem before dispatch. The existing retry contract spends a fresh token on each attempt
     // (decisions/sealed-sender-anti-abuse-economics.md): even a failed write does not refund a
     // nonce. t2 in sealed_matrix_tests holds this ordering.
     // What the sender is told about its intake tag. Unspecified while the policy is off: no
@@ -432,7 +449,12 @@ pub(crate) async fn dispatch_sealed_sender(
         } // if intake.owes_token()
     }
 
-    if no_account_for_key {
+    // Without the account mailbox an account with no active device has nowhere to be written to, and
+    // nobody could open the copy. An error here would tell a holder of the key alone that it has an
+    // account, so it is answered as a key without one.
+    let no_mailbox_for_key = !context.config.messaging.mailbox_user_write
+        && route_devices.as_ref().is_some_and(Vec::is_empty);
+    if no_account_for_key || no_mailbox_for_key {
         // Paid for, and answered as an account with no device named would be: accepted, the
         // verdict the check above gave, no devices. Dropped: there is no mailbox to write to.
         // A position like a delivery's, from the same counter.
@@ -449,16 +471,13 @@ pub(crate) async fn dispatch_sealed_sender(
         });
     }
 
-    // The one device this envelope was encrypted for, when the sender named it.
-    // Empty means "every active device of the recipient", which is what every sealed
-    // envelope meant before the field existed — and why a second device in one account
-    // received ciphertext it could not decrypt and a certificate it could not unseal.
-    // Same normaliser as the unsealed ingress path — one rule, one place.
-    let recipient_device = core::normalize_device_id(&sealed_inner.recipient_device);
-
     // Past this point the recipient is a UUID whether or not it was addressed by one.
-    let active_devices =
-        core::fetch_recipient_device_ids_for_user(&context.db_pool, &recipient_id).await;
+    let active_devices = match route_devices {
+        Some(devices) => devices,
+        None => {
+            core::recipient_devices(context, &recipient_id, recipient_device.as_deref()).await?
+        }
+    };
     let names_a_device_of_recipient = addressed_by_key
         && core::names_a_device_of(
             &context.db_pool,
@@ -619,9 +638,7 @@ mod tests {
 #[cfg(test)]
 mod order_position_tests {
     use super::convert_envelope_to_proto;
-    use crate::core::position_for_retry;
     use construct_message::{MessageEnvelope, OrderPosition};
-    use construct_queue::Dispatched;
 
     const POSITION: OrderPosition = OrderPosition {
         server_ms: 1_797_076_502_546,
@@ -682,19 +699,5 @@ mod order_position_tests {
                 None
             );
         }
-    }
-
-    /// A retry of a committed send is answered with the first send's position, a first send with
-    /// none (it takes its own), and a retry whose marker predates positions with a new one.
-    /// Mutation: answer `Dispatched::Yes(Some(_))` with a fresh stamp.
-    #[test]
-    fn a_retry_is_answered_with_the_first_sends_position() {
-        assert_eq!(position_for_retry(Dispatched::No), None);
-        assert_eq!(
-            position_for_retry(Dispatched::Yes(Some(POSITION))),
-            Some(POSITION)
-        );
-        let fresh = position_for_retry(Dispatched::Yes(None)).expect("a retry is answered");
-        assert!(fresh > POSITION, "a new position comes from the clock now");
     }
 }

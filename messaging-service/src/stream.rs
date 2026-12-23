@@ -90,11 +90,7 @@ pub(crate) async fn handle_stream_request(
 
             // ── Regular message path ────────────────────────────────────────
             if let Some(uid) = user_id {
-                let recipient_id = envelope
-                    .recipient
-                    .as_ref()
-                    .map(|r| r.user_id.clone())
-                    .unwrap_or_default();
+                let recipient_id = envelope.recipient.map(|r| r.user_id).unwrap_or_default();
                 if recipient_id.is_empty() {
                     return Err(anyhow::anyhow!("recipient is required"));
                 }
@@ -240,11 +236,11 @@ pub(crate) async fn handle_stream_request(
                 use construct_server_shared::message::types::{
                     MessageEnvelope, ProtoEnvelopeContext,
                 };
-                let msg_envelope = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+                let msg_envelope = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
                     sender_id: uid.to_string(),
                     recipient_id,
                     message_id: message_id.clone(),
-                    encrypted_payload: envelope.encrypted_payload.to_vec(),
+                    encrypted_payload: envelope.encrypted_payload,
                     content_type: envelope.content_type,
                     recipient_device: core::named_recipient_device(
                         envelope.recipient_device.as_ref(),
@@ -570,10 +566,6 @@ fn compare_stream_ids(a: &str, b: &str) -> std::cmp::Ordering {
 pub(crate) const STREAM_MAILBOX_PAGE: usize = 50;
 
 /// Poll for new messages from Redis Streams
-///
-/// Takes `queue` as a per-stream clone rather than locking the global
-/// `context.queue` mutex. This allows concurrent XREAD calls from multiple
-/// connected users without serializing on a single lock.
 ///
 /// `subscribe_with_cursor_seen`: true if this connection already processed a
 /// Subscribe that carried a valid `since_cursor`. Polling with `last_stream_id

@@ -102,11 +102,16 @@ pub struct MessagingConfig {
     pub reject_legacy_sealed_sender: bool,
 
     // ── Mailbox cutover (minimal-server-delivery step 4) ────────────────────
-    /// When true (default), `write_message_to_device_streams` also XADDs the legacy
-    /// user stream `delivery:offline:{user}`. Set `MSG_MAILBOX_USER_WRITE=0` to stop
-    /// user-stream writes after cutover gates pass — device streams remain. Rollback
-    /// = set back to 1. See construct-docs decisions/minimal-server-delivery.md.
+    /// When true, `write_message_to_device_streams` also XADDs the legacy user stream
+    /// `delivery:offline:{user}`. Off by default: the devices' own streams are the mailbox.
+    /// `MSG_MAILBOX_USER_WRITE=1` is the rollback, and goes with the flag once no user
+    /// stream holds an entry. See construct-docs decisions/minimal-server-delivery.md.
     pub mailbox_user_write: bool,
+
+    /// How many recipient accounts messaging remembers with their devices, instead of asking
+    /// Postgres on every send. 0, the default, remembers none. Turn it on when `RouteLookupsHigh`
+    /// fires. See construct-docs decisions/membership-changes-are-announced-by-postgres.md.
+    pub route_cache_accounts: usize,
 }
 
 impl MessagingConfig {
@@ -182,14 +187,19 @@ impl MessagingConfig {
                 Err(_) => false,
             },
 
-            // Default on. Explicit "0"/"false"/"off" disables user-stream XADD.
+            // Default off. Only an explicit "1"/"true"/"yes"/"on" writes the user stream.
             mailbox_user_write: match std::env::var("MSG_MAILBOX_USER_WRITE") {
-                Ok(s) => {
-                    let s = s.trim().to_ascii_lowercase();
-                    !(s == "0" || s == "false" || s == "off" || s == "no")
-                }
-                Err(_) => true,
+                Ok(s) => matches!(
+                    s.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                ),
+                Err(_) => false,
             },
+
+            route_cache_accounts: std::env::var("MSG_ROUTE_CACHE_ACCOUNTS")
+                .ok()
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0),
         }
     }
 }

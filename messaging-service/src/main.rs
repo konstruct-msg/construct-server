@@ -10,6 +10,7 @@ mod notification_context;
 mod notification_core;
 mod notification_grpc;
 mod receipts;
+mod routes;
 mod sealed_ip;
 mod send_checks;
 mod sentinel;
@@ -47,7 +48,6 @@ use sentinel::SentinelGrpcService;
 use serde_json::json;
 use std::env;
 use std::sync::Arc;
-use tokio::sync::Mutex;
 use tower::ServiceBuilder;
 use tower_http::trace::TraceLayer;
 use tracing::info;
@@ -111,13 +111,10 @@ async fn main() -> Result<()> {
 
     // Initialize Redis
     info!("Connecting to Redis...");
-    let message_queue = MessageQueue::new(config.queue_config())
+    let queue = MessageQueue::new(config.queue_config())
         .await
         .context("Failed to create message queue")?;
-    // Clone ConnectionManager before moving queue into Mutex — allows lock-free access later.
-    let redis_conn = message_queue.clone_redis_connection();
-    let maintenance_queue = message_queue.clone();
-    let queue = Arc::new(Mutex::new(message_queue));
+    let redis_conn = queue.clone_redis_connection();
     info!("Connected to Redis");
 
     info!("Using Redis Streams for direct message delivery");
@@ -218,9 +215,11 @@ async fn main() -> Result<()> {
 
     // Create service context
     let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
+    let routes =
+        crate::routes::Routes::start(&config.database_url, config.messaging.route_cache_accounts);
     let context = Arc::new(MessagingServiceContext {
         db_pool,
-        queue,
+        queue: queue.clone(),
         auth_manager,
         notification_context: Some(notification_context),
         sentinel: Some(sentinel_core),
@@ -230,6 +229,7 @@ async fn main() -> Result<()> {
         token_issuer_key,
         token_enc_static_secret,
         wakeups,
+        routes,
     });
 
     // handlers module is local (messaging-service/src/handlers.rs)
@@ -277,7 +277,7 @@ async fn main() -> Result<()> {
     });
     info!("Messaging gRPC listening on {}", grpc_bind_address);
 
-    mailbox_age_sweep::spawn(maintenance_queue);
+    mailbox_age_sweep::spawn(queue);
 
     // HTTP: health/metrics + federation S2S only.
     // Client APIs are gRPC (MessagingService, NotificationService, MediaService).

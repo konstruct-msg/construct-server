@@ -382,14 +382,30 @@ pub static MSG_MAILBOX_READ_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     .expect("Failed to register MSG_MAILBOX_READ_TOTAL metric")
 });
 
-/// Delivered mailbox entries that the **device** stream did not have — they survived
-/// only because the legacy user stream is still written and still read.
+/// Lookups of a recipient's account and devices on the send path, by where the answer came from.
 ///
-/// This is the gate for `MSG_MAILBOX_USER_WRITE=0`, and `MSG_MAILBOX_READ_TOTAL` is not:
-/// counting reads that *used* dual-read says clients send a `device_id`, and says nothing
-/// about whether the device streams are complete. Completeness is the entire question,
-/// because every message counted here is one the cutover would drop. Flip the flag only
-/// after this has been flat zero for the gate window.
+/// `database` is the query load that `RouteLookupsHigh` watches: it says when to set
+/// `MSG_ROUTE_CACHE_ACCOUNTS`. With it set, `memory` against `database` is the hit share, and
+/// `memory` standing still means the membership announcements are not heard.
+pub static MSG_ROUTE_LOOKUP_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        opts!(
+            "construct_msg_route_lookup_total",
+            "Lookups of a recipient's account and devices, by source of the answer"
+        ),
+        &["source"]
+    )
+    .expect("Failed to register MSG_ROUTE_LOOKUP_TOTAL metric")
+});
+
+/// Delivered mailbox entries that the **device** stream did not have — they survived
+/// only because the legacy user stream is still read.
+///
+/// This is the gate for removing that read (and was the gate for no longer writing the stream,
+/// `MSG_MAILBOX_USER_WRITE`), and `MSG_MAILBOX_READ_TOTAL` is not: counting reads that *used*
+/// dual-read says clients send a `device_id`, and says nothing about whether the device streams
+/// are complete. Completeness is the entire question, because every message counted here is one
+/// that would be lost without the read.
 pub static MSG_MAILBOX_USER_ONLY_ENTRIES_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
     register_int_counter_vec!(
         opts!(
@@ -432,22 +448,6 @@ pub static MSG_MAILBOX_GAP_REPORTED_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
         &["path"]
     )
     .expect("Failed to register MSG_MAILBOX_GAP_REPORTED_TOTAL metric")
-});
-
-/// Sends refused as a retry of a delivery already in a mailbox (`msg:dedup:v2:…`,
-/// `MESSAGE_DEDUP_TTL_SECS`). Labels: `path` = `unary` (the `SendMessage` fast path, before
-/// rate counters) | `dispatch` (the recheck in `dispatch_envelope`) | `sealed` (the same check for a
-/// sealed copy, which is how nearly every message is sent). How often clients resend
-/// what the server already holds — the share of traffic the 7-day window (vault todo 019) is for.
-pub static MSG_DEDUP_HIT_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
-    register_int_counter_vec!(
-        opts!(
-            "construct_msg_dedup_hit_total",
-            "Sends answered as an idempotent retry of a delivery already in the mailbox"
-        ),
-        &["path"]
-    )
-    .expect("Failed to register MSG_DEDUP_HIT_TOTAL metric")
 });
 
 /// Sealed sends accepted for dispatch, by the door they came in through.
@@ -739,14 +739,13 @@ pub static MSG_INTAKE_PUBLISH_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 // operators can alert when abuse controls are degraded.
 //
 // Label `control` (stable names — do not rename without dashboard updates):
-//   send_dedup          — SendMessage idempotency / duplicate check
-//   dispatch_dedup      — dispatch_envelope dedup mark/check
 //   sentinel            — SentinelCore::check_send_permission outer Err
 //   rate_trust          — TrustLevel + hourly/fanout limits skipped (Redis down)
 //   sealed_ip           — RETIRED 2026-09-13. Meant "the per-IP window was skipped";
 //                         that branch no longer exists, the window degrades instead.
-//   delivery_tag        — RETIRED 2026-12-19. A repeated sealed copy is recognised by the
-//                         dispatch marker, so this is `dispatch_dedup` now.
+//   delivery_tag, send_dedup, dispatch_dedup
+//                       — RETIRED 2026-12. The server no longer looks for repeated sends; the
+//                         recipient drops them by id.
 //   federation_origin   — federation per-origin rate limit
 //   otpk_drain_check    — key-service OTPK drain threshold (Redis GET)
 //   otpk_drain_record   — key-service OTPK drain counter (Redis INCR)
@@ -900,6 +899,9 @@ pub fn init_registry() {
     Lazy::force(&SIGNALING_SDP_REFUSED_TOTAL);
     Lazy::force(&MSG_MAILBOX_READ_TOTAL);
     Lazy::force(&MSG_MAILBOX_WRITE_TOTAL);
+    for source in ["memory", "database"] {
+        MSG_ROUTE_LOOKUP_TOTAL.with_label_values(&[source]);
+    }
     // Both children, for the same reason as the two sets below, and with more at stake than
     // either. This is the gate for `MSG_MAILBOX_USER_WRITE=0`, a flag that drops every message
     // this counter would have caught — and its increment sits behind `if page.user_only > 0`, so
@@ -918,10 +920,6 @@ pub fn init_registry() {
         MSG_MAILBOX_USER_ONLY_ENTRIES_TOTAL.with_label_values(&[path]);
         MSG_MAILBOX_SIBLING_ENTRIES_SKIPPED_TOTAL.with_label_values(&[path]);
         MSG_MAILBOX_GAP_REPORTED_TOTAL.with_label_values(&[path]);
-    }
-    // Closed label set: the two places a send is recognised as a retry.
-    for path in ["unary", "dispatch"] {
-        MSG_DEDUP_HIT_TOTAL.with_label_values(&[path]);
     }
     // Both children, not just the family. This label set is closed — a sealed send arrives by
     // one of exactly two doors — and the whole point of the counter is the *ratio* between them.

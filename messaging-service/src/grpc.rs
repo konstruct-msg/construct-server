@@ -132,10 +132,7 @@ impl MessagingService for MessagingGrpcService {
         let (tx, rx) = mpsc::channel(channel_capacity);
 
         tokio::spawn(async move {
-            // Per-stream queue clone — avoids contention on the global context.queue mutex.
-            // ConnectionManager is Clone and pipelines commands internally, so concurrent
-            // XREAD calls from different stream tasks can proceed in parallel.
-            let mut stream_queue = context.queue.lock().await.clone();
+            let mut stream_queue = context.queue.clone();
 
             // Initialise from auth metadata (Bearer); envelope.sender is never trusted.
             let mut user_id: Option<uuid::Uuid> = auth_user_id;
@@ -487,50 +484,6 @@ impl MessagingService for MessagingGrpcService {
 
         use construct_server_shared::message::types::{MessageEnvelope, ProtoEnvelopeContext};
         let recipient_device = core::named_recipient_device(envelope.recipient_device.as_ref());
-        let dedup_key = construct_queue::MessageDedupKey::new(
-            &sender_id.to_string(),
-            &recipient.user_id,
-            recipient_device.as_deref(),
-            &message_id,
-        );
-
-        // ── Early idempotency fast-path ─────────────────────────────────────────
-        // Check if this message_id was already dispatched BEFORE touching rate
-        // counters.  Client retries after a disconnect share the same message_id,
-        // so without this check every retry inflates the hourly rate counter.
-        {
-            let mut conn = self.context.redis_conn.clone();
-            match construct_queue::dispatched_position(&mut conn, &dedup_key).await {
-                Ok(dispatched) => {
-                    // First time: proceed to the rate check. A retry is answered with the
-                    // position the first send was given, so the sender keeps its place.
-                    if let Some(position) = core::position_for_retry(dispatched) {
-                        tracing::debug!(
-                            message_id = %message_id,
-                            "send_message: duplicate retry — returning cached success"
-                        );
-                        construct_metrics::MSG_DEDUP_HIT_TOTAL
-                            .with_label_values(&["unary"])
-                            .inc();
-                        return Ok(Response::new(proto::SendMessageResponse {
-                            message_id,
-                            message_number: 0,
-                            server_timestamp: position.server_ms,
-                            success: true,
-                            error: None,
-                            attempt_id: attempt_id.clone(),
-                            intake_verdict: proto::IntakeVerdict::Unspecified as i32,
-                            recipient_active_devices: Vec::new(),
-                        }));
-                    }
-                }
-                Err(_) => {
-                    // Fail-open: Redis unavailable — proceed (may double-count rate).
-                    construct_metrics::record_abuse_fail_open("send_dedup");
-                }
-            }
-        }
-
         // Block check: if recipient has blocked sender → return BLOCKED (not an error status).
         let recipient_id_uuid = uuid::Uuid::parse_str(&recipient.user_id)
             .map_err(|_| Status::invalid_argument("invalid recipient.user_id"))?;
@@ -700,11 +653,11 @@ impl MessagingService for MessagingGrpcService {
 
         let t_dispatch = std::time::Instant::now();
         let rate_ms = t_dispatch.duration_since(t_rate).as_millis();
-        let msg_envelope = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let msg_envelope = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: sender_id.to_string(),
-            recipient_id: recipient.user_id.clone(),
+            recipient_id: recipient.user_id,
             message_id: message_id.clone(),
-            encrypted_payload: envelope.encrypted_payload.to_vec(),
+            encrypted_payload: envelope.encrypted_payload,
             content_type: envelope.content_type,
             // Carried across the boundary rather than dropped: until now the only
             // reader of this field was the Sentinel check above, so a sender that
@@ -923,9 +876,6 @@ impl MessagingService for MessagingGrpcService {
             .map_err(|_| Status::invalid_argument("limit must not be negative"))?;
         let since = req.since_cursor.as_deref();
 
-        // Hold the lock only for XREAD — release immediately after so other handlers
-        // are not blocked during the message-building loop below.
-        //
         // since_cursor is a *read offset only* (no XTRIM). With device_id, dual-read
         // merges device + user streams (minimal-server-delivery step 3).
         if let Some(cursor) = since
@@ -947,23 +897,15 @@ impl MessagingService for MessagingGrpcService {
         } else {
             "user_only"
         };
-        let page = {
-            let mut queue = self.context.queue.lock().await;
-            queue
-                .read_mailbox_messages(&user_id, device_id.as_deref(), since, since, limit)
-                .await
-                .map_err(|e| Status::internal(format!("Failed to read messages: {}", e)))?
-        };
+        let mut queue = self.context.queue.clone();
+        let page = queue
+            .read_mailbox_messages(&user_id, device_id.as_deref(), since, since, limit)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to read messages: {e}")))?;
         // The device is reading its mailbox: whatever push announced these messages is consumed,
         // so the next envelope may push again. Failure is harmless — the marker expires.
         if let Some(device) = device_id.as_deref().filter(|d| !d.is_empty()) {
-            let _ = self
-                .context
-                .queue
-                .lock()
-                .await
-                .clear_push_outstanding(device)
-                .await;
+            let _ = queue.clear_push_outstanding(device).await;
         }
         // Taken from the page, not from what survives the receipt filter below: a full page of
         // receipts used to report has_more=false and stall offline catch-up, and a page stopped
@@ -1059,7 +1001,6 @@ impl MessagingService for MessagingGrpcService {
         // (decisions/mailbox-gap-is-reported.md). Best effort — a failed check is no gap.
         let gap = match since {
             Some(cursor) => {
-                let mut queue = self.context.queue.lock().await;
                 match queue
                     .mailbox_gap(&user_id, device_id.as_deref(), cursor)
                     .await
@@ -1105,19 +1046,15 @@ impl MessagingService for MessagingGrpcService {
         let envelope =
             MessageEnvelope::new_key_sync(sender_id.to_string(), recipient_user_id.clone());
 
-        // Fan out like every other delivery. Writing the user stream directly was the last
-        // path that bypassed the mailbox: it survives today only because dual-read still
-        // reads that stream, and `MSG_MAILBOX_USER_WRITE=0` would make KEY_SYNC undeliverable
-        // without a single error — the flag exists to be flipped by ops, so this cannot
-        // depend on it staying on.
-        let device_ids =
-            core::fetch_recipient_device_ids_for_user(&self.context.db_pool, &recipient_user_id)
-                .await;
-        let mut queue = self.context.queue.lock().await;
+        // Fan out like every other delivery: the devices' own streams are the mailbox.
+        let device_ids = core::recipient_devices(&self.context, &recipient_user_id, None)
+            .await
+            .map_err(dispatch_status)?;
+        let mut queue = self.context.queue.clone();
         queue
             .write_message_to_device_streams(&recipient_user_id, &device_ids, &envelope)
             .await
-            .map_err(|e| Status::internal(format!("Failed to queue KEY_SYNC: {e}")))?;
+            .map_err(dispatch_status)?;
 
         // One person per line: who asked whom is an edge (vault task 391).
         tracing::info!(
@@ -1220,10 +1157,7 @@ pub(crate) async fn extract_authed_identity(
     // Fail-closed: reject if Redis is unavailable, the JTI is blocklisted, or the device was
     // revoked (covers all outstanding tokens for that device_id).
     //
-    // Both markers in one `MGET`, and on the lock-free connection rather than `context.queue`:
-    // this is the only Redis work every authenticated call does, so a queue mutex held here would
-    // make the cheapest check the most contended one — an authenticated send would wait behind
-    // another send's mailbox fan-out before it was even allowed to look at the blocklist.
+    // Check both markers in one MGET.
     let mut conn = context.redis_conn.clone();
     let standing =
         construct_queue::blocklist_standing(&mut conn, &claims.jti, claims.device_id.as_deref())

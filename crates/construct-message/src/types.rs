@@ -363,10 +363,6 @@ pub struct OrderPosition {
 }
 
 impl OrderPosition {
-    /// Prefix of [`Self::to_marker`]: a marker written before positions existed holds a bare `1`,
-    /// which must not read as the position one millisecond after the epoch.
-    const MARKER_PREFIX: &'static str = "pos:";
-
     /// The position after `last` when the clock reads `now_ms`: the clock, or one past `last` when
     /// the clock stands still or stepped back, so two messages accepted one after the other never
     /// swap places or share one. A burst of more than one message per millisecond runs ahead of
@@ -378,19 +374,6 @@ impl OrderPosition {
             },
             _ => OrderPosition { server_ms: now_ms },
         }
-    }
-
-    /// The text form kept as a dedup marker's value: `pos:<server_ms>`.
-    pub fn to_marker(self) -> String {
-        format!("{}{}", Self::MARKER_PREFIX, self.server_ms)
-    }
-
-    /// Reads [`Self::to_marker`]'s form. `None` for anything else, including the bare `1` a marker
-    /// written before positions existed holds.
-    pub fn from_marker(marker: &str) -> Option<OrderPosition> {
-        Some(OrderPosition {
-            server_ms: marker.strip_prefix(Self::MARKER_PREFIX)?.parse().ok()?,
-        })
     }
 }
 
@@ -670,28 +653,29 @@ impl MessageEnvelope {
     ///
     /// The server stores `encrypted_payload` as raw bytes (MessagePack bin) and
     /// routes the message to the recipient. It never inspects the payload contents.
-    pub fn from_proto_envelope(ctx: &ProtoEnvelopeContext) -> Self {
+    pub fn from_proto_envelope(ctx: ProtoEnvelopeContext) -> Self {
         // Map proto ContentType to MessageType + payload representation.
         // SESSION_RESET=21 and KEY_SYNC=22 are control messages — store their type
         // as UTF-8 bytes so convert_envelope_to_proto can recover it.
         const CONTENT_TYPE_SESSION_RESET: i32 = 21;
         const CONTENT_TYPE_KEY_SYNC: i32 = 22;
 
-        let (message_type, encoded_payload) = match ctx.content_type {
-            CONTENT_TYPE_SESSION_RESET => (MessageType::ControlMessage, b"SESSION_RESET".to_vec()),
-            CONTENT_TYPE_KEY_SYNC => (MessageType::ControlMessage, b"KEY_SYNC".to_vec()),
-            _ => (MessageType::DirectMessage, ctx.encrypted_payload.clone()),
-        };
-
+        // Hash the original bytes even when a control label replaces them in storage.
         let mut hasher = Sha256::new();
         hasher.update(ctx.message_id.as_bytes());
         hasher.update(&ctx.encrypted_payload);
         let content_hash = hex::encode(hasher.finalize());
 
+        let (message_type, encoded_payload) = match ctx.content_type {
+            CONTENT_TYPE_SESSION_RESET => (MessageType::ControlMessage, b"SESSION_RESET".to_vec()),
+            CONTENT_TYPE_KEY_SYNC => (MessageType::ControlMessage, b"KEY_SYNC".to_vec()),
+            _ => (MessageType::DirectMessage, ctx.encrypted_payload),
+        };
+
         Self {
-            message_id: ctx.message_id.clone(),
-            sender_id: ctx.sender_id.clone(),
-            recipient_id: ctx.recipient_id.clone(),
+            message_id: ctx.message_id,
+            sender_id: ctx.sender_id,
+            recipient_id: ctx.recipient_id,
             timestamp: chrono::Utc::now().timestamp(),
             message_type,
             ephemeral_public_key: None, // inside encrypted_payload
@@ -708,7 +692,7 @@ impl MessageEnvelope {
             sealed_inner: None,
             max_queue_len: None,
             proto_content_type: Some(ctx.content_type),
-            recipient_device: ctx.recipient_device.clone(),
+            recipient_device: ctx.recipient_device,
             order_position: None,
         }
     }
@@ -750,7 +734,7 @@ mod tests {
             recipient_device: None,
         };
 
-        let envelope = MessageEnvelope::from_proto_envelope(&ctx);
+        let envelope = MessageEnvelope::from_proto_envelope(ctx);
 
         assert_eq!(envelope.sender_id, "sender-uuid");
         assert_eq!(envelope.recipient_id, "recipient-uuid");
@@ -785,7 +769,7 @@ mod tests {
             recipient_device: None,
         };
 
-        let env = MessageEnvelope::from_proto_envelope(&ctx);
+        let env = MessageEnvelope::from_proto_envelope(ctx);
 
         // SESSION_RESET_INIT carries encrypted payload → DirectMessage, not ControlMessage
         assert_eq!(env.message_type, MessageType::DirectMessage);
@@ -827,7 +811,7 @@ mod tests {
             content_type: 24,
             recipient_device: None,
         };
-        let env = MessageEnvelope::from_proto_envelope(&ctx);
+        let env = MessageEnvelope::from_proto_envelope(ctx);
 
         let json = serde_json::to_string(&env).unwrap();
         assert!(json.contains("protoContentType"));
@@ -1078,7 +1062,7 @@ mod tests {
 
     #[test]
     fn test_validate_direct_message_passes() {
-        let env = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let env = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: "alice".to_string(),
             recipient_id: "bob".to_string(),
             message_id: "msg-1".to_string(),
@@ -1194,7 +1178,7 @@ mod tests {
 
     #[test]
     fn test_validate_mls_message_requires_mls_payload() {
-        let mut env = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let mut env = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: "alice".to_string(),
             recipient_id: "group-1".to_string(),
             message_id: "mls-1".to_string(),
@@ -1213,7 +1197,7 @@ mod tests {
 
     #[test]
     fn test_validate_federated_message_requires_origin_server() {
-        let mut env = MessageEnvelope::from_proto_envelope(&ProtoEnvelopeContext {
+        let mut env = MessageEnvelope::from_proto_envelope(ProtoEnvelopeContext {
             sender_id: "alice".to_string(),
             recipient_id: "bob".to_string(),
             message_id: "fed-1".to_string(),
@@ -1259,22 +1243,6 @@ mod order_position_tests {
         let stepped_back = OrderPosition::next_after(Some(same_ms), 900);
         assert_eq!(stepped_back, at(1_002));
         assert!(first < same_ms && same_ms < stepped_back);
-    }
-
-    /// A retry's answer comes from the marker, so the marker must read back as the same position;
-    /// a marker from before positions (`1`) and anything malformed read as none. Mutation: drop
-    /// the prefix (the old `1` reads as a position).
-    #[test]
-    fn a_marker_reads_back_as_the_position_it_was_written_from() {
-        let position = at(1_797_076_502_546);
-        assert_eq!(position.to_marker(), "pos:1797076502546");
-        assert_eq!(
-            OrderPosition::from_marker(&position.to_marker()),
-            Some(position)
-        );
-        for legacy in ["1", "", "pos:", "pos:x", "1797076502546", "x:1"] {
-            assert_eq!(OrderPosition::from_marker(legacy), None, "{legacy:?}");
-        }
     }
 
     /// The position survives the mailbox's MessagePack, and an entry written before the field
