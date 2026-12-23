@@ -9,6 +9,23 @@ use construct_metrics::AUTH_FAILURES_TOTAL;
 use serde::Serialize;
 use uuid::Uuid;
 
+/// Hold the account lock from invalidation through the membership change.
+/// A cancelled writer leaves a cold cache. A failed invalidation rolls back.
+pub async fn membership_change(
+    context: &AppContext,
+    user: &Uuid,
+) -> anyhow::Result<sqlx::Transaction<'static, sqlx::Postgres>> {
+    let mut tx = context.db_pool.begin().await?;
+    construct_db::lock_membership(&mut tx, user).await?;
+    context
+        .queue
+        .lock()
+        .await
+        .invalidate_route(&user.to_string())
+        .await?;
+    Ok(tx)
+}
+
 #[derive(Debug, Clone)]
 pub struct DevicePublicKeysInput {
     pub verifying_key: Vec<u8>,
@@ -300,12 +317,19 @@ pub async fn deactivate_device_unless_primary(
         return Ok(DeviceDeactivation::RefusedPrimary);
     }
 
-    let deactivated = construct_db::deactivate_device(&app_context.db_pool, device_id)
+    let mut tx = membership_change(app_context, user_id)
+        .await
+        .map_err(|_| AppError::internal("Cannot invalidate delivery route"))?;
+    let deactivated = construct_db::deactivate_device(&mut tx, user_id, device_id)
         .await
         .map_err(|e| {
             tracing::error!(error = %e, op, "device deactivate: failed");
             AppError::internal("Cannot complete request (device deactivation failed)")
         })?;
+
+    tx.commit()
+        .await
+        .map_err(|_| AppError::internal("Cannot commit device deactivation"))?;
 
     // Before the early return: when the marker failed on the first attempt the row is already
     // inactive, and a retry that skipped it would leave messaging accepting the device.

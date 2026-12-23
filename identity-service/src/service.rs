@@ -86,6 +86,35 @@ pub(crate) fn extract_user_id_from_metadata(
     construct_server_shared::auth_utils::extract_user_id(auth_manager, metadata)
 }
 
+impl IdentityGrpcService {
+    pub(crate) async fn link_device(
+        &self,
+        user_id: uuid::Uuid,
+        device_data: construct_db::CreateDeviceData,
+    ) -> Result<(), tonic::Status> {
+        use tonic::Status;
+        let mut tx = construct_server_shared::auth_service::core::membership_change(
+            &self.context.to_app_context(),
+            &user_id,
+        )
+        .await
+        .map_err(|_| Status::unavailable("Cannot invalidate delivery route"))?;
+        construct_db::create_device_in(&mut tx, device_data, Some(user_id))
+            .await
+            .map_err(|e| {
+                let msg = e.to_string();
+                if msg.contains("IDENTITY_KEY_CONFLICT") {
+                    Status::already_exists("Identity key already registered by another device")
+                } else {
+                    Status::internal(format!("Failed to create device: {msg}"))
+                }
+            })?;
+        tx.commit()
+            .await
+            .map_err(|_| Status::internal("Cannot commit linked device"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

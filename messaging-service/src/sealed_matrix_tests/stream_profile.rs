@@ -820,6 +820,7 @@ async fn run_profile(capacity: Option<usize>) -> Result<()> {
     let mut conn = construct_redis::connect_manager(&redis_url).await?;
     let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
     let ctx = Arc::new(MessagingServiceContext {
+        routes: Default::default(),
         db_pool: Arc::new(db),
         queue: Arc::new(Mutex::new(queue)),
         auth_manager: Arc::new(AuthManager::new(&config)?),

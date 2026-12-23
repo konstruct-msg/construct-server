@@ -25,6 +25,16 @@ pub use tokens::{
     BlocklistStanding, blocklist_standing, invalidated_token_key, revoked_device_key,
 };
 
+/// No routing addresses or device lists in Redis. A missing version forces a
+/// fresh database read, whether it was deleted by identity or simply expired.
+pub fn route_version_key(user: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "route:version:{}",
+        hex::encode(Sha256::digest(user.as_bytes()))
+    )
+}
+
 /// How long a message may sit in a mailbox: the hourly age sweep
 /// (`trim_streams_by_age`) deletes anything older. Delivery deletes nothing —
 /// retention is this sweep plus `MAXLEN ~` on XADD (construct-docs
@@ -317,7 +327,11 @@ impl MessageQueue {
         self.delete(&push_outstanding_key(device_id)).await
     }
 
-    /// Delete a key
+    /// Invalidate every local reader before the membership transaction commits.
+    pub async fn invalidate_route(&mut self, user: &str) -> Result<()> {
+        self.delete(&route_version_key(user)).await
+    }
+
     pub async fn delete(&mut self, key: &str) -> Result<()> {
         use redis::AsyncCommands;
         let _: i64 = self.client.connection_mut().del(key).await?;

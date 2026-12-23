@@ -319,13 +319,23 @@ impl UserService for IdentityGrpcService {
             }
         }
 
-        let devices = construct_server_shared::db::delete_user_account(
-            &self.context.db_pool,
+        let mut tx = construct_server_shared::auth_service::core::membership_change(
+            &self.context.to_app_context(),
+            &user_id,
+        )
+        .await
+        .map_err(|_| Status::unavailable("Cannot invalidate delivery route"))?;
+        let devices = construct_server_shared::db::delete_user_account_in(
+            &mut tx,
             &user_id,
             &self.context.config.security.contact_hmac_secret,
         )
         .await
         .map_err(|e| Status::internal(format!("Failed to delete account: {}", e)))?;
+
+        tx.commit()
+            .await
+            .map_err(|_| Status::internal("Cannot commit account deletion"))?;
 
         // Logged, not returned: the account is gone, and a token of it finds nothing.
         if let Err(e) =

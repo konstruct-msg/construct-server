@@ -19,6 +19,7 @@ use tokio::sync::Mutex;
 /// Messaging Service context
 #[derive(Clone)]
 pub struct MessagingServiceContext {
+    pub routes: Arc<crate::routes::Routes>,
     pub db_pool: Arc<DbPool>,
     pub queue: Arc<Mutex<MessageQueue>>,
     pub auth_manager: Arc<AuthManager>,

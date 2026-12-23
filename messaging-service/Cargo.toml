@@ -9,6 +9,7 @@ edition.workspace = true
 allocation-profile = []
 
 [dependencies]
+hashlink = "0.10"
 construct-config = { path = "../crates/construct-config" }
 construct-server-shared = { path = "../shared" }
 construct-apns = { path = "../crates/construct-apns" }

@@ -831,3 +831,19 @@ cannot fan out to other users. Empty `token_spend_id` keeps legacy per-envelope 
 
 **Maintainer:** Konstruct Team  
 **License:** AGPL-3.0-only (see LICENSE)
+
+### Delivery directory versions
+
+Messaging retains positive account and active-device lookups locally in a bounded LRU. Each
+reuse checks a random Redis version for the account on the same connection. No authorization
+decision is cached. A missing version or a broken connection requires a fresh PostgreSQL read.
+The cold read takes a shared user row lock before selecting devices and registering the version.
+Registration creates a fresh UUID. For any existing account, linking, deactivation, recovery
+and deletion must hold a conflicting row lock across Redis invalidation and commit. If Redis
+cannot confirm invalidation, the membership change must roll back. Never mutate membership
+with out-of-band SQL while readers are running.
+
+Before enabling this build, drain all old identity writers and update them first. Roll back
+messaging readers first. Stop readers before restoring either data store or changing the
+Redis primary. All instances must share the same primary and database. Do not copy Redis
+versions between nodes. Storage expiry may force a miss and is never the freshness check.

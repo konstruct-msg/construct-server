@@ -657,6 +657,7 @@ async fn confirm_link_is_single_use_returns_bound_tokens_and_preserves_key_proof
     let token = f.link_token(user).await;
     let req = confirm(&token);
     let device = req.device_id.clone();
+    let route = seed_route(&f, user).await;
     let tokens = f
         .service
         .confirm_device_link(Request::new(req.clone()))
@@ -665,6 +666,7 @@ async fn confirm_link_is_single_use_returns_bound_tokens_and_preserves_key_proof
         .into_inner()
         .tokens
         .unwrap();
+    assert_invalidated(route).await;
     let claims = f
         .service
         .context
@@ -1384,6 +1386,7 @@ async fn account_with_a_revoked_device(f: &mut Fixture) -> (Uuid, String, String
     };
     let primary_token = mint(&primary);
     let stolen_token = mint(&stolen);
+    let route = seed_route(f, user).await;
     f.service
         .revoke_device(f.request(
             user,
@@ -1394,6 +1397,7 @@ async fn account_with_a_revoked_device(f: &mut Fixture) -> (Uuid, String, String
         ))
         .await
         .unwrap();
+    assert_invalidated(route).await;
     f.keys.push(format!("revoked_device:{stolen}"));
     (user, primary, primary_token, stolen, stolen_token)
 }
@@ -1447,6 +1451,35 @@ async fn only_the_primary_device_removes_another_device() {
     assert_eq!(itself, Code::Ok, "a linked device takes itself out");
     assert_eq!(by_primary, Code::Ok);
     assert!(!sibling_after_primary);
+}
+
+async fn seed_route(f: &Fixture, user: Uuid) -> (redis::aio::ConnectionManager, String) {
+    let mut conn = f
+        .service
+        .context
+        .queue
+        .lock()
+        .await
+        .clone_redis_connection();
+    let key = construct_server_shared::queue::route_version_key(&user.to_string());
+    redis::cmd("SET")
+        .arg(&key)
+        .arg("old")
+        .arg("EX")
+        .arg(120)
+        .query_async::<()>(&mut conn)
+        .await
+        .unwrap();
+    (conn, key)
+}
+async fn assert_invalidated((mut conn, key): (redis::aio::ConnectionManager, String)) {
+    assert!(
+        !redis::cmd("EXISTS")
+            .arg(key)
+            .query_async::<bool>(&mut conn)
+            .await
+            .unwrap()
+    );
 }
 
 async fn marker_ttl(f: &Fixture, device: &str) -> i64 {
@@ -1719,7 +1752,9 @@ async fn recovery_takes_every_old_device_out_of_messaging_and_the_rest() {
         .unwrap()
         .0;
 
+    let route = seed_route(&f, user).await;
     let recovered = recover(&f, user).await.expect("recovery succeeds");
+    assert_invalidated(route).await;
     assert_eq!(recovered.devices_revoked, 1);
     assert_eq!(
         recovered.tokens.as_ref().map(|t| t.refresh_token.as_str()),
@@ -1768,6 +1803,7 @@ async fn deleting_an_account_marks_its_devices_for_as_long_as_an_access_token() 
     let mut f = Fixture::new().await;
     let (user, device, _, removed, _) = account_with_a_revoked_device(&mut f).await;
     f.keys.push(format!("revoked_device:{device}"));
+    let route = seed_route(&f, user).await;
     f.service
         .delete_account(f.request(
             user,
@@ -1779,6 +1815,7 @@ async fn deleting_an_account_marks_its_devices_for_as_long_as_an_access_token() 
         ))
         .await
         .unwrap();
+    assert_invalidated(route).await;
     let ttls = [
         marker_ttl(&f, &device).await,
         marker_ttl(&f, &removed).await,

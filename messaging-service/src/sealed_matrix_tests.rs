@@ -38,6 +38,7 @@ use crate::token_redeem::{TokenRedeemResult, redeem_token_checked};
 mod cursors;
 mod mailbox_outage;
 mod retry;
+mod routes;
 
 #[cfg(all(unix, feature = "allocation-profile"))]
 mod allocation_profile;
@@ -277,6 +278,7 @@ async fn build_harness_on(
 
     let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
     let ctx = Arc::new(MessagingServiceContext {
+        routes: Default::default(),
         db_pool,
         queue,
         auth_manager,
@@ -708,7 +710,10 @@ async fn account_with_two_devices(
 
 async fn forget_account(h: &TestHarness, user_id: uuid::Uuid, device_ids: &[String]) {
     let mut conn = h.ctx.redis_conn.clone();
-    let mut keys = vec![format!("delivery:offline:{user_id}")];
+    let mut keys = vec![
+        format!("delivery:offline:{user_id}"),
+        construct_queue::route_version_key(&user_id.to_string()),
+    ];
     keys.extend(
         device_ids
             .iter()

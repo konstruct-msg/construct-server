@@ -72,16 +72,7 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             supports_pq_ratchet: false,
         };
 
-        construct_db::create_device(self.context.db_pool.as_ref(), device_data, Some(user_id))
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("IDENTITY_KEY_CONFLICT") {
-                    Status::already_exists("Identity key already registered by another device")
-                } else {
-                    Status::internal(format!("Failed to create device: {msg}"))
-                }
-            })?;
+        self.link_device(user_id, device_data).await?;
 
         let (access_token, _, exp_timestamp) = self
             .context

@@ -548,6 +548,15 @@ impl AuthService for IdentityGrpcService {
         .await
         .map_err(recovery_status)?;
 
+        // take_account already holds the user's row through the commit.
+        self.context
+            .queue
+            .lock()
+            .await
+            .invalidate_route(&user_id.to_string())
+            .await
+            .map_err(|_| Status::unavailable("Cannot invalidate delivery route"))?;
+
         // The other store, before the commit: if it fails, the rows stay as they were and the
         // phrase works again at once. After the commit the caller would be told "failed" about an
         // account it has, and wait out the cooldown to try again.
@@ -854,16 +863,7 @@ impl AuthService for IdentityGrpcService {
             supports_pq_ratchet: false,
         };
 
-        construct_db::create_device(self.context.db_pool.as_ref(), device_data, Some(user_id))
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("IDENTITY_KEY_CONFLICT") {
-                    Status::already_exists("Identity key already registered by another device")
-                } else {
-                    Status::internal(format!("Failed to create device: {msg}"))
-                }
-            })?;
+        self.link_device(user_id, device_data).await?;
 
         // Only "approved" is kept: the new device signs in with its own key (`AuthenticateDevice`),
         // and the status is asked by id, which the QR and the bundle directory show to anyone.

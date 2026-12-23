@@ -1111,8 +1111,7 @@ impl MessagingService for MessagingGrpcService {
         // without a single error — the flag exists to be flipped by ops, so this cannot
         // depend on it staying on.
         let device_ids =
-            core::fetch_recipient_device_ids_for_user(&self.context.db_pool, &recipient_user_id)
-                .await;
+            core::fetch_recipient_device_ids_for_user(&self.context, &recipient_user_id).await;
         let mut queue = self.context.queue.lock().await;
         queue
             .write_message_to_device_streams(&recipient_user_id, &device_ids, &envelope)

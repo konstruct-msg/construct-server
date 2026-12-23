@@ -74,6 +74,17 @@ pub fn connection_config() -> ConnectionManagerConfig {
         .set_number_of_retries(0)
 }
 
+/// A cache tied to a single Redis process must discard its contents when
+/// the socket breaks, before reconnecting. Use the same timeouts as a manager.
+pub async fn single_connection(url: &str) -> redis::RedisResult<redis::aio::MultiplexedConnection> {
+    let config = redis::AsyncConnectionConfig::new()
+        .set_connection_timeout(Some(CONNECT_TIMEOUT))
+        .set_response_timeout(Some(RESPONSE_TIMEOUT));
+    redis::Client::open(url)?
+        .get_multiplexed_async_connection_with_config(&config)
+        .await
+}
+
 /// Connect to `url` with those settings.
 ///
 /// Use this rather than `ConnectionManager::new` or `Client::get_connection_manager`:

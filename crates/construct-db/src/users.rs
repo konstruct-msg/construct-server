@@ -211,6 +211,17 @@ pub async fn delete_user_account(
 ) -> Result<Vec<String>> {
     let mut tx = pool.begin().await.context("Failed to begin deletion")?;
 
+    let devices = delete_user_account_in(&mut tx, user_id, contact_hmac_secret).await?;
+    tx.commit().await.context("Failed to commit deletion")?;
+    Ok(devices)
+}
+
+/// Delete under the caller's account lock and route invalidation.
+pub async fn delete_user_account_in(
+    tx: &mut sqlx::PgConnection,
+    user_id: &Uuid,
+    contact_hmac_secret: &[u8],
+) -> Result<Vec<String>> {
     let devices: Vec<String> =
         sqlx::query_scalar("SELECT device_id FROM devices WHERE user_id = $1")
             .bind(user_id)
@@ -279,7 +290,6 @@ pub async fn delete_user_account(
         .await
         .context("Failed to delete user row")?;
 
-    tx.commit().await.context("Failed to commit deletion")?;
     Ok(devices)
 }
 

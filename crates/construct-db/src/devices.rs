@@ -209,6 +209,34 @@ pub async fn get_devices_by_user_id(pool: &DbPool, user_id: &Uuid) -> Result<Vec
     Ok(devices)
 }
 
+/// Keep membership writers out of a route fill until its version is assigned.
+/// The device read follows this lock in a separate READ COMMITTED statement.
+/// Only reuse addresses derived from an immutable, already-set recovery key.
+pub async fn lock_delivery_route(
+    conn: &mut sqlx::PgConnection,
+    id: &Uuid,
+) -> Result<Option<Option<String>>> {
+    Ok(sqlx::query_scalar(
+        "SELECT CASE WHEN recovery_public_key IS NOT NULL
+                      AND identity_public_key = recovery_public_key
+                      AND identity_key_type = $2 THEN route_id END
+           FROM users WHERE id=$1 FOR SHARE",
+    )
+    .bind(id)
+    .bind(construct_types::IDENTITY_KEY_TYPE_ED25519)
+    .fetch_optional(conn)
+    .await?)
+}
+
+/// Every change to an existing account's membership holds this lock through commit.
+pub async fn lock_membership(conn: &mut sqlx::PgConnection, id: &Uuid) -> Result<()> {
+    sqlx::query("SELECT id FROM users WHERE id=$1 FOR UPDATE")
+        .bind(id)
+        .fetch_one(conn)
+        .await?;
+    Ok(())
+}
+
 /// The routing set of one account: the ids of its active devices, and nothing else.
 ///
 /// A send addresses mailboxes; it never reads a device's identity key, prekey, signature or
@@ -218,7 +246,10 @@ pub async fn get_devices_by_user_id(pool: &DbPool, user_id: &Uuid) -> Result<Vec
 /// "which mailboxes".
 ///
 /// An account with no active devices answers an empty list, exactly as the full-row read does.
-pub async fn get_active_device_ids(pool: &DbPool, user_id: &Uuid) -> Result<Vec<String>> {
+pub async fn get_active_device_ids<'a>(
+    pool: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    user_id: &Uuid,
+) -> Result<Vec<String>> {
     sqlx::query_scalar::<_, String>(
         "SELECT device_id FROM devices WHERE user_id = $1 AND is_active = TRUE \
          ORDER BY registered_at DESC",
@@ -477,11 +508,15 @@ pub async fn all_device_ids_of_user<'a>(
 /// **Irreversible: nothing in this workspace sets `is_active` back to TRUE.** Call it through
 /// `construct_auth_service::core::deactivate_device_unless_primary`, which is the only caller and
 /// holds the rule about which devices may be deactivated at all.
-pub async fn deactivate_device(pool: &DbPool, device_id: &str) -> Result<bool> {
+pub async fn deactivate_device(
+    pool: &mut sqlx::PgConnection,
+    user: &Uuid,
+    device_id: &str,
+) -> Result<bool> {
     let result = sqlx::query(
-        "UPDATE devices SET is_active = FALSE WHERE device_id = $1 AND is_active = TRUE",
+        "UPDATE devices SET is_active = FALSE WHERE device_id = $1 AND is_active = TRUE AND user_id=$2",
     )
-    .bind(device_id)
+    .bind(device_id).bind(user)
     .execute(pool)
     .await
     .context("Failed to deactivate device")?;

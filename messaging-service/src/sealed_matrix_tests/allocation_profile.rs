@@ -67,6 +67,7 @@ async fn profile_local_sealed_dispatch() -> Result<()> {
     let token_secret = StaticSecret::from(random_bytes32());
     let wakeups = crate::wakeups::WakeupHub::start(&cfg.redis_url).expect("wakeup hub");
     let ctx = Arc::new(MessagingServiceContext {
+        routes: Default::default(),
         db_pool: Arc::new(db.pool.clone()),
         queue: Arc::new(Mutex::new(queue.clone())),
         auth_manager: Arc::new(AuthManager::new(&cfg)?),

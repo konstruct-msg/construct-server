@@ -39,13 +39,13 @@ pub(crate) fn wake_push(
 /// Look up active device IDs for a recipient.
 /// Returns an empty Vec on error so callers fall back to the user-level stream.
 pub(crate) async fn fetch_recipient_device_ids_for_user(
-    db_pool: &construct_db::DbPool,
+    ctx: &MessagingServiceContext,
     recipient_id: &str,
 ) -> Vec<String> {
     let Ok(uid) = Uuid::parse_str(recipient_id) else {
         return vec![];
     };
-    match construct_db::get_active_device_ids(db_pool, &uid).await {
+    match ctx.routes.devices(ctx, uid).await {
         Ok(devices) => devices,
         Err(e) => {
             tracing::warn!(
@@ -69,7 +69,7 @@ pub(crate) async fn fetch_recipient_device_ids_for_user(
 /// A sender could name a device that this list does not have (revoked or re-registered between the
 /// bundle fetch and the send). That case is unchanged and still lands on
 /// [`select_target_devices`]'s `unknown_device` fallback: what is handed over is a fresher reading
-/// of the same account, not a cache.
+/// of the same account.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum DeviceTargets {
     /// Nobody has read them: dispatch asks.
@@ -82,12 +82,12 @@ impl DeviceTargets {
     /// The routing set: what the caller knew, or one read of the account's active devices.
     pub(crate) async fn resolve(
         self,
-        db_pool: &construct_db::DbPool,
+        ctx: &MessagingServiceContext,
         recipient_id: &str,
     ) -> Vec<String> {
         match self {
             Self::Known(devices) => devices,
-            Self::LookUp => fetch_recipient_device_ids_for_user(db_pool, recipient_id).await,
+            Self::LookUp => fetch_recipient_device_ids_for_user(ctx, recipient_id).await,
         }
     }
 }
@@ -381,7 +381,7 @@ pub async fn dispatch_envelope(
         }
     }
 
-    let active_devices = targets.resolve(&app_context.db_pool, recipient_id).await;
+    let active_devices = targets.resolve(app_context, recipient_id).await;
     let (device_ids, routing) =
         select_target_devices(&active_devices, envelope.recipient_device.as_deref());
     MSG_DELIVERY_ROUTING_TOTAL

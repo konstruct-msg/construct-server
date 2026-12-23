@@ -296,7 +296,7 @@ pub(crate) async fn dispatch_sealed_sender(
         let Some(route_id) = parsed.route_id() else {
             anyhow::bail!("Sealed recipient address did not produce a route_id");
         };
-        match construct_db::get_user_id_by_route_id(&context.db_pool, route_id.as_str()).await? {
+        match context.routes.account(context, route_id.as_str()).await? {
             Some(recipient_id) => {
                 construct_metrics::MSG_SEALED_KEY_ADDRESS_TOTAL
                     .with_label_values(&["resolved"])
@@ -457,8 +457,7 @@ pub(crate) async fn dispatch_sealed_sender(
     let recipient_device = core::normalize_device_id(&sealed_inner.recipient_device);
 
     // Past this point the recipient is a UUID whether or not it was addressed by one.
-    let active_devices =
-        core::fetch_recipient_device_ids_for_user(&context.db_pool, &recipient_id).await;
+    let active_devices = core::fetch_recipient_device_ids_for_user(context, &recipient_id).await;
     let names_a_device_of_recipient = addressed_by_key
         && core::names_a_device_of(
             &context.db_pool,

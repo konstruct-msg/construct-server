@@ -10,6 +10,7 @@ mod notification_context;
 mod notification_core;
 mod notification_grpc;
 mod receipts;
+mod routes;
 mod sealed_ip;
 mod send_checks;
 mod sentinel;
@@ -219,6 +220,7 @@ async fn main() -> Result<()> {
     // Create service context
     let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
     let context = Arc::new(MessagingServiceContext {
+        routes: Default::default(),
         db_pool,
         queue,
         auth_manager,

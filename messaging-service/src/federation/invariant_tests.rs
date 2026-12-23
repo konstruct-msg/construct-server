@@ -61,6 +61,7 @@ impl Harness {
         let auth_manager = Arc::new(AuthManager::new(&config).unwrap());
         let wakeups = crate::wakeups::WakeupHub::start(&config.redis_url).expect("wakeup hub");
         let ctx = Arc::new(MessagingServiceContext {
+            routes: Default::default(),
             db_pool: Arc::new(pool),
             queue: Arc::new(Mutex::new(queue)),
             auth_manager,
