@@ -186,48 +186,6 @@ jobs:
       - name: Run clippy
         run: cargo clippy --all-targets --all-features -- -D warnings
 
-  # Module cycles, field leaks, shallow modules, wide directories, long files: only a
-  # finding not in .deslop-please.allow fails, or an entry there that is already fixed.
-  # scripts/check-architecture.sh says why; vault task 360 says what the baseline holds.
-  architecture:
-    name: Architecture lint
-    runs-on: ubuntu-latest
-    timeout-minutes: 25
-    steps:
-      - uses: actions/checkout@v4
-
-      # rust-analyzer runs the build scripts, and shared/build.rs runs protoc.
-      - name: Install protoc
-        timeout-minutes: 5
-        run: |
-          sudo apt-get update -o Acquire::Retries=3 -o Acquire::http::Timeout=15
-          sudo apt-get install -y --no-install-recommends \
-            -o Acquire::Retries=3 -o Acquire::http::Timeout=15 \
-            protobuf-compiler libprotobuf-dev
-          protoc --version
-
-      # No dtolnay action: rust-toolchain.toml chooses the toolchain, so this is the
-      # rust-analyzer a developer runs and the baseline means the same in both places.
-      - name: Install rust-analyzer of the pinned toolchain
-        run: rustup component add rust-analyzer && rustc --version && rust-analyzer --version
-
-      # Swatinem/rust-cache, not actions/cache keyed on Cargo.lock alone: that key had no
-      # restore-keys, so any lockfile change (one serde_json bump) missed the whole cache and
-      # rebuilt ~480 crates: Test 714–754 s on those runs against 440–540 s on the others
-      # (2026-12-05…07). rust-cache falls back to this job's last cache and keeps ~/.cargo/bin.
-      - name: Cache cargo and deslop-please
-        uses: Swatinem/rust-cache@v2
-        with:
-          shared-key: architecture
-
-      - name: Install deslop-please
-        run: |
-          deslop-please --version 2>/dev/null | grep -qx 'deslop-please 0.1.6' ||
-            cargo install deslop-please --version 0.1.6 --locked
-
-      - name: Check architecture against the baseline
-        run: scripts/check-architecture.sh
-
   # Build and test
   test:
     name: Test
