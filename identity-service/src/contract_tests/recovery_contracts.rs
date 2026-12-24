@@ -303,3 +303,31 @@ async fn one_of_several_recoveries_at_once_gets_the_account() {
     assert_eq!(active, won);
     assert!(!marked, "the new device is out of messaging");
 }
+
+/// The phrase and nothing else: the request names no account, and the account of the phrase's key
+/// moves to the new device.
+#[tokio::test]
+#[ignore = "requires Redis and migrated PostgreSQL"]
+async fn the_phrase_alone_recovers_its_account() {
+    let mut f = Fixture::new().await;
+    let (user, device, jti, _) = signed_in_account(&mut f).await;
+    let phrase = Phrase::of(&f, user).await;
+    let (id, keys) = new_device();
+    let mut claim = phrase.claim(user, &id, keys);
+    claim.identifier.clear();
+
+    let recovered = f
+        .service
+        .recover_account(Request::new(claim))
+        .await
+        .map(Response::into_inner);
+    let after = account(&f, user, &device, &jti).await;
+    f.cleanup().await;
+
+    assert_eq!(
+        recovered.expect("the phrase is enough").user_id,
+        user.to_string()
+    );
+    assert_eq!(after.active, [id]);
+    assert!(after.marked && !after.signed_in, "{after:?}");
+}
