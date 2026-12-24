@@ -240,7 +240,9 @@ pub async fn get_recovery_status(db: &PgPool, user_id: Uuid) -> Result<RecoveryS
 // RecoverAccount
 // ============================================================================
 
-/// Recover account: verify signature, revoke all devices
+/// The account a recovery claim takes over. `identifier` is a username or an account id; empty
+/// means the account whose recovery key the claim carries, for a person who has the phrase and
+/// nothing else (construct-docs `decisions/the-phrase-alone-names-the-account.md`).
 pub async fn verify_recovery_signature(
     db: &PgPool,
     identifier: &str,
@@ -268,10 +270,39 @@ pub async fn verify_recovery_signature_at(
     } = claim;
     require_hybrid_recovery_key(public_key)?;
 
-    // 1. Find user by UUID or username_hash (privacy-first)
-    // Trim first so surrounding whitespace doesn't break either branch.
+    // 1. The claim by itself, before any account is looked up. An account's Ed25519 half is its
+    // public address, so without this anyone could ask which keys have an account here, and
+    // whether it was recovered in the last week, without having the phrase.
+    if !claim_bytes::fresh(timestamp, now) {
+        anyhow::bail!("Invalid recovery signature: the claim is not fresh");
+    }
+    let message = claim_bytes::claim_signable(
+        public_key,
+        timestamp,
+        device_id,
+        verifying_key,
+        identity_public,
+    )
+    .map_err(|_| anyhow::anyhow!("Invalid recovery claim"))?;
+    verify_hybrid_signature(public_key, &message, signature)
+        .map_err(|_| anyhow::anyhow!("Invalid recovery signature"))?;
+    let (ed25519, mldsa) = public_key.split_at(32);
+
+    // 2. Find the account: by the claim's key, by UUID or by username_hash (privacy-first)
+    // Trim first so surrounding whitespace doesn't break any branch.
     let identifier = identifier.trim();
-    let row = if let Ok(user_uuid) = identifier.parse::<Uuid>() {
+    let row = if identifier.is_empty() {
+        sqlx::query_as::<_, RecoveryKeyRow>(
+            r#"
+            SELECT id, recovery_public_key, recovery_mldsa_public_key, last_recovery_at
+            FROM users
+            WHERE recovery_public_key = $1
+            "#,
+        )
+        .bind(ed25519)
+        .fetch_optional(db)
+        .await?
+    } else if let Ok(user_uuid) = identifier.parse::<Uuid>() {
         // identifier is a UUID → direct lookup
         sqlx::query_as::<_, RecoveryKeyRow>(
             r#"
@@ -304,12 +335,12 @@ pub async fn verify_recovery_signature_at(
 
     let row = row.ok_or_else(|| anyhow::anyhow!("Account not found"))?;
 
-    // 2. Check recovery is set up
+    // 3. Check recovery is set up
     let recovery_public_key = row
         .recovery_public_key
         .ok_or_else(|| anyhow::anyhow!("Recovery not set up for this account"))?;
 
-    // 3. Check cooldown (7 days)
+    // 4. Check cooldown (7 days)
     if let Some(last_recovery) = row.last_recovery_at {
         let elapsed = Utc::now() - last_recovery;
         if elapsed.num_days() < 7 {
@@ -321,8 +352,7 @@ pub async fn verify_recovery_signature_at(
         }
     }
 
-    // 4. Verify both halves of the device-bound hybrid claim.
-    let (ed25519, mldsa) = public_key.split_at(32);
+    // 5. The key that signed is this account's, and signed after its last recovery.
     if ed25519 != recovery_public_key.as_slice() {
         anyhow::bail!("Invalid recovery signature");
     }
@@ -334,19 +364,9 @@ pub async fn verify_recovery_signature_at(
     let after_last = row
         .last_recovery_at
         .is_none_or(|last| timestamp > last.timestamp());
-    if !claim_bytes::fresh(timestamp, now) || !after_last {
+    if !after_last {
         anyhow::bail!("Invalid recovery signature: the claim is not fresh");
     }
-    let message = claim_bytes::claim_signable(
-        public_key,
-        timestamp,
-        device_id,
-        verifying_key,
-        identity_public,
-    )
-    .map_err(|_| anyhow::anyhow!("Invalid recovery claim"))?;
-    verify_hybrid_signature(public_key, &message, signature)
-        .map_err(|_| anyhow::anyhow!("Invalid recovery signature"))?;
 
     // An account recovered with the hybrid key keeps its ML-DSA half: from now on it
     // takes hybrid claims only.
@@ -977,6 +997,121 @@ mod address_tests {
             assert!(!get_recovery_status(&db, user_id).await.unwrap().is_setup);
         }
         drop_user(&db, user_id).await;
+    }
+
+    async fn claim_by_key(
+        db: &PgPool,
+        public_key: &[u8],
+        signature: &[u8],
+        device: &Device,
+    ) -> Result<Uuid> {
+        verify_recovery_signature_at(
+            db,
+            " ",
+            RecoveryClaim {
+                public_key,
+                timestamp: NOW,
+                signature,
+                device_id: &device.id,
+                verifying_key: &device.verifying_key,
+                identity_public: &device.identity_public,
+            },
+            b"test",
+            NOW,
+        )
+        .await
+    }
+
+    /// The phrase alone finds its own account, whichever way the account holds the key.
+    ///
+    /// Mutation: look an empty identifier up as a username — nothing is found; this reddens.
+    #[tokio::test]
+    async fn a_claim_without_an_identifier_finds_the_account_of_its_key() {
+        let Some(db) = try_db().await else {
+            return;
+        };
+        for hybrid in [false, true] {
+            let (user_id, neighbour) = (new_user(&db).await, new_user(&db).await);
+            let phrase = Phrase::new();
+            set_hybrid(&db, neighbour, &Phrase::new()).await.unwrap();
+            if hybrid {
+                set_hybrid(&db, user_id, &phrase).await.unwrap();
+            } else {
+                set_legacy(&db, user_id, &phrase).await;
+            }
+            let device = Device::new();
+            let (public, signature) = phrase.hybrid_claim(NOW, &device);
+            let found = claim_by_key(&db, &public, &signature, &device).await;
+            let upgraded = is_hybrid(&db, user_id).await;
+
+            let unknown = Phrase::new();
+            let (public, signature) = unknown.hybrid_claim(NOW, &device);
+            let nobody = claim_by_key(&db, &public, &signature, &device).await;
+
+            // The account's address with an ML-DSA half that is not its own.
+            let half = Phrase {
+                ed25519: phrase.ed25519,
+                mldsa: rand::random(),
+            };
+            let (public, signature) = half.hybrid_claim(NOW, &device);
+            let other_half = claim_by_key(&db, &public, &signature, &device).await;
+            drop_user(&db, user_id).await;
+            drop_user(&db, neighbour).await;
+
+            assert_eq!(found.unwrap(), user_id);
+            assert!(upgraded);
+            assert_eq!(nobody.unwrap_err().to_string(), "Account not found");
+            assert_eq!(
+                other_half.unwrap_err().to_string(),
+                "Invalid recovery signature"
+            );
+        }
+    }
+
+    /// Whoever has no phrase gets the same answer whether or not an account exists: the claim is
+    /// refused before any account is looked up. The Ed25519 half of a key is a public address.
+    #[tokio::test]
+    async fn a_claim_that_proves_nothing_is_refused_before_database_access() {
+        // No connection is established. A lookup before the proof fails with a pool error.
+        let db = sqlx::postgres::PgPoolOptions::new()
+            .acquire_timeout(std::time::Duration::from_millis(50))
+            .connect_lazy("postgres://postgres@127.0.0.1:9/unreachable")
+            .unwrap();
+        let phrase = Phrase::new();
+        let device = Device::new();
+        for identifier in ["", "alice", "3f1c9a52-5d0e-4a77-9c55-0a5f8a3a7a10"] {
+            for (case, timestamp, spoiled) in [
+                ("Ed25519 half", NOW, Some(0)),
+                ("ML-DSA half", NOW, Some(64)),
+                ("stale", NOW - claim_bytes::MAX_SKEW_SECS - 1, None),
+            ] {
+                let (public, mut signature) = phrase.hybrid_claim(timestamp, &device);
+                if let Some(byte) = spoiled {
+                    signature[byte] ^= 1;
+                }
+                let refused = verify_recovery_signature_at(
+                    &db,
+                    identifier,
+                    RecoveryClaim {
+                        public_key: &public,
+                        timestamp,
+                        signature: &signature,
+                        device_id: &device.id,
+                        verifying_key: &device.verifying_key,
+                        identity_public: &device.identity_public,
+                    },
+                    b"test",
+                    NOW,
+                )
+                .await
+                .unwrap_err()
+                .to_string();
+                assert!(
+                    refused.starts_with("Invalid recovery signature"),
+                    "{identifier:?}, {case}: {refused}"
+                );
+            }
+        }
     }
 
     #[tokio::test]

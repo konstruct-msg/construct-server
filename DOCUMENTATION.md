@@ -412,6 +412,8 @@ Verification is `ed25519-dalek` 2.2 `Verifier::verify` — not `verify_strict`, 
   setup and challenge-only proof were retired on 2026-11-01; their writer/verifier
   and calendar gate are removed. The legacy proto field stays for schema compatibility
   and cannot authorize recovery.
+- `RecoverAccount` verifies the claim before it looks any account up, then finds the account by
+  the claim's own key when `identifier` is empty, or by the username or id older clients send.
 - Historical Ed25519-only account rows remain supported: a valid hybrid setup or
   device-bound claim of the same phrase adds the ML-DSA half. The stored Ed25519 key,
   `identity_public_key`, `route_id` and recovery fingerprint remain unchanged.

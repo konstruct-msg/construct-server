@@ -476,9 +476,6 @@ impl AuthService for IdentityGrpcService {
     ) -> Result<Response<proto::RecoverAccountResponse>, Status> {
         let req = request.into_inner();
 
-        if req.identifier.is_empty() {
-            return Err(Status::invalid_argument("identifier is required"));
-        }
         if req.recovery_public_key.is_empty() {
             return Err(Status::invalid_argument(
                 "hybrid recovery_public_key is required",
