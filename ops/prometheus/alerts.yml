@@ -15,6 +15,18 @@
 # =============================================================================
 
 groups:
+  # Fires always. Alertmanager posts it to the monitor host every minute, and the monitor raises
+  # an alert when the posts stop: that Prometheus evaluates, that Alertmanager sends and that this
+  # server is up is proved by the one alert that never goes out.
+  - name: heartbeat
+    rules:
+      - alert: Watchdog
+        expr: vector(1)
+        labels:
+          severity: none
+        annotations:
+          summary: "The alerting path works"
+
   - name: redis
     rules:
       - alert: RedisDown
@@ -132,7 +144,8 @@ groups:
           description: >
             source=profile: the report is the newest row of `spam_reports`; three reports
             from two devices flag the reported device, five from three ban it.
-            source=contact_request: the reporter's block is all that is stored.
+            source=contact_request: the newest rows, one for each device of the reported
+            account; nothing is flagged or banned automatically.
 
   # ── Registration ────────────────────────────────────────────────────────────
   # Registration has no rule by address; the proof of work prices an account and the

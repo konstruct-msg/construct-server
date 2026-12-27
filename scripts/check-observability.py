@@ -250,7 +250,7 @@ def check_mount_sources_exist() -> bool:
     Prometheus then dies with "is a directory", which reads like an image problem
     rather than a typo in a path. Cheaper to catch here.
 
-    Secrets are the exception: ops/alertmanager/telegram_token is gitignored and
+    Secrets are the exception: ops/alertmanager/ntfy_token is gitignored and
     is *supposed* to be absent from a checkout. Failing on it would make this
     script permanently red on every laptop, and a check that is always red is a
     check nobody reads — so it warns here and fails on the server, where the file

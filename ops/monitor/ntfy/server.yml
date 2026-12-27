@@ -1,0 +1,18 @@
+# base-url comes from NTFY_BASE_URL (ops/docker-compose.monitor.yml).
+listen-http: ":80"
+behind-proxy: true
+
+# Nobody reads or writes without an account; scripts/monitor-setup.sh creates them.
+auth-file: /var/lib/ntfy/user.db
+auth-default-access: deny-all
+web-root: disable
+
+# An iPhone is woken only through Apple, and only the app's publisher can ask Apple. So ntfy.sh
+# gets the message id and SHA-256 of the topic's address, never the text; the phone then fetches
+# the text from here. Anyone who can guess the topic can compute that hash and watch when we are
+# alerted, which is why its name is random.
+upstream-base-url: https://ntfy.sh
+
+cache-file: /var/lib/ntfy/cache.db
+cache-duration: 72h
+template-dir: /etc/ntfy/templates
