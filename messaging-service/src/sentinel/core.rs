@@ -699,6 +699,8 @@ impl SentinelCore {
         )
         .fetch_one(&self.db)
         .await?;
+        // Right after the row: a Redis failure below must not hide a stored report.
+        construct_metrics::record_user_report(construct_metrics::ReportSource::Profile);
 
         // Increment Redis counter with TTL
         let reports_key = format!("sentinel:reports:{}", reported);

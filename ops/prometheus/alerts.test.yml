@@ -64,3 +64,33 @@ tests:
       - eval_time: 13m
         alertname: SealedStreamSendRejected
         exp_alerts: []
+
+  - name: The first report alerts, and stops alerting an hour later
+    interval: 1m
+    input_series:
+      - series: 'construct_user_reports_total{job="messaging",instance="messaging:8083",source="profile"}'
+        values: '0x2 1x70'
+      # Every service exports both children; the ones that take no reports stay at zero.
+      - series: 'construct_user_reports_total{job="messaging",instance="messaging:8083",source="contact_request"}'
+        values: '0x73'
+      - series: 'construct_user_reports_total{job="identity",instance="identity:8081",source="profile"}'
+        values: '0x73'
+    alert_rule_test:
+      - eval_time: 2m
+        alertname: UserReported
+        exp_alerts: []
+      - eval_time: 3m
+        alertname: UserReported
+        exp_alerts:
+          - exp_labels:
+              source: profile
+              severity: warning
+            exp_annotations:
+              summary: "A user was reported (profile)"
+              description: >
+                source=profile: the report is the newest row of `spam_reports`; three reports
+                from two devices flag the reported device, five from three ban it.
+                source=contact_request: the reporter's block is all that is stored.
+      - eval_time: 70m
+        alertname: UserReported
+        exp_alerts: []

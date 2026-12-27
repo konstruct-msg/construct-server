@@ -2991,6 +2991,51 @@ async fn s3_a_banned_device_is_refused_with_an_empty_sender_device() {
     cleanup_sender(&mut conn, &sender).await;
 }
 
+/// A stored report is counted for the operator's alert, and a refused one is not.
+/// Mutations: drop the count; count before the row is written.
+#[tokio::test]
+#[serial]
+async fn a_report_is_counted_when_it_is_stored() {
+    let Some(h) = build_harness(StealthTokenPolicy::Off).await else {
+        return;
+    };
+    let h = with_sentinel(h);
+    let core = h.ctx.sentinel.clone().unwrap();
+    let (account, devices) = account_with_two_devices(&h.ctx.db_pool, &random_bytes32()).await;
+    let (reporter, reported) = (&devices[0], &devices[1]);
+    let counter = construct_metrics::USER_REPORTS_TOTAL
+        .with_label_values(&[construct_metrics::ReportSource::Profile.label()]);
+    let before = counter.get();
+
+    let stored = core.report_spam(reporter, reported, "spam").await;
+    let after_stored = counter.get() - before;
+    // No such device: the row is refused by its foreign key.
+    let refused = core.report_spam(reporter, &random_device(), "spam").await;
+    let after_refused = counter.get() - before;
+
+    let rows: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM spam_reports WHERE reporter_device_id = $1")
+            .bind(reporter)
+            .fetch_one(&*h.ctx.db_pool)
+            .await
+            .unwrap();
+    forget_account(&h, account, &devices).await;
+    let mut conn = h.ctx.redis_conn.clone();
+    del(
+        &mut conn,
+        &[
+            format!("sentinel:rate:report:{reporter}"),
+            format!("sentinel:reports:{reported}"),
+            format!("sentinel:reporters:{reported}"),
+        ],
+    )
+    .await;
+
+    stored.expect("both devices exist");
+    assert!(refused.is_err());
+    assert_eq!((after_stored, after_refused, rows), (1, 1, 1));
+}
+
 /// `SendMessage` answers an exhausted hourly limit with `retry_after_ms` and writes nothing.
 /// `trust.rs` holds the counter; this holds the wire. Mutation: ignore `limited` in `send_message`
 /// — the entry is written.

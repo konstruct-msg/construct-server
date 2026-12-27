@@ -120,6 +120,20 @@ groups:
             Reaching 50k tracked keys needs 50k verified devices. Treat as a possible
             abuse campaign coinciding with a Redis outage.
 
+      # App Store guideline 1.2 asks for a timely answer to a report; the Terms promise action.
+      # Reports within the hour come as one alert; the table has each of them.
+      - alert: UserReported
+        expr: sum by (source) (increase(construct_user_reports_total[1h])) > 0
+        for: 0m
+        labels:
+          severity: warning
+        annotations:
+          summary: "A user was reported ({{ $labels.source }})"
+          description: >
+            source=profile: the report is the newest row of `spam_reports`; three reports
+            from two devices flag the reported device, five from three ban it.
+            source=contact_request: the reporter's block is all that is stored.
+
   # ── Registration ────────────────────────────────────────────────────────────
   # Registration has no rule by address; the proof of work prices an account and the
   # age-tiered token cap prices what it can send. This is where a campaign shows.

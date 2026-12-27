@@ -916,6 +916,12 @@ impl UserService for IdentityGrpcService {
             )
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+
+            if action == proto::ContactRequestAction::SpamBlock {
+                construct_server_shared::metrics::record_user_report(
+                    construct_server_shared::metrics::ReportSource::ContactRequest,
+                );
+            }
         }
 
         Ok(Response::new(proto::RespondToContactRequestResponse {

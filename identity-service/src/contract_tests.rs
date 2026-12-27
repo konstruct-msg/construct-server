@@ -27,6 +27,7 @@ mod faulty_redis;
 mod grpc_support;
 mod join_contracts;
 mod recovery_contracts;
+mod report_contracts;
 mod verify_token;
 
 struct Fixture {
