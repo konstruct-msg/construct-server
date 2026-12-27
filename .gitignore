@@ -75,6 +75,9 @@ tools/relay_signing_key.hex
 # Alertmanager bot token (never commit)
 ops/alertmanager/telegram_token
 
+# What the monitor host hands to the main server (never commit)
+ops/monitor/for-main-server/
+
 # Секреты бэкапа (публичный ключ + адрес Storage Box)
 ops/backup.env
 

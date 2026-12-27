@@ -1,0 +1,8 @@
+# Alertmanager's webhook body, as the phone shows it. Chosen by `?template=konstruct`.
+title: |
+  {{ if eq .status "firing" }}{{ .commonLabels.severity | upper }}{{ else }}RESOLVED{{ end }}: {{ .commonLabels.alertname }}
+message: |
+  {{ range .alerts }}{{ if ne .status "firing" }}(resolved) {{ end }}{{ .annotations.summary }}
+  {{ end }}
+priority: |
+  {{ if ne .status "firing" }}2{{ else if eq .commonLabels.severity "critical" }}5{{ else }}3{{ end }}
