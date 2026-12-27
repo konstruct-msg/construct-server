@@ -72,7 +72,12 @@ fuzz/Cargo.lock
 tools/relay_signing_key.hex
 *relay_signing_key*
 
-# Alertmanager bot token (never commit)
+# Where Alertmanager sends, and with what (never commit)
+ops/alertmanager/ntfy_url
+ops/alertmanager/ntfy_token
+ops/alertmanager/heartbeat_url
+ops/alertmanager/heartbeat_token
+# The Telegram bot's token stays on the server until the operator deletes it.
 ops/alertmanager/telegram_token
 
 # What the monitor host hands to the main server (never commit)

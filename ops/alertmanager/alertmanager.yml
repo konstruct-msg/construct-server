@@ -1,22 +1,16 @@
 # =============================================================================
-# Alertmanager — the receiver the alert rules never had
+# Alertmanager — who hears about an alert
 # =============================================================================
-# ops/alerts.yml was written carefully and, until 2026-08-12, evaluated never:
-# prometheus.yml had no `rule_files`, and there was no Alertmanager to route to
-# even if it had. A threshold nobody is told about is a comment with YAML syntax.
+# Two receivers, both on the monitor host (ops/monitor/README.md), a machine other than this one:
 #
-# Telegram is the default because it needs no SMTP relay and reaches a phone,
-# which is where an operator actually is at 03:00. Swap `telegram_configs` for
-# `email_configs` or `webhook_configs` if you would rather; the routing above it
-# does not change.
+#   phone      ntfy, which shows the alert on the operator's phone
+#   heartbeat  Gatus, which raises an alert of its own when these posts stop
 #
-# Setup (once):
-#   1. Create a bot via @BotFather, keep the token.
-#   2. Send it a message, then read your chat id from
-#      https://api.telegram.org/bot<TOKEN>/getUpdates
-#   3. echo -n '<TOKEN>' > ops/alertmanager/telegram_token   (chmod 600, gitignored)
-#   4. Replace `chat_id: 0` below with the number — it is not a secret.
-#   5. ./scripts/preflight-secrets.sh   (it fails while the token or chat id is unset)
+# Until 2026-12-27 it was a Telegram bot, sent from the server the alerts are about.
+#
+# Four files the monitor host's setup makes, copied here by hand (gitignored, uid 65534, 0400):
+# ntfy_url, ntfy_token, heartbeat_url, heartbeat_token. The addresses are files because this
+# repository is public. ./scripts/preflight-secrets.sh fails while one is missing or unreadable.
 # =============================================================================
 
 global:
@@ -31,12 +25,21 @@ route:
   # Long, deliberately. These alerts are capacity and wiring signals, not pages:
   # re-sending every few minutes is how people learn to ignore a channel.
   repeat_interval: 12h
-  receiver: telegram
+  receiver: phone
 
   routes:
+    # Always firing (ops/prometheus/alerts.yml). Its arrival is the proof that every other alert
+    # would arrive too, so it goes to the machine that counts them, not to a person.
+    - matchers:
+        - alertname = "Watchdog"
+      receiver: heartbeat
+      group_wait: 0s
+      group_interval: 1m
+      repeat_interval: 1m
+
     # Info is a gate or a planning signal (MailboxCutoverBlocked, RedisMailboxSplitTrigger),
     # never a reason to pick up the phone. It stays firing in Alertmanager and Grafana and
-    # reaches no one. Routed to Telegram it was ~40% of the channel: MailboxCutoverBlocked
+    # reaches no one. Routed to the phone it was ~40% of the channel: MailboxCutoverBlocked
     # holds for exactly the hour of its `increase(...[1h])` window after each entry, so
     # every one was a FIRING and a RESOLVED (13 pairs, 2026-10-22..29).
     - matchers:
@@ -47,7 +50,7 @@ route:
     # message delivery outright, because maxmemory-policy is noeviction.
     - matchers:
         - severity = "critical"
-      receiver: telegram
+      receiver: phone
       group_wait: 0s
       repeat_interval: 1h
 
@@ -55,36 +58,24 @@ receivers:
   # No integrations: what is routed here is visible over the tunnel and nowhere else.
   - name: "null"
 
-  - name: telegram
-    telegram_configs:
-      - bot_token_file: /etc/alertmanager/telegram_token
-        # 0 is not a real chat and never will be: preflight-secrets.sh refuses
-        # to pass while it is still 0, so an unconfigured Alertmanager cannot be
-        # mistaken for a working one. Must be an integer — amtool rejects a string.
-        chat_id: 15494483
-        parse_mode: HTML
+  # The text is written by ops/monitor/ntfy/templates/konstruct.yml: the alert's name, severity and
+  # summary line. Only the monitor host and the phone read it; Apple and ntfy.sh carry a wake-up
+  # without a word of it. So a summary may name a service or a call relay, never a person.
+  - name: phone
+    webhook_configs:
+      - url_file: /etc/alertmanager/ntfy_url
         send_resolved: true
-        # Deliberately says almost nothing.
-        #
-        # The alert stream is an availability and topology oracle: whoever can read this chat
-        # learns what the services are called, how many there are, and — the part that matters
-        # for this product — the minute the server is in trouble, which is the minute it is
-        # cheapest to act against it. That objection does not go away by changing messenger; it
-        # is a property of putting the text anywhere off-box.
-        #
-        # So the body is a status, an urgency, and an opaque fingerprint. The fingerprint is what
-        # keeps this usable: it is stable across FIRING and RESOLVED for the same alert, and it
-        # resolves to the full detail in Alertmanager —
-        #     curl -s localhost:9093/api/v2/alerts | jq '.[] | select(.fingerprint=="<id>")'
-        # over the operator's tunnel, on a channel that already required access to the host.
-        #
-        # `severity` stays because it answers the only question the phone has to answer at 03:00 —
-        # whether to get up — and it says nothing about what is broken. `alertname`, `summary`,
-        # `description` and `instance` are gone: together they were the map.
-        message: |
-          <b>{{ .Status | toUpper }}</b> · {{ .CommonLabels.severity }} · {{ .Alerts | len }}
-          {{ range .Alerts }}{{ .Fingerprint }}
-          {{ end }}
+        http_config:
+          authorization:
+            credentials_file: /etc/alertmanager/ntfy_token
+
+  - name: heartbeat
+    webhook_configs:
+      - url_file: /etc/alertmanager/heartbeat_url
+        send_resolved: false
+        http_config:
+          authorization:
+            credentials_file: /etc/alertmanager/heartbeat_token
 
 inhibit_rules:
   # A critical disk alert implies the warning; do not send both.
