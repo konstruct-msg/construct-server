@@ -1,0 +1,13 @@
+{$MONITOR_HOST} {
+	# The one Gatus address reachable from outside: the main server's "I am alive".
+	@heartbeat {
+		method POST
+		path /api/v1/endpoints/*/external
+	}
+	handle @heartbeat {
+		reverse_proxy gatus:8080
+	}
+	handle {
+		reverse_proxy ntfy:80
+	}
+}

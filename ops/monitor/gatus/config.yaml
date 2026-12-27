@@ -1,0 +1,61 @@
+storage:
+  type: sqlite
+  path: /data/gatus.db
+
+alerting:
+  ntfy:
+    url: http://ntfy
+    topic: "${NTFY_TOPIC}"
+    token: "${NTFY_GATUS_TOKEN}"
+    priority: 5
+    default-alert:
+      failure-threshold: 3
+      success-threshold: 2
+      send-on-resolved: true
+
+endpoints:
+  - name: server
+    group: outside
+    url: "https://${MAIN_HOST}/health"
+    interval: 1m
+    conditions:
+      - "[STATUS] == 200"
+    alerts:
+      - type: ntfy
+        description: "The main server does not answer from outside"
+
+  - name: certificate
+    group: outside
+    url: "https://${MAIN_HOST}/health"
+    interval: 6h
+    conditions:
+      - "[CERTIFICATE_EXPIRATION] > 240h"
+    alerts:
+      - type: ntfy
+        failure-threshold: 1
+        success-threshold: 1
+        description: "The main server's certificate expires within ten days"
+
+  - name: site
+    group: outside
+    url: "https://${SITE_HOST}/"
+    interval: 5m
+    conditions:
+      - "[STATUS] == 200"
+    alerts:
+      - type: ntfy
+        description: "The site does not answer"
+
+external-endpoints:
+  # Prometheus and Alertmanager on the main server, end to end: the `Watchdog` rule always fires,
+  # and Alertmanager posts it here. Silence means that no other alert would arrive either.
+  - name: alerting
+    group: heartbeat
+    token: "${HEARTBEAT_TOKEN}"
+    heartbeat:
+      interval: 10m
+    alerts:
+      - type: ntfy
+        failure-threshold: 1
+        success-threshold: 1
+        description: "The main server stopped sending alerts"
