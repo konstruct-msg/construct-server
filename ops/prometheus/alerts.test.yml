@@ -4,6 +4,19 @@ rule_files:
 evaluation_interval: 1m
 
 tests:
+  # Named "always": with no series at all it still fires.
+  - name: The heartbeat fires with nothing else to say
+    interval: 1m
+    input_series: []
+    alert_rule_test:
+      - eval_time: 0m
+        alertname: Watchdog
+        exp_alerts:
+          - exp_labels:
+              severity: none
+            exp_annotations:
+              summary: 'The alerting path works'
+
   - name: Only messaging owns a wakeup hub
     interval: 1m
     input_series:
