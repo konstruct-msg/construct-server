@@ -182,7 +182,8 @@ async fn competing_submit_commit_rpcs_accept_only_one_commit_for_an_epoch() {
                         epoch: 0,
                         mls_commit: vec![n],
                         new_ratchet_tree: vec![n, 0],
-                        welcome_deliveries: vec![],
+                        mls_welcome: vec![],
+                        added: vec![],
                     },
                 ))
                 .await,
@@ -205,7 +206,7 @@ async fn competing_submit_commit_rpcs_accept_only_one_commit_for_an_epoch() {
     assert_eq!(winners.len(), 1);
     assert_eq!(epochs, vec![1]);
     assert_eq!(errors, vec![Code::Aborted; 7]);
-    let commits = construct_db::mls::get_group_commits_since(&db.pool, group, 0)
+    let commits = construct_db::mls::get_group_commits_since(&db.pool, group, &device, 0)
         .await
         .unwrap();
     assert_eq!(commits.len(), 1);
@@ -236,6 +237,7 @@ async fn concurrent_signed_ownership_requests_reject_the_stale_owner_as_permissi
                 group_id: g,
                 device_id: &d,
                 leaf_index: leaf,
+                joined_epoch: 0,
                 acceptance_signature: Some(b"opaque"),
                 joined_at: chrono::Utc::now(),
             },

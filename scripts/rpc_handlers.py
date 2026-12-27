@@ -26,7 +26,7 @@ CASES = {
         DeviceLink/CheckJoinRequestStatus Channel/GetChannel Channel/GetSubscriberCount
         Channel/ListAdmins Key/GetPreKeyBundle Key/GetPreKeyBundles Key/GetIdentityKey
         Key/VerifySafetyNumber Media/UploadMedia Media/DownloadMedia Media/GetMediaMetadata
-        Messaging/SendMessage Messaging/SendSealedMessage MLS/ResolveInviteLink MLS/GetKeyPackageCount
+        Messaging/SendMessage Messaging/SendSealedMessage MLS/GetKeyPackageCount
         Notification/SendBlindNotification Notification/SendVoipIncomingCall
         Notification/SendKeyRotationWake Sticker/GetStickerPackManifest Sticker/GetStickerPackBlobs
         Sticker/GetStickerBlob User/CheckUsernameAvailability""",

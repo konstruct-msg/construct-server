@@ -22,7 +22,7 @@ async fn group(pool: &PgPool, dissolved_hours_ago: Option<i32>) -> Uuid {
     id
 }
 
-/// One row in each of the four expiring tables, `hours` from now (negative: already expired).
+/// One row in each of the three expiring tables, `hours` from now (negative: already expired).
 async fn rows(pool: &PgPool, group: Uuid, hours: i32) {
     let (user, device, _) = create_test_device(pool).await;
     let seq: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM group_messages WHERE group_id = $1")
@@ -47,17 +47,6 @@ async fn rows(pool: &PgPool, group: Uuid, hours: i32) {
     )
     .bind(group)
     .bind(seq)
-    .bind(hours)
-    .execute(pool)
-    .await
-    .unwrap();
-    sqlx::query(
-        "INSERT INTO group_invites
-             (group_id, target_device_id, mls_welcome, key_package_ref, epoch, expires_at)
-         VALUES ($1, $2, 'welcome', 'ref', 0, NOW() + make_interval(hours => $3))",
-    )
-    .bind(group)
-    .bind(&device)
     .bind(hours)
     .execute(pool)
     .await
@@ -105,12 +94,7 @@ async fn cleanup_deletes_what_expired_and_leaves_what_did_not() {
         .collect();
 
     let mut left = Vec::new();
-    for table in [
-        "group_messages",
-        "group_commits",
-        "group_invites",
-        "group_key_packages",
-    ] {
+    for table in ["group_messages", "group_commits", "group_key_packages"] {
         left.push((table, expiries_past(&db.pool, table).await));
     }
     let mut groups: Vec<Uuid> = sqlx::query_scalar("SELECT group_id FROM mls_groups")
@@ -130,7 +114,6 @@ async fn cleanup_deletes_what_expired_and_leaves_what_did_not() {
         [
             ("group_messages".to_string(), 1),
             ("group_commits".to_string(), 1),
-            ("group_invites".to_string(), 1),
             ("key_packages".to_string(), 1),
             ("dissolved_groups".to_string(), 1),
         ]
@@ -140,7 +123,6 @@ async fn cleanup_deletes_what_expired_and_leaves_what_did_not() {
         [
             ("group_messages", (0, 1)),
             ("group_commits", (0, 1)),
-            ("group_invites", (0, 1)),
             ("group_key_packages", (0, 2)),
         ]
     );

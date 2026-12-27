@@ -628,7 +628,8 @@ message GetRecoveryStatusResponse {
 
 // RecoverAccountRequest - Recover account with seed phrase
 message RecoverAccountRequest {
-  // Username or user ID to recover
+  // Empty: the account whose recovery key is `recovery_public_key`; the phrase is all a person needs.
+  // Clients before 2026-12-24 send a username or a user ID.
   string identifier = 1;
 
   // Legacy claim: a decimal timestamp the Ed25519 recovery key signs. Empty in a hybrid claim.

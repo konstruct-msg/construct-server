@@ -47,6 +47,8 @@ pub struct GroupCommitRecord {
     pub epoch_to: i64,
     pub mls_commit: Vec<u8>,
     pub ratchet_tree_snapshot: Vec<u8>,
+    /// Only on the commit that added the device asking.
+    pub mls_welcome: Option<Vec<u8>>,
     pub committed_at: DateTime<Utc>,
 }
 
@@ -57,6 +59,8 @@ pub struct NewGroupCommit<'a> {
     pub epoch_to: i64,
     pub mls_commit: &'a [u8],
     pub ratchet_tree_snapshot: &'a [u8],
+    /// For the devices this commit adds.
+    pub mls_welcome: Option<&'a [u8]>,
     pub committed_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
 }
@@ -74,22 +78,12 @@ pub struct NewGroup<'a> {
 }
 
 #[derive(Debug, Clone)]
-pub struct NewGroupInvite<'a> {
-    pub invite_id: Uuid,
-    pub group_id: Uuid,
-    pub target_device_id: &'a str,
-    pub mls_welcome: &'a [u8],
-    pub key_package_ref: &'a [u8],
-    pub epoch: i64,
-    pub invited_at: DateTime<Utc>,
-    pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone)]
 pub struct NewGroupMember<'a> {
     pub group_id: Uuid,
     pub device_id: &'a str,
     pub leaf_index: i32,
+    /// The epoch the commit that added the device led to; 0 for the creator.
+    pub joined_epoch: i64,
     pub acceptance_signature: Option<&'a [u8]>,
     pub joined_at: DateTime<Utc>,
 }
@@ -102,23 +96,6 @@ pub struct NewGroupKeyPackage<'a> {
     pub key_package_ref: &'a [u8],
     pub published_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct InviteAcceptanceRecord {
-    pub target_device_id: String,
-    pub mls_welcome: Vec<u8>,
-    pub key_package_ref: Vec<u8>,
-    pub epoch: i64,
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct PendingInviteRecord {
-    pub invite_id: Uuid,
-    pub group_id: Uuid,
-    pub mls_welcome: Vec<u8>,
-    pub expires_at: DateTime<Utc>,
-    pub invited_at: DateTime<Utc>,
 }
 
 #[derive(Debug, Clone, sqlx::FromRow)]
@@ -338,20 +315,26 @@ pub async fn get_pending_commits_since(
     .context("Failed to load pending MLS commits")
 }
 
+/// The commits `device_id` may read: from the one that added it on. That one carries its Welcome.
 pub async fn get_group_commits_since(
     pool: &DbPool,
     group_id: Uuid,
+    device_id: &str,
     since_epoch: i64,
 ) -> Result<Vec<GroupCommitRecord>> {
     sqlx::query_as::<_, GroupCommitRecord>(
         r#"
-        SELECT epoch_from, epoch_to, mls_commit, ratchet_tree_snapshot, committed_at
-        FROM group_commits
-        WHERE group_id = $1 AND epoch_from >= $2 AND expires_at > NOW()
-        ORDER BY epoch_from ASC
+        SELECT c.epoch_from, c.epoch_to, c.mls_commit, c.ratchet_tree_snapshot, c.committed_at,
+               CASE WHEN c.epoch_to = m.joined_epoch THEN c.mls_welcome END AS mls_welcome
+        FROM group_commits c
+        JOIN group_members m ON m.group_id = c.group_id AND m.device_id = $2
+        WHERE c.group_id = $1 AND c.epoch_from >= $3 AND c.epoch_to >= m.joined_epoch
+          AND c.expires_at > NOW()
+        ORDER BY c.epoch_from ASC
         "#,
     )
     .bind(group_id)
+    .bind(device_id)
     .bind(since_epoch)
     .fetch_all(pool)
     .await
@@ -404,30 +387,6 @@ pub async fn upsert_group_admin_role(
     .execute(pool)
     .await
     .context("Failed to upsert MLS group admin role")?;
-
-    Ok(())
-}
-
-pub async fn insert_group_invite(pool: &DbPool, invite: NewGroupInvite<'_>) -> Result<()> {
-    sqlx::query(
-        r#"
-        INSERT INTO group_invites
-            (invite_id, group_id, target_device_id, mls_welcome, key_package_ref,
-             epoch, invited_at, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-        "#,
-    )
-    .bind(invite.invite_id)
-    .bind(invite.group_id)
-    .bind(invite.target_device_id)
-    .bind(invite.mls_welcome)
-    .bind(invite.key_package_ref)
-    .bind(invite.epoch)
-    .bind(invite.invited_at)
-    .bind(invite.expires_at)
-    .execute(pool)
-    .await
-    .context("Failed to insert MLS group invite")?;
 
     Ok(())
 }
@@ -487,159 +446,43 @@ pub async fn transfer_group_ownership(
     Ok(())
 }
 
-pub async fn get_key_package_device_by_ref(
-    pool: &DbPool,
-    key_package_ref: &[u8],
-) -> Result<Option<String>> {
-    sqlx::query_scalar(
-        r#"
-        SELECT device_id FROM group_key_packages
-        WHERE key_package_ref = $1 AND expires_at > NOW()
-        "#,
-    )
-    .bind(key_package_ref)
-    .fetch_optional(pool)
-    .await
-    .context("Failed to resolve device from key package reference")
-}
-
-pub async fn has_pending_group_invite(
-    pool: &DbPool,
+pub async fn get_next_group_leaf_index(
+    executor: impl sqlx::PgExecutor<'_>,
     group_id: Uuid,
-    target_device_id: &str,
-) -> Result<bool> {
-    sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM group_invites
-            WHERE group_id = $1 AND target_device_id = $2 AND expires_at > NOW()
-        )
-        "#,
-    )
-    .bind(group_id)
-    .bind(target_device_id)
-    .fetch_one(pool)
-    .await
-    .context("Failed to check pending MLS group invite")
-}
-
-pub async fn get_group_invite_for_accept(
-    pool: &DbPool,
-    invite_id: Uuid,
-    group_id: Uuid,
-) -> Result<Option<InviteAcceptanceRecord>> {
-    sqlx::query_as::<_, InviteAcceptanceRecord>(
-        r#"
-        SELECT target_device_id, mls_welcome, key_package_ref, epoch
-        FROM group_invites
-        WHERE invite_id = $1 AND group_id = $2 AND expires_at > NOW()
-        "#,
-    )
-    .bind(invite_id)
-    .bind(group_id)
-    .fetch_optional(pool)
-    .await
-    .context("Failed to load MLS invite for acceptance")
-}
-
-pub async fn get_next_group_leaf_index(pool: &DbPool, group_id: Uuid) -> Result<i32> {
+) -> Result<i32> {
     let max_leaf_index = sqlx::query_scalar::<_, Option<i32>>(
         "SELECT MAX(leaf_index) FROM group_members WHERE group_id = $1",
     )
     .bind(group_id)
-    .fetch_one(pool)
+    .fetch_one(executor)
     .await
     .context("Failed to load next MLS group leaf index")?;
 
     Ok(max_leaf_index.map(|value| value + 1).unwrap_or(0))
 }
 
-pub async fn insert_group_member(pool: &DbPool, member: NewGroupMember<'_>) -> Result<()> {
+pub async fn insert_group_member(
+    executor: impl sqlx::PgExecutor<'_>,
+    member: NewGroupMember<'_>,
+) -> Result<()> {
     sqlx::query(
         r#"
         INSERT INTO group_members
-            (group_id, device_id, leaf_index, acceptance_signature, joined_at)
-        VALUES ($1, $2, $3, $4, $5)
+            (group_id, device_id, leaf_index, joined_epoch, acceptance_signature, joined_at)
+        VALUES ($1, $2, $3, $4, $5, $6)
         "#,
     )
     .bind(member.group_id)
     .bind(member.device_id)
     .bind(member.leaf_index)
+    .bind(member.joined_epoch)
     .bind(member.acceptance_signature)
     .bind(member.joined_at)
-    .execute(pool)
+    .execute(executor)
     .await
     .context("Failed to insert MLS group member")?;
 
     Ok(())
-}
-
-pub async fn delete_group_invite(pool: &DbPool, invite_id: Uuid) -> Result<()> {
-    sqlx::query("DELETE FROM group_invites WHERE invite_id = $1")
-        .bind(invite_id)
-        .execute(pool)
-        .await
-        .context("Failed to delete MLS group invite")?;
-
-    Ok(())
-}
-
-pub async fn get_group_invite_target_device(
-    pool: &DbPool,
-    invite_id: Uuid,
-    group_id: Uuid,
-) -> Result<Option<String>> {
-    sqlx::query_scalar(
-        "SELECT target_device_id FROM group_invites WHERE invite_id = $1 AND group_id = $2",
-    )
-    .bind(invite_id)
-    .bind(group_id)
-    .fetch_optional(pool)
-    .await
-    .context("Failed to load MLS invite target device")
-}
-
-pub async fn list_pending_group_invites(
-    pool: &DbPool,
-    target_device_id: &str,
-    cursor: Option<Uuid>,
-    limit: i64,
-) -> Result<Vec<PendingInviteRecord>> {
-    if let Some(cursor_id) = cursor {
-        sqlx::query_as::<_, PendingInviteRecord>(
-            r#"
-            SELECT invite_id, group_id, mls_welcome, expires_at, invited_at
-            FROM group_invites
-            WHERE target_device_id = $1
-              AND expires_at > NOW()
-              AND invite_id > $2
-            ORDER BY invite_id ASC
-            LIMIT $3
-            "#,
-        )
-        .bind(target_device_id)
-        .bind(cursor_id)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .context("Failed to list pending MLS invites with cursor")
-    } else {
-        sqlx::query_as::<_, PendingInviteRecord>(
-            r#"
-            SELECT invite_id, group_id, mls_welcome, expires_at, invited_at
-            FROM group_invites
-            WHERE target_device_id = $1
-              AND expires_at > NOW()
-            ORDER BY invite_id ASC
-            LIMIT $2
-            "#,
-        )
-        .bind(target_device_id)
-        .bind(limit)
-        .fetch_all(pool)
-        .await
-        .context("Failed to list pending MLS invites")
-    }
 }
 
 pub async fn remove_group_member(pool: &DbPool, group_id: Uuid, device_id: &str) -> Result<()> {
@@ -675,6 +518,65 @@ pub async fn lock_group_epoch_for_update(
         .context("Failed to lock MLS group epoch for update")
 }
 
+/// `(members, max_members)` of a group whose row the transaction holds.
+pub async fn group_room(tx: &mut Transaction<'_, Postgres>, group_id: Uuid) -> Result<(i64, i64)> {
+    sqlx::query_as(
+        r#"
+        SELECT (SELECT COUNT(*) FROM group_members WHERE group_id = $1), max_members::BIGINT
+        FROM mls_groups WHERE group_id = $1
+        "#,
+    )
+    .bind(group_id)
+    .fetch_one(&mut **tx)
+    .await
+    .context("Failed to load MLS group room")
+}
+
+pub async fn is_group_member_in_tx(
+    tx: &mut Transaction<'_, Postgres>,
+    group_id: Uuid,
+    device_id: &str,
+) -> Result<bool> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM group_members WHERE group_id = $1 AND device_id = $2)",
+    )
+    .bind(group_id)
+    .bind(device_id)
+    .fetch_one(&mut **tx)
+    .await
+    .context("Failed to check MLS group membership")
+}
+
+/// Spends an invite. False: this group has already used it.
+pub async fn use_group_invite(
+    tx: &mut Transaction<'_, Postgres>,
+    group_id: Uuid,
+    invite_id: Uuid,
+) -> Result<bool> {
+    let inserted = sqlx::query(
+        "INSERT INTO group_used_invites (group_id, invite_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
+    )
+    .bind(group_id)
+    .bind(invite_id)
+    .execute(&mut **tx)
+    .await
+    .context("Failed to spend MLS group invite")?;
+
+    Ok(inserted.rows_affected() == 1)
+}
+
+/// The verifying key and account of a device in service.
+pub async fn get_active_device(
+    pool: &DbPool,
+    device_id: &str,
+) -> Result<Option<(Vec<u8>, Option<Uuid>)>> {
+    sqlx::query_as("SELECT verifying_key, user_id FROM devices WHERE device_id = $1 AND is_active")
+        .bind(device_id)
+        .fetch_optional(pool)
+        .await
+        .context("Failed to load active device")
+}
+
 pub async fn insert_group_commit(
     tx: &mut Transaction<'_, Postgres>,
     commit: NewGroupCommit<'_>,
@@ -682,8 +584,9 @@ pub async fn insert_group_commit(
     sqlx::query(
         r#"
         INSERT INTO group_commits
-            (group_id, epoch_from, epoch_to, mls_commit, ratchet_tree_snapshot, committed_at, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6, $7)
+            (group_id, epoch_from, epoch_to, mls_commit, ratchet_tree_snapshot, mls_welcome,
+             committed_at, expires_at)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
         "#,
     )
     .bind(commit.group_id)
@@ -691,6 +594,7 @@ pub async fn insert_group_commit(
     .bind(commit.epoch_to)
     .bind(commit.mls_commit)
     .bind(commit.ratchet_tree_snapshot)
+    .bind(commit.mls_welcome)
     .bind(commit.committed_at)
     .bind(commit.expires_at)
     .execute(&mut **tx)
@@ -715,26 +619,6 @@ pub async fn update_group_epoch_and_ratchet_tree(
         .context("Failed to update MLS group epoch and ratchet tree")?;
 
     Ok(())
-}
-
-pub async fn is_key_package_valid_for_device(
-    tx: &mut Transaction<'_, Postgres>,
-    key_package_ref: &[u8],
-    device_id: &str,
-) -> Result<bool> {
-    sqlx::query_scalar(
-        r#"
-        SELECT EXISTS(
-            SELECT 1 FROM group_key_packages
-            WHERE key_package_ref = $1 AND device_id = $2 AND expires_at > NOW()
-        )
-        "#,
-    )
-    .bind(key_package_ref)
-    .bind(device_id)
-    .fetch_one(&mut **tx)
-    .await
-    .context("Failed to validate key package reference for device")
 }
 
 pub async fn insert_group_key_package(
@@ -1103,101 +987,6 @@ pub async fn archive_topic_record(
 
     row.map(|(ts,)| ts)
         .ok_or_else(|| anyhow::anyhow!("Topic not found, wrong group, or already archived"))
-}
-
-// ============================================================================
-// Group Invite Links — Phase 6
-// ============================================================================
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct InviteLinkRow {
-    pub token: String,
-    pub group_id: Uuid,
-    pub created_at: DateTime<Utc>,
-    pub max_uses: Option<i32>,
-    pub expires_at: Option<DateTime<Utc>>,
-}
-
-#[derive(Debug, Clone, sqlx::FromRow)]
-pub struct InviteLinkResolveRow {
-    pub group_id: Uuid,
-    pub max_uses: Option<i32>,
-    pub use_count: i32,
-    pub expires_at: Option<DateTime<Utc>>,
-    pub revoked_at: Option<DateTime<Utc>>,
-}
-
-/// Creates an invite link with the provided `token`.
-/// The caller is responsible for generating a cryptographically random 32-char hex token.
-pub async fn create_invite_link_record(
-    pool: &DbPool,
-    token: &str,
-    group_id: Uuid,
-    device_id: &str,
-    max_uses: Option<i32>,
-    expires_at: Option<DateTime<Utc>>,
-) -> Result<InviteLinkRow> {
-    sqlx::query_as::<_, InviteLinkRow>(
-        r#"
-        INSERT INTO group_invite_links
-            (token, group_id, created_by_device_id, max_uses, expires_at)
-        VALUES ($1, $2, $3, $4, $5)
-        RETURNING token, group_id, created_at, max_uses, expires_at
-        "#,
-    )
-    .bind(token)
-    .bind(group_id)
-    .bind(device_id)
-    .bind(max_uses)
-    .bind(expires_at)
-    .fetch_one(pool)
-    .await
-    .context("Failed to create invite link")
-}
-
-/// Marks an invite link as revoked. Returns the revoked_at timestamp.
-/// Errors if token is not found or does not belong to the group.
-pub async fn revoke_invite_link_record(
-    pool: &DbPool,
-    group_id: Uuid,
-    token: &str,
-) -> Result<DateTime<Utc>> {
-    let row: Option<(DateTime<Utc>,)> = sqlx::query_as(
-        r#"
-        UPDATE group_invite_links
-           SET revoked_at = NOW()
-         WHERE token    = $1
-           AND group_id  = $2
-           AND revoked_at IS NULL
-         RETURNING revoked_at
-        "#,
-    )
-    .bind(token)
-    .bind(group_id)
-    .fetch_optional(pool)
-    .await
-    .context("Failed to revoke invite link")?;
-
-    row.map(|(ts,)| ts)
-        .ok_or_else(|| anyhow::anyhow!("Invite link not found, wrong group, or already revoked"))
-}
-
-/// Looks up an invite link by token. Returns None if token does not exist.
-pub async fn resolve_invite_link_record(
-    pool: &DbPool,
-    token: &str,
-) -> Result<Option<InviteLinkResolveRow>> {
-    sqlx::query_as::<_, InviteLinkResolveRow>(
-        r#"
-        SELECT group_id, max_uses, use_count, expires_at, revoked_at
-          FROM group_invite_links
-         WHERE token = $1
-        "#,
-    )
-    .bind(token)
-    .fetch_optional(pool)
-    .await
-    .context("Failed to resolve invite link")
 }
 
 pub async fn get_user_id_for_device(pool: &DbPool, device_id: &str) -> Result<Option<uuid::Uuid>> {

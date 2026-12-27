@@ -1,3 +1,4 @@
+pub(crate) mod added_devices;
 mod admin;
 mod channel_admin;
 mod channel_invite_links;
@@ -49,34 +50,6 @@ impl MlsService for GroupServiceImpl {
     }
 
     // ── Membership ──
-
-    async fn invite_to_group(
-        &self,
-        request: Request<proto::InviteToGroupRequest>,
-    ) -> Result<Response<proto::InviteToGroupResponse>, Status> {
-        membership::invite_to_group(self, request).await
-    }
-
-    async fn accept_group_invite(
-        &self,
-        request: Request<proto::AcceptGroupInviteRequest>,
-    ) -> Result<Response<proto::AcceptGroupInviteResponse>, Status> {
-        membership::accept_group_invite(self, request).await
-    }
-
-    async fn decline_group_invite(
-        &self,
-        request: Request<proto::DeclineGroupInviteRequest>,
-    ) -> Result<Response<proto::DeclineGroupInviteResponse>, Status> {
-        membership::decline_group_invite(self, request).await
-    }
-
-    async fn get_pending_invites(
-        &self,
-        request: Request<proto::GetPendingInvitesRequest>,
-    ) -> Result<Response<proto::GetPendingInvitesResponse>, Status> {
-        membership::get_pending_invites(self, request).await
-    }
 
     async fn leave_group(
         &self,
@@ -197,29 +170,6 @@ impl MlsService for GroupServiceImpl {
         request: Request<proto::ArchiveTopicRequest>,
     ) -> Result<Response<proto::ArchiveTopicResponse>, Status> {
         topics::archive_topic(self, request).await
-    }
-
-    // ── Invite Links ──
-
-    async fn create_invite_link(
-        &self,
-        request: Request<proto::CreateInviteLinkRequest>,
-    ) -> Result<Response<proto::CreateInviteLinkResponse>, Status> {
-        topics::create_invite_link(self, request).await
-    }
-
-    async fn revoke_invite_link(
-        &self,
-        request: Request<proto::RevokeInviteLinkRequest>,
-    ) -> Result<Response<proto::RevokeInviteLinkResponse>, Status> {
-        topics::revoke_invite_link(self, request).await
-    }
-
-    async fn resolve_invite_link(
-        &self,
-        request: Request<proto::ResolveInviteLinkRequest>,
-    ) -> Result<Response<proto::ResolveInviteLinkResponse>, Status> {
-        topics::resolve_invite_link(self, request).await
     }
 }
 

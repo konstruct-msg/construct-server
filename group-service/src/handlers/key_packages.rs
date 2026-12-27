@@ -73,15 +73,10 @@ pub(crate) async fn consume_key_package(
     svc: &GroupServiceImpl,
     request: Request<proto::ConsumeKeyPackageRequest>,
 ) -> Result<Response<proto::ConsumeKeyPackageResponse>, Status> {
-    // Taking a peer's KeyPackage is what adding them to a group needs, so any account may — but
-    // only an account. Until 2026-10-04 this checked no token. An authenticated account can still
-    // drain a peer; that is the OTPK drain's shape (pre-release hardening item 5) and is answered
-    // there.
-    extract_user_id(svc, request.metadata())?;
+    // The caller's own devices only: another person's KeyPackage comes with their consent, in the
+    // 1:1 chat, so nobody can drain a peer (vault 463).
+    let user_id = extract_user_id(svc, request.metadata())?;
     let req = request.into_inner();
-
-    let user_id =
-        Uuid::parse_str(&req.user_id).map_err(|_| Status::invalid_argument("invalid user_id"))?;
 
     let row = db_mls::consume_key_package_for_user(
         svc.db.as_ref(),
@@ -93,7 +88,7 @@ pub(crate) async fn consume_key_package(
 
     match row {
         None => Err(Status::not_found(
-            "no KeyPackage available for this user; they must publish more",
+            "no KeyPackage available; the device must publish more",
         )),
         Some(consumed) => {
             info!(
