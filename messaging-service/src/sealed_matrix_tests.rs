@@ -300,7 +300,7 @@ async fn build_harness_on(
     })
 }
 
-fn random_bytes32() -> [u8; 32] {
+pub(crate) fn random_bytes32() -> [u8; 32] {
     let mut b = [0u8; 32];
     rand::RngExt::fill(&mut rand::rng(), &mut b);
     b
@@ -695,7 +695,7 @@ async fn i1_warn_mode_delivers_without_token() {
 // ── S1/S2: the answer names the recipient's devices (construct-docs todo/263) ────
 
 /// An account with `recovery_key` and two active devices, and those devices' ids sorted.
-async fn account_with_two_devices(
+pub(crate) async fn account_with_two_devices(
     db: &DbPool,
     recovery_key: &[u8; 32],
 ) -> (uuid::Uuid, Vec<String>) {

@@ -12,6 +12,8 @@ use std::env;
 use tonic::{Request, Response, Status};
 
 use super::SentinelCore;
+use super::core::ReportedDevice;
+use crate::internal_only::internal_only;
 use construct_auth::AuthManager;
 use construct_server_shared::sentinel::{self as proto, sentinel_service_server::SentinelService};
 
@@ -54,12 +56,16 @@ fn verified_caller_device_id<T>(req: &Request<T>, auth: &AuthManager) -> Result<
 }
 
 fn require_admin<T>(req: &Request<T>) -> Result<(), Status> {
-    let expected = env::var("ADMIN_TOKEN").unwrap_or_default();
+    check_admin(req.metadata(), &env::var("ADMIN_TOKEN").unwrap_or_default())
+}
+
+/// Before the token: a call from the internet is refused with the right one too.
+fn check_admin(metadata: &tonic::metadata::MetadataMap, expected: &str) -> Result<(), Status> {
+    internal_only(metadata)?;
     if expected.is_empty() {
         return Err(Status::internal("Admin token not configured"));
     }
-    let provided = req
-        .metadata()
+    let provided = metadata
         .get("x-admin-token")
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
@@ -78,14 +84,55 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 
+/// The names `spam_reports.category` is written with. One table for both directions.
+const CATEGORIES: [(proto::SpamCategory, &str); 5] = [
+    (proto::SpamCategory::Unwanted, "unwanted"),
+    (proto::SpamCategory::Harassment, "harassment"),
+    (proto::SpamCategory::Scam, "scam"),
+    (proto::SpamCategory::BotSuspected, "bot_suspected"),
+    (proto::SpamCategory::Impersonation, "impersonation"),
+];
+
 fn spam_category_str(cat: i32) -> &'static str {
-    match cat {
-        1 => "unwanted",
-        2 => "harassment",
-        3 => "scam",
-        4 => "bot_suspected",
-        5 => "impersonation",
-        _ => "unspecified",
+    CATEGORIES
+        .iter()
+        .find(|(category, _)| *category as i32 == cat)
+        .map_or("unspecified", |(_, name)| name)
+}
+
+fn spam_category(name: &str) -> proto::SpamCategory {
+    CATEGORIES
+        .iter()
+        .find(|(_, known)| *known == name)
+        .map_or(proto::SpamCategory::Unspecified, |(category, _)| *category)
+}
+
+fn timestamp(at: chrono::DateTime<chrono::Utc>) -> prost_types::Timestamp {
+    prost_types::Timestamp {
+        seconds: at.timestamp(),
+        nanos: at.timestamp_subsec_nanos() as i32,
+    }
+}
+
+fn reported_device(device: ReportedDevice) -> proto::ReportedDevice {
+    proto::ReportedDevice {
+        device_id: device.device_id,
+        reports: device.reports,
+        reporters: device.reporters,
+        categories: device
+            .categories
+            .iter()
+            .zip(device.category_counts)
+            .map(|(name, count)| proto::SpamCategoryCount {
+                category: spam_category(name) as i32,
+                count,
+            })
+            .collect(),
+        last_reported_at: device.last_reported_at.map(timestamp),
+        is_flagged: device.is_flagged,
+        is_banned: device.is_banned,
+        banned_at: device.banned_at.map(timestamp),
+        ban_reason: device.ban_reason,
     }
 }
 
@@ -291,6 +338,27 @@ impl SentinelService for SentinelGrpcService {
         }))
     }
 
+    // ── AdminListReportedDevices ──────────────────────────────────────────────
+
+    async fn admin_list_reported_devices(
+        &self,
+        request: Request<proto::AdminListReportedDevicesRequest>,
+    ) -> Result<Response<proto::AdminListReportedDevicesResponse>, Status> {
+        require_admin(&request)?;
+        let req = request.into_inner();
+
+        let (devices, has_more) = self
+            .core
+            .reported_devices(req.page, req.page_size)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        Ok(Response::new(proto::AdminListReportedDevicesResponse {
+            devices: devices.into_iter().map(reported_device).collect(),
+            has_more,
+        }))
+    }
+
     // ── AdminBanDevice ────────────────────────────────────────────────────────
 
     async fn admin_ban_device(
@@ -374,5 +442,68 @@ impl SentinelService for SentinelGrpcService {
         Ok(Response::new(proto::AdminClearFlagResponse {
             success: true,
         }))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tonic::metadata::MetadataMap;
+
+    fn metadata(pairs: &[(&'static str, &str)]) -> MetadataMap {
+        let mut metadata = MetadataMap::new();
+        for (key, value) in pairs {
+            metadata.insert(*key, value.parse().unwrap());
+        }
+        metadata
+    }
+
+    #[test]
+    fn the_operator_passes_with_the_token() {
+        assert!(check_admin(&metadata(&[("x-admin-token", "secret")]), "secret").is_ok());
+        for wrong in [metadata(&[("x-admin-token", "secreT")]), metadata(&[])] {
+            let status = check_admin(&wrong, "secret").unwrap_err();
+            assert_eq!(status.code(), tonic::Code::PermissionDenied);
+        }
+    }
+
+    /// Mutation: drop `internal_only` — the right token passes from the internet.
+    #[test]
+    fn the_right_token_through_the_edge_is_refused() {
+        let call = metadata(&[
+            ("x-admin-token", "secret"),
+            ("x-forwarded-for", "203.0.113.7"),
+        ]);
+        let status = check_admin(&call, "secret").unwrap_err();
+        assert_eq!(status.code(), tonic::Code::PermissionDenied);
+    }
+
+    /// Mutation: drop the empty check — an unset token is matched by a call that sends none.
+    #[test]
+    fn a_server_without_a_token_lets_nobody_in() {
+        assert!(check_admin(&metadata(&[]), "").is_err());
+        assert!(check_admin(&metadata(&[("x-admin-token", "")]), "").is_err());
+    }
+
+    /// Every category an app can send is listed under its own name.
+    #[test]
+    fn a_category_reads_back_as_it_was_written() {
+        let stored = [
+            "unwanted",
+            "harassment",
+            "scam",
+            "bot_suspected",
+            "impersonation",
+        ];
+        for (wire, name) in (1..).zip(stored) {
+            assert_eq!(spam_category_str(wire), name);
+            assert_eq!(spam_category(name) as i32, wire);
+        }
+        assert_eq!(spam_category_str(0), "unspecified");
+        assert_eq!(spam_category_str(99), "unspecified");
+        assert_eq!(
+            spam_category("unspecified"),
+            proto::SpamCategory::Unspecified
+        );
     }
 }

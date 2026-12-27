@@ -5,6 +5,7 @@ mod fail_open;
 mod federation;
 mod grpc;
 mod intake;
+mod internal_only;
 mod mailbox_age_sweep;
 mod notification_context;
 mod notification_core;

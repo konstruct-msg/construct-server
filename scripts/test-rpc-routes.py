@@ -36,7 +36,16 @@ PROD = {
     "signaling:50060": "Signaling",
     "veil:50056": "Veil",
 }
-INTERNAL = {"SendBlindNotification", "SendVoipIncomingCall", "SendKeyRotationWake"}
+INTERNAL = {
+    "SendBlindNotification",
+    "SendVoipIncomingCall",
+    "SendKeyRotationWake",
+    "GetProtectionStats",
+    "AdminListReportedDevices",
+    "AdminBanDevice",
+    "AdminUnbanDevice",
+    "AdminClearFlag",
+}
 STREAM = "/shared.proto.services.v1.MessagingService/MessageStream"
 HOLD = 68  # seconds: past the one-minute default
 OPTIONS = (("grpc.enable_http_proxy", 0),)
@@ -81,8 +90,8 @@ class Responder(grpc.GenericRpcHandler):
             if method.client_streaming and list(request) != [b""]:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected one request")
             reply = (self.owner + path).encode()
-            # NotificationService.internal_only relies on this header to reject
-            # edge calls, including the three RPCs routed by the relay wildcard.
+            # messaging's internal_only relies on this header to reject edge calls,
+            # including the INTERNAL ones the relay routes by wildcard.
             if "x-forwarded-for" in dict(context.invocation_metadata()):
                 reply = b"edge " + reply
             return iter([reply]) if method.server_streaming else reply

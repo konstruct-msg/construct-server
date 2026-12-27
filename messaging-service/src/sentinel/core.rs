@@ -15,6 +15,7 @@
 //   sentinel:ban:{device_id}              → "1" (TTL matches ban_expires_at)
 //   sentinel:flag:{device_id}             → "1" (TTL 7d)
 //   sentinel:reports:{device_id}          → counter (TTL = 7 days)
+//   sentinel:reporters:{device_id}        → SET of devices that reported it (TTL = 7 days)
 //   sentinel:rate:msg:{device_id}         → counter (TTL = 3600s, hourly window)
 //   sentinel:rate:msg:user:{user_id}      → counter (TTL = 3600s, hourly window, cross-device ceiling)
 //   sentinel:rate:rcpt:{device_id}        → counter (TTL = 86400s, daily window)
@@ -48,6 +49,14 @@ pub const OWN_COPY_LIMIT_HOUR: i32 = 2000;
 
 fn msg_key(device_id: &str) -> String {
     format!("sentinel:rate:msg:{}", device_id)
+}
+
+fn reports_key(device_id: &str) -> String {
+    format!("sentinel:reports:{}", device_id)
+}
+
+fn reporters_key(device_id: &str) -> String {
+    format!("sentinel:reporters:{}", device_id)
 }
 
 /// Decide a window's verdict from the post-increment total.
@@ -155,6 +164,23 @@ pub struct ProtectionStats {
     pub devices_banned_7d: i64,
     pub rate_limit_violations_24h: i64,
     pub blocks_created_24h: i64,
+}
+
+/// A row of the operator's list. Counts only: who reported whom stays in the table.
+#[derive(Debug, sqlx::FromRow)]
+pub struct ReportedDevice {
+    pub device_id: String,
+    pub reports: i64,
+    pub reporters: i64,
+    /// Parallel to `category_counts`, most frequent first.
+    pub categories: Vec<String>,
+    pub category_counts: Vec<i64>,
+    pub last_reported_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub is_flagged: bool,
+    pub is_banned: bool,
+    /// Set only while the device is banned, like `ban_reason`.
+    pub banned_at: Option<chrono::DateTime<chrono::Utc>>,
+    pub ban_reason: Option<String>,
 }
 
 // ─── Implementation ──────────────────────────────────────────────────────────
@@ -703,14 +729,14 @@ impl SentinelCore {
         construct_metrics::record_user_report(construct_metrics::ReportSource::Profile);
 
         // Increment Redis counter with TTL
-        let reports_key = format!("sentinel:reports:{}", reported);
+        let reports_key = reports_key(reported);
         let total: i64 = conn.incr(&reports_key, 1i64).await?;
         if total == 1 {
             let _: () = conn.expire(&reports_key, REPORTS_KEY_TTL as i64).await?;
         }
 
         // Track unique reporters (for botnet protection)
-        let unique_key = format!("sentinel:reporters:{}", reported);
+        let unique_key = reporters_key(reported);
         let _: () = conn.sadd(&unique_key, reporter).await?;
         if total == 1 {
             let _: () = conn.expire(&unique_key, REPORTS_KEY_TTL as i64).await?;
@@ -752,11 +778,9 @@ impl SentinelCore {
         Ok(())
     }
 
+    /// Postgres first: it refuses a device that does not exist, and a mistyped id must not leave a
+    /// ban in the cache.
     pub async fn set_banned(&self, device_id: &str, reason: &str) -> Result<()> {
-        let mut conn = self.redis().await?;
-        let ban_key = format!("sentinel:ban:{}", device_id);
-        let _: () = conn.set_ex(&ban_key, "1", BAN_FLAG_TTL).await?;
-
         sqlx::query!(
             "INSERT INTO device_flags (device_id, is_banned, ban_reason, banned_at)
              VALUES ($1, TRUE, $2, NOW())
@@ -767,14 +791,14 @@ impl SentinelCore {
         )
         .execute(&self.db)
         .await?;
+
+        let mut conn = self.redis().await?;
+        let ban_key = format!("sentinel:ban:{}", device_id);
+        let _: () = conn.set_ex(&ban_key, "1", BAN_FLAG_TTL).await?;
         Ok(())
     }
 
     pub async fn clear_ban(&self, device_id: &str) -> Result<()> {
-        let mut conn = self.redis().await?;
-        let ban_key = format!("sentinel:ban:{}", device_id);
-        let _: () = conn.del(&ban_key).await?;
-
         sqlx::query!(
             "UPDATE device_flags SET is_banned = FALSE, ban_reason = NULL, ban_expires_at = NULL, updated_at = NOW()
              WHERE device_id = $1",
@@ -782,14 +806,10 @@ impl SentinelCore {
         )
         .execute(&self.db)
         .await?;
-        Ok(())
+        self.forget_verdict(device_id, "ban").await
     }
 
     pub async fn clear_flag(&self, device_id: &str) -> Result<()> {
-        let mut conn = self.redis().await?;
-        let flag_key = format!("sentinel:flag:{}", device_id);
-        let _: () = conn.del(&flag_key).await?;
-
         sqlx::query!(
             "UPDATE device_flags SET is_flagged = FALSE, updated_at = NOW()
              WHERE device_id = $1",
@@ -797,7 +817,78 @@ impl SentinelCore {
         )
         .execute(&self.db)
         .await?;
+        self.forget_verdict(device_id, "flag").await
+    }
+
+    /// Drop a lifted verdict from the cache, with the reports that led to it: counted on, they
+    /// would let the very next report bring the verdict back.
+    ///
+    /// Called after Postgres is written. The other way round, a send between the two steps reads
+    /// the old row and caches it again for a week.
+    async fn forget_verdict(&self, device_id: &str, verdict: &str) -> Result<()> {
+        let mut conn = self.redis().await?;
+        let _: () = conn
+            .del(&[
+                format!("sentinel:{verdict}:{device_id}"),
+                reports_key(device_id),
+                reporters_key(device_id),
+            ])
+            .await?;
         Ok(())
+    }
+
+    // ── The operator's list ───────────────────────────────────────────────────
+
+    /// Devices with reports against them, and every device flagged or banned, newest report first.
+    /// A device banned by hand may have no report: left out, its ban could not be found to lift.
+    pub async fn reported_devices(
+        &self,
+        page: i32,
+        page_size: i32,
+    ) -> Result<(Vec<ReportedDevice>, bool)> {
+        let limit = i64::from(page_size.clamp(1, 100));
+        let offset = i64::from(page.max(0)) * limit;
+
+        let mut devices: Vec<ReportedDevice> = sqlx::query_as(
+            "WITH by_category AS (
+                 SELECT reported_device_id AS device_id, category, COUNT(*) AS n,
+                        MAX(created_at) AS last_at
+                 FROM spam_reports GROUP BY 1, 2
+             ), reported AS (
+                 SELECT device_id, SUM(n)::BIGINT AS reports, MAX(last_at) AS last_reported_at,
+                        ARRAY_AGG(category::TEXT ORDER BY n DESC, category) AS categories,
+                        ARRAY_AGG(n ORDER BY n DESC, category) AS category_counts
+                 FROM by_category GROUP BY 1
+             ), restricted AS (
+                 SELECT device_id, is_flagged, flagged_at, banned_at, ban_reason,
+                        is_banned AND (ban_expires_at IS NULL OR ban_expires_at > NOW())
+                            AS is_banned
+                 FROM device_flags WHERE is_flagged OR is_banned
+             )
+             SELECT device_id,
+                    COALESCE(r.reports, 0) AS reports,
+                    (SELECT COUNT(DISTINCT s.reporter_device_id) FROM spam_reports s
+                     WHERE s.reported_device_id = device_id) AS reporters,
+                    COALESCE(r.categories, '{}') AS categories,
+                    COALESCE(r.category_counts, '{}') AS category_counts,
+                    r.last_reported_at,
+                    COALESCE(f.is_flagged, FALSE) AS is_flagged,
+                    COALESCE(f.is_banned, FALSE) AS is_banned,
+                    CASE WHEN f.is_banned THEN f.banned_at END AS banned_at,
+                    CASE WHEN f.is_banned THEN f.ban_reason END AS ban_reason
+             FROM reported r FULL JOIN restricted f USING (device_id)
+             WHERE r.device_id IS NOT NULL OR f.is_flagged OR f.is_banned
+             ORDER BY COALESCE(r.last_reported_at, f.banned_at, f.flagged_at) DESC, device_id
+             LIMIT $1 OFFSET $2",
+        )
+        .bind(limit + 1)
+        .bind(offset)
+        .fetch_all(&self.db)
+        .await?;
+
+        let has_more = devices.len() as i64 > limit;
+        devices.truncate(limit as usize);
+        Ok((devices, has_more))
     }
 
     // ── Protection stats ──────────────────────────────────────────────────────
