@@ -807,7 +807,8 @@ pub static USER_REPORTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
 pub enum ReportSource {
     /// A contact's profile (`SentinelService.ReportSpam`); leaves a row in `spam_reports`.
     Profile,
-    /// "Report spam" on a contact request (`SPAM_BLOCK`); leaves only the block.
+    /// "Report spam" on a contact request (`SPAM_BLOCK`); leaves a row for each device of the
+    /// reported account and does not count towards the automatic flag and ban.
     ContactRequest,
 }
 
