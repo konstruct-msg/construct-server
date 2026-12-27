@@ -19,9 +19,9 @@
 #   docker compose -f ops/docker-compose.prod.yml \
 #                  -f ops/docker-compose.observability.yml --env-file .env up -d
 #
-# Requires: GRAFANA_ADMIN_PASSWORD in .env, plus a configured Telegram receiver
-# (ops/alertmanager/alertmanager.yml + telegram_token). `./scripts/preflight-secrets.sh`
-# fails while either is missing.
+# Requires: GRAFANA_ADMIN_PASSWORD in .env, plus the four files the monitor host
+# hands over (ops/monitor/README.md). `./scripts/preflight-secrets.sh` fails while one is
+# missing.
 #
 # Access: everything binds to 127.0.0.1. See construct-docs
 # manuals&instructions/Grafana_Prometheus_Access.md — SSH tunnel or Tailscale,
@@ -53,8 +53,8 @@ services:
     volumes:
       # The directory, for the same reason as Prometheus above: a single-file
       # bind mount pins an inode and the deploy's `git reset --hard` replaces
-      # files. It also means the bot token — which lives here and is gitignored —
-      # is simply absent until created, instead of Docker inventing an empty
+      # files. It also means the tokens — which live here and are gitignored —
+      # are simply absent until created, instead of Docker inventing an empty
       # DIRECTORY at that path and Alertmanager failing with "is a directory".
       - ./alertmanager:/etc/alertmanager:ro
       - alertmanager-data:/alertmanager
