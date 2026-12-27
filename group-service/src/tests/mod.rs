@@ -1,3 +1,4 @@
+mod added_devices;
 mod admin;
 mod audit_239;
 mod channel_admin;

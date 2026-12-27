@@ -14,16 +14,17 @@ package shared.proto.services.v1;
 //      without cross-referencing auth-service)
 //
 // Key properties:
-//   - Joining requires EXPLICIT cryptographic acceptance (no silent adds)
+//   - Joining requires the device's signed consent (no silent adds)
 //   - Former members leave NO trace in group state after leaving
 //   - Messages auto-deleted after retention period (default 90 days)
 //   - Maximum group size: 2048 members (TreeKEM scales O(log n))
 //   - Thread support built into message structure (future UI feature)
 //
-// Two-step join process (protects against forced membership):
-//   1. Admin: ConsumeKeyPackage → InviteToGroup (sends encrypted Welcome)
-//   2. Invitee: AcceptGroupInvite (signs explicit consent proof)
-//   Without step 2, user is NOT a member - cryptographically provable.
+// How a person joins (vault: decisions/a-group-invite-travels-in-the-chat.md):
+//   1. The invite and the answer to it travel in the 1:1 chat. The server sees neither.
+//   2. The answer carries a fresh KeyPackage and the device's consent signature.
+//   3. The inviter commits the Add and sends commit, Welcome and consent in one SubmitCommit.
+//   4. The new device takes its Welcome with FetchCommits.
 //
 // ============================================================================
 
@@ -45,24 +46,8 @@ service MLSService {
   rpc DissolveGroup(DissolveGroupRequest) returns (DissolveGroupResponse);
 
   // =========================================================================
-  // Membership Management (Two-Step: Invite → Explicit Accept)
+  // Membership Management (joining is SubmitCommit with `added`)
   // =========================================================================
-
-  // InviteToGroup - Admin sends encrypted Welcome to invitee
-  // Admin must first call ConsumeKeyPackage to get invitee's KeyPackage.
-  // Invitee receives invite via GetPendingInvites or stream notification.
-  rpc InviteToGroup(InviteToGroupRequest) returns (InviteToGroupResponse);
-
-  // AcceptGroupInvite - Invitee explicitly accepts invitation with proof
-  // Requires Ed25519 signature over acceptance challenge (consent proof).
-  // This is the ONLY way to join - no silent adds possible.
-  rpc AcceptGroupInvite(AcceptGroupInviteRequest) returns (AcceptGroupInviteResponse);
-
-  // DeclineGroupInvite - Invitee declines. Invite deleted, no trace kept.
-  rpc DeclineGroupInvite(DeclineGroupInviteRequest) returns (DeclineGroupInviteResponse);
-
-  // GetPendingInvites - Fetch pending invitations for current device
-  rpc GetPendingInvites(GetPendingInvitesRequest) returns (GetPendingInvitesResponse);
 
   // LeaveGroup - Member voluntarily leaves
   // Former member is removed from ratchet tree. No membership history kept.
@@ -92,12 +77,16 @@ service MLSService {
   // =========================================================================
 
   // SubmitCommit - Push new MLS Commit after membership/key change
+  // The only way into a group: commit, new members and their Welcome are written together
+  // or not at all. ABORTED "EPOCH_MISMATCH": fetch the commits, redo the Add with the same
+  // KeyPackage, submit again.
   // Updates the server's copy of the ratchet tree.
   // Server validates epoch continuity (prevents replay).
   rpc SubmitCommit(SubmitCommitRequest) returns (SubmitCommitResponse);
 
   // FetchCommits - Pull pending Commits since last known epoch
-  // Called when: coming back online, epoch out of sync
+  // Called when: coming back online, epoch out of sync, or to take the Welcome after consenting.
+  // A device gets nothing from before the commit that added it.
   rpc FetchCommits(FetchCommitsRequest) returns (stream CommitEnvelope);
 
   // =========================================================================
@@ -129,37 +118,21 @@ service MLSService {
   rpc ArchiveTopic(ArchiveTopicRequest) returns (ArchiveTopicResponse);
 
   // =========================================================================
-  // Invite Links (token-based group join)
-  // =========================================================================
-
-  // CreateInviteLink - Admin creates a shareable token link for the group
-  // Returns a token; share as https://app.konstruct.cc/join/{token}
-  rpc CreateInviteLink(CreateInviteLinkRequest) returns (CreateInviteLinkResponse);
-
-  // RevokeInviteLink - Admin revokes an invite link; token becomes invalid
-  rpc RevokeInviteLink(RevokeInviteLinkRequest) returns (RevokeInviteLinkResponse);
-
-  // ResolveInviteLink - Resolve a token to group_id before initiating join flow
-  // Returns minimal info (group_id, member_count hint); no auth required.
-  // Actual join: ConsumeKeyPackage → InviteToGroup → AcceptGroupInvite
-  rpc ResolveInviteLink(ResolveInviteLinkRequest) returns (ResolveInviteLinkResponse);
-
-  // =========================================================================
   // MLS KeyPackage Management
   // =========================================================================
 
-  // PublishKeyPackage - Upload MLS KeyPackages so others can invite you
-  // KeyPackages are single-use (consumed on invite, like one-time pre-keys).
+  // PublishKeyPackage - Upload MLS KeyPackages for this account's other devices, which add this
+  // one to a group. Nobody else can take them. Single-use, like one-time pre-keys.
   // Publish multiple for availability. Recommended: keep 20+ on server.
   rpc PublishKeyPackage(PublishKeyPackageRequest) returns (PublishKeyPackageResponse);
 
-  // ConsumeKeyPackage - Fetch one KeyPackage to invite a user to a group
-  // Admin calls this before InviteToGroup to construct the Welcome message.
+  // ConsumeKeyPackage - Take one KeyPackage of the caller's own account, to add that device to a
+  // group. Another person's KeyPackage comes with their consent, in the 1:1 chat.
   // Consumed atomically - cannot be used twice.
   rpc ConsumeKeyPackage(ConsumeKeyPackageRequest) returns (ConsumeKeyPackageResponse);
 
   // GetKeyPackageCount - Check how many KeyPackages a user has published
-  // Used to determine if user can be invited / needs to refresh packages.
+  // Used to determine whether the device needs to publish more.
   rpc GetKeyPackageCount(GetKeyPackageCountRequest) returns (GetKeyPackageCountResponse);
 }
 
@@ -252,94 +225,6 @@ message DissolveGroupResponse {
 // ============================================================================
 // Membership Management
 // ============================================================================
-
-message InviteToGroupRequest {
-  string group_id = 1;
-
-  // MLS Welcome message encrypted for the invitee using their KeyPackage
-  bytes mls_welcome = 2;
-
-  // Reference to the KeyPackage that was consumed (for server-side validation)
-  bytes key_package_ref = 3;
-
-  // Epoch at time of invite creation
-  uint64 epoch = 4;
-
-  // Invite expiry in seconds from now (max: 604800 = 7 days)
-  uint32 expires_in_seconds = 5;
-
-  reserved 6 to 15;
-}
-
-message InviteToGroupResponse {
-  // Server-assigned invite ID
-  string invite_id = 1;
-
-  int64 expires_at = 2;
-}
-
-message AcceptGroupInviteRequest {
-  string group_id = 1;
-  string invite_id = 2;
-
-  // Explicit consent proof: Ed25519 signature over
-  // "CONSTRUCT_GROUP_JOIN:{group_id}:{invite_id}:{timestamp}"
-  // Signed with user's identity key. Cryptographically proves voluntary join.
-  bytes acceptance_signature = 3;
-
-  int64 signature_timestamp = 4;
-
-  // MLS Commit to add self to the ratchet tree
-  // Generated by client after processing the Welcome message locally
-  bytes mls_commit = 5;
-
-  // Updated ratchet tree after self-add
-  bytes new_ratchet_tree = 6;
-
-  reserved 7 to 15;
-}
-
-message AcceptGroupInviteResponse {
-  bool success = 1;
-
-  // New epoch after join commit
-  uint64 new_epoch = 2;
-
-  int64 joined_at = 3;
-}
-
-message DeclineGroupInviteRequest {
-  string group_id = 1;
-  string invite_id = 2;
-}
-
-message DeclineGroupInviteResponse {
-  bool success = 1;
-}
-
-message GetPendingInvitesRequest {
-  string device_id = 1;
-  optional string cursor = 2;
-  uint32 limit = 3;
-}
-
-message GetPendingInvitesResponse {
-  repeated PendingGroupInvite invites = 1;
-  optional string next_cursor = 2;
-}
-
-message PendingGroupInvite {
-  string invite_id = 1;
-  string group_id = 2;
-
-  // Encrypted Welcome message - client processes this to join the group
-  bytes mls_welcome = 3;
-
-  int64 expires_at = 4;
-  int64 invited_at = 5;
-
-  reserved 6 to 15;
-}
 
 message LeaveGroupRequest {
   string group_id = 1;
@@ -461,21 +346,37 @@ message SubmitCommitRequest {
   // MLS Commit message
   bytes mls_commit = 3;
 
-  // Welcome deliveries for newly added members (if commit adds members)
-  repeated WelcomeDelivery welcome_deliveries = 4;
+  // Was welcome_deliveries: never reached a device.
+  reserved 4;
 
   // Updated ratchet tree after applying this commit
   bytes new_ratchet_tree = 5;
 
-  reserved 6 to 15;
+  // MLS Welcome for every device in `added`. Required with `added`, refused without it.
+  bytes mls_welcome = 6;
+
+  // Devices this commit adds. The server cannot read the commit and compare; members check
+  // the consent inside the Add itself (KeyPackage extension, construct-core).
+  repeated AddedDevice added = 7;
+
+  reserved 8 to 15;
 }
 
-message WelcomeDelivery {
-  // Device ID to deliver Welcome to
+// A device added by a commit, and the proof that it agreed.
+message AddedDevice {
   string device_id = 1;
 
-  // KeyPackage ref used for this member (for server-side validation)
+  // SHA-256 of the KeyPackage as the device sent it
   bytes key_package_ref = 2;
+
+  // The invite this answers (UUID, chosen by the inviter). Good for one Add in this group.
+  // Empty for a device of the caller's own account, which any member adds without an invite.
+  string invite_id = 3;
+
+  // Ed25519 by the added device's key over
+  // "CONSTRUCT_GROUP_CONSENT:{group_id}:{invite_id}:{hex(key_package_ref)}"
+  // (UUIDs and hex in lower case). No time in it: an invite does not expire.
+  bytes consent_signature = 4;
 }
 
 message SubmitCommitResponse {
@@ -499,7 +400,8 @@ message CommitEnvelope {
   // Updated ratchet tree after this commit
   bytes ratchet_tree = 5;
 
-  // Welcome message for THIS device (populated if this device was added)
+  // Welcome for THIS device: set only on the commit that added it. The device joins from it
+  // and does not process that commit.
   optional bytes mls_welcome = 6;
 
   int64 committed_at = 7;
@@ -618,15 +520,12 @@ message GroupStreamResponse {
 
     GroupHeartbeatAck heartbeat_ack = 5;
 
-    // New invite notification
-    PendingGroupInvite invite = 6;
-
     // Group dissolved by admin
     GroupDissolvedNotice dissolved = 7;
   }
 
   optional string response_id = 10;
-  reserved 8 to 9, 11 to 20;
+  reserved 6, 8 to 9, 11 to 20;
 }
 
 message GroupSubscribeRequest {
@@ -682,13 +581,7 @@ enum GroupErrorCode {
   // Admin rights required for this operation
   GROUP_ERROR_CODE_NOT_ADMIN = 6;
 
-  // Invite not found or expired
-  GROUP_ERROR_CODE_INVITE_EXPIRED = 7;
-
-  // KeyPackage unavailable for target user
-  GROUP_ERROR_CODE_NO_KEY_PACKAGE = 8;
-
-  reserved 9 to 20;
+  reserved 7 to 20;
 }
 
 // ============================================================================
@@ -713,8 +606,8 @@ message PublishKeyPackageResponse {
 }
 
 message ConsumeKeyPackageRequest {
-  // User ID to invite
-  string user_id = 1;
+  // Was user_id: the account is the caller's.
+  reserved 1;
 
   // Prefer a specific device (optional)
   optional string preferred_device_id = 2;
@@ -727,7 +620,7 @@ message ConsumeKeyPackageResponse {
   // Which device this KeyPackage belongs to
   string device_id = 2;
 
-  // Opaque reference included in InviteToGroupRequest and Welcome Commit
+  // SHA-256 of key_package, for AddedDevice.key_package_ref
   bytes key_package_ref = 3;
 }
 
@@ -745,7 +638,7 @@ message GetKeyPackageCountResponse {
 
   int64 last_published_at = 3;
 
-  // True if user has zero KeyPackages (cannot be invited to any group)
+  // True if there are no KeyPackages: the account's other devices cannot add this one
   bool cannot_be_invited = 4;
 }
 
@@ -815,68 +708,4 @@ message ArchiveTopicRequest {
 message ArchiveTopicResponse {
   bool success = 1;
   int64 archived_at = 2;
-}
-
-// ============================================================================
-// Invite Links (token-based group join)
-// ============================================================================
-
-message CreateInviteLinkRequest {
-  string group_id = 1;
-
-  // Admin proof: Ed25519 sig over "CONSTRUCT_CREATE_INVITE_LINK:{group_id}:{timestamp}"
-  bytes admin_proof = 2;
-
-  int64 signature_timestamp = 3;
-
-  // Maximum number of times this link can be used (0 = unlimited)
-  uint32 max_uses = 4;
-
-  // Expiry in seconds from now (0 = no expiry)
-  uint32 expires_in_seconds = 5;
-
-  reserved 6 to 15;
-}
-
-message CreateInviteLinkResponse {
-  // 32-char hex token — build URL as https://app.konstruct.cc/join/{token}
-  string token = 1;
-
-  int64 created_at = 2;
-
-  // NULL if no expiry
-  optional int64 expires_at = 3;
-}
-
-message RevokeInviteLinkRequest {
-  string group_id = 1;
-  string token = 2;
-
-  // Admin proof: Ed25519 sig over "CONSTRUCT_REVOKE_INVITE_LINK:{group_id}:{token}:{timestamp}"
-  bytes admin_proof = 3;
-
-  int64 signature_timestamp = 4;
-}
-
-message RevokeInviteLinkResponse {
-  bool success = 1;
-  int64 revoked_at = 2;
-}
-
-message ResolveInviteLinkRequest {
-  // The 32-char hex token from the invite URL
-  string token = 1;
-}
-
-message ResolveInviteLinkResponse {
-  string group_id = 1;
-
-  // Approximate member count (device count, not user count)
-  uint32 member_count = 2;
-
-  // True if link is still valid (not revoked, not expired, not over max_uses)
-  bool valid = 3;
-
-  // NULL if no expiry
-  optional int64 expires_at = 4;
 }

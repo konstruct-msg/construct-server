@@ -467,8 +467,10 @@ message SealedInner {
   // Recipient user ID (local to destination server)
   string recipient_user_id = 1;
 
-  // Random anti-replay tag (32 bytes)
-  // Destination server stores tags for 24h; duplicate tag = drop
+  // Names this copy (32 bytes): SHA-256 over the message before it was sealed, so sending the same
+  // copy again carries the same tag. The destination server derives the message id from it, and the
+  // sender derives the same id before it sends (conformance/knst_sealed_copy.json). A repeat within
+  // 7 days is answered like a delivery, with that id, and writes nothing.
   bytes delivery_tag = 2;
 
   // SenderCertificate encrypted to recipient's identity key

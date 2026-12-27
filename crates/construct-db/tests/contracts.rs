@@ -127,7 +127,8 @@ async fn key_package_selection_scopes_account_device_expiry_and_oldest_first() {
         device(&db.pool, u).await,
         device(&db.pool, v).await,
     );
-    let expired = package(&db.pool, u, &a, 10, true).await;
+    // Expired: the last take below has to find nothing.
+    package(&db.pool, u, &a, 10, true).await;
     let other = package(&db.pool, v, &c, 9, false).await;
     let oldest = package(&db.pool, u, &b, 8, false).await;
     let selected = package(&db.pool, u, &a, 4, false).await;
@@ -189,12 +190,6 @@ async fn key_package_selection_scopes_account_device_expiry_and_oldest_first() {
             .unwrap()
             .key_package_ref,
         other
-    );
-    assert!(
-        mls::get_key_package_device_by_ref(&db.pool, &expired)
-            .await
-            .unwrap()
-            .is_none()
     );
     db.cleanup().await;
 }
@@ -440,6 +435,7 @@ async fn ownership_transfer_and_member_removal_are_group_and_device_scoped() {
                 group_id: id,
                 device_id: &b,
                 leaf_index: 1,
+                joined_epoch: 0,
                 acceptance_signature: Some(b"proof"),
                 joined_at: Utc::now(),
             },
@@ -615,93 +611,6 @@ async fn concurrent_ownership_transfers_leave_exactly_one_creator() {
     db.cleanup().await;
     assert_eq!(wins, 1);
     assert_eq!(creators, 1);
-}
-
-#[tokio::test]
-#[ignore = "requires Postgres"]
-async fn group_invites_are_group_device_expiry_scoped_and_deleted_on_consumption() {
-    let db = Database::new(&MIGRATIONS).await;
-    let u = user(&db.pool).await;
-    let (a, b) = (device(&db.pool, u).await, device(&db.pool, u).await);
-    let (g, h) = (group(&db.pool, &a).await, group(&db.pool, &a).await);
-    let now = Utc::now();
-    let invite = Uuid::new_v4();
-    mls::insert_group_invite(
-        &db.pool,
-        mls::NewGroupInvite {
-            invite_id: invite,
-            group_id: g,
-            target_device_id: &b,
-            mls_welcome: b"welcome",
-            key_package_ref: b"ref",
-            epoch: 7,
-            invited_at: now,
-            expires_at: now + Duration::days(1),
-        },
-    )
-    .await
-    .unwrap();
-    assert!(
-        mls::get_group_invite_for_accept(&db.pool, invite, h)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    let row = mls::get_group_invite_for_accept(&db.pool, invite, g)
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(row.target_device_id, b);
-    assert_eq!(row.mls_welcome, b"welcome");
-    assert_eq!(row.key_package_ref, b"ref");
-    assert_eq!(row.epoch, 7);
-    assert!(
-        mls::has_pending_group_invite(&db.pool, g, &b)
-            .await
-            .unwrap()
-    );
-    assert!(
-        !mls::has_pending_group_invite(&db.pool, g, &a)
-            .await
-            .unwrap()
-    );
-    assert_eq!(
-        mls::list_pending_group_invites(&db.pool, &b, None, 10)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    sqlx::query("UPDATE group_invites SET expires_at=NOW()-INTERVAL '1 second' WHERE invite_id=$1")
-        .bind(invite)
-        .execute(&db.pool)
-        .await
-        .unwrap();
-    assert!(
-        mls::get_group_invite_for_accept(&db.pool, invite, g)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    assert!(
-        !mls::has_pending_group_invite(&db.pool, g, &b)
-            .await
-            .unwrap()
-    );
-    assert!(
-        mls::list_pending_group_invites(&db.pool, &b, None, 10)
-            .await
-            .unwrap()
-            .is_empty()
-    );
-    mls::delete_group_invite(&db.pool, invite).await.unwrap();
-    assert!(
-        mls::get_group_invite_target_device(&db.pool, invite, g)
-            .await
-            .unwrap()
-            .is_none()
-    );
-    db.cleanup().await;
 }
 
 #[tokio::test]
@@ -905,6 +814,7 @@ async fn epoch_lock_blocks_a_competing_connection_until_the_new_state_is_committ
             epoch_to: 1,
             mls_commit: b"commit1",
             ratchet_tree_snapshot: b"tree1",
+            mls_welcome: None,
             committed_at: now,
             expires_at: now + Duration::days(30),
         },
@@ -924,7 +834,9 @@ async fn epoch_lock_blocks_a_competing_connection_until_the_new_state_is_committ
         observed, 1,
         "second connection must see the committed epoch"
     );
-    let history = mls::get_group_commits_since(&db.pool, g, 0).await.unwrap();
+    let history = mls::get_group_commits_since(&db.pool, g, &d, 0)
+        .await
+        .unwrap();
     assert_eq!(history.len(), 1);
     assert_eq!(history[0].epoch_from, 0);
     assert_eq!(history[0].epoch_to, 1);
@@ -962,6 +874,7 @@ async fn migrations_enforce_resource_constraints_and_deletion_cascades() {
             epoch_to: 2,
             mls_commit: b"invalid",
             ratchet_tree_snapshot: b"invalid",
+            mls_welcome: None,
             committed_at: now,
             expires_at: now + Duration::days(30),
         },

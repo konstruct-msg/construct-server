@@ -2,10 +2,13 @@ use construct_db::mls as db_mls;
 use construct_server_shared::shared::proto::services::v1::{self as proto};
 use futures_util::stream::iter;
 use tonic::{Request, Response, Status};
-use tracing::{info, warn};
+use tracing::info;
 use uuid::Uuid;
 
-use crate::helpers::{check_group_member, extract_device_id, get_group_dissolved_at};
+use super::added_devices::{self, AddedDevice};
+use crate::helpers::{
+    check_group_member, extract_device_id, extract_user_id, get_group_dissolved_at,
+};
 use crate::service::GroupServiceImpl;
 
 pub(crate) type FetchCommitsStream = tonic::codegen::BoxStream<proto::CommitEnvelope>;
@@ -15,6 +18,7 @@ pub(crate) async fn submit_commit(
     request: Request<proto::SubmitCommitRequest>,
 ) -> Result<Response<proto::SubmitCommitResponse>, Status> {
     let device_id = extract_device_id(svc, request.metadata())?;
+    let user_id = extract_user_id(svc, request.metadata())?;
     let req = request.into_inner();
 
     let group_id =
@@ -39,6 +43,14 @@ pub(crate) async fn submit_commit(
     {
         return Err(Status::not_found("Group dissolved"));
     }
+
+    if req.added.is_empty() != req.mls_welcome.is_empty() {
+        return Err(Status::invalid_argument(
+            "mls_welcome and added go together",
+        ));
+    }
+    let added: Vec<AddedDevice> =
+        added_devices::check(svc.db.as_ref(), group_id, &device_id, user_id, &req.added).await?;
 
     let now = chrono::Utc::now();
     let mut tx = svc
@@ -69,6 +81,7 @@ pub(crate) async fn submit_commit(
             epoch_to: new_epoch,
             mls_commit: &req.mls_commit,
             ratchet_tree_snapshot: &req.new_ratchet_tree,
+            mls_welcome: (!req.mls_welcome.is_empty()).then_some(req.mls_welcome.as_slice()),
             committed_at: now,
             expires_at: commit_expires,
         },
@@ -85,22 +98,7 @@ pub(crate) async fn submit_commit(
     .await
     .map_err(|e| Status::internal(format!("Failed to update group state: {}", e)))?;
 
-    for delivery in &req.welcome_deliveries {
-        let kp_valid = db_mls::is_key_package_valid_for_device(
-            &mut tx,
-            &delivery.key_package_ref,
-            &delivery.device_id,
-        )
-        .await
-        .map_err(|e| Status::internal(format!("Failed to validate key package: {}", e)))?;
-
-        if !kp_valid {
-            warn!(
-                group_hash = %construct_config::log_id(group_id),
-                "Welcome delivery: KeyPackage not found or expired",
-            );
-        }
-    }
+    added_devices::write(&mut tx, group_id, new_epoch, now, &added).await?;
 
     tx.commit()
         .await
@@ -114,6 +112,10 @@ pub(crate) async fn submit_commit(
         "Commit submitted",
     );
     crate::metrics::inc_commits_submitted();
+    if !added.is_empty() {
+        crate::metrics::inc_group_devices_added(added.len() as u64);
+        added_devices::wake(svc, group_id, added);
+    }
 
     Ok(Response::new(proto::SubmitCommitResponse {
         success: true,
@@ -146,9 +148,10 @@ pub(crate) async fn fetch_commits(
 
     let since_epoch = req.since_epoch as i64;
 
-    let commits = db_mls::get_group_commits_since(svc.db.as_ref(), group_id, since_epoch)
-        .await
-        .map_err(|e| Status::internal(format!("Failed to fetch commits: {}", e)))?;
+    let commits =
+        db_mls::get_group_commits_since(svc.db.as_ref(), group_id, &device_id, since_epoch)
+            .await
+            .map_err(|e| Status::internal(format!("Failed to fetch commits: {}", e)))?;
 
     let envelopes: Vec<Result<proto::CommitEnvelope, Status>> = commits
         .into_iter()
@@ -159,7 +162,7 @@ pub(crate) async fn fetch_commits(
                 epoch_to: commit.epoch_to as u64,
                 mls_commit: commit.mls_commit,
                 ratchet_tree: commit.ratchet_tree_snapshot,
-                mls_welcome: None,
+                mls_welcome: commit.mls_welcome,
                 committed_at: commit.committed_at.timestamp(),
             })
         })

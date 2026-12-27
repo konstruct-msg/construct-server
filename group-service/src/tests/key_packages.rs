@@ -1,9 +1,7 @@
 use tonic::Request;
 use uuid::Uuid;
 
-use super::test_helpers::{
-    create_metadata, create_test_device, create_test_group_in_db, get_test_db, get_test_redis,
-};
+use super::test_helpers::{create_metadata, create_test_device, get_test_db, get_test_redis};
 use crate::service::{GroupHub, GroupServiceImpl};
 use construct_server_shared::shared::proto::services::v1::{
     self as proto, mls_service_server::MlsService,
@@ -120,7 +118,6 @@ async fn test_publish_key_package_wrong_device_rejected() {
 #[ignore = "requires Postgres and Redis"]
 async fn test_consume_key_package_success() {
     let db = get_test_db().await;
-    let (admin_user_id, admin_device_id, _) = create_test_device(&db).await;
     let (target_user_id, target_device_id, _) = create_test_device(&db).await;
 
     let kp_bytes = unique_blob("test-key-package-blob");
@@ -153,14 +150,13 @@ async fn test_consume_key_package_success() {
         redis: get_test_redis().await,
         auth: super::test_helpers::TEST_AUTH.clone(),
     };
-    let meta = create_metadata(&admin_user_id, &admin_device_id);
+    let meta = create_metadata(&target_user_id, &target_device_id);
 
     let response = service
         .consume_key_package(Request::from_parts(
             meta,
             tonic::Extensions::default(),
             proto::ConsumeKeyPackageRequest {
-                user_id: target_user_id.to_string(),
                 preferred_device_id: None,
             },
         ))
@@ -178,7 +174,6 @@ async fn test_consume_key_package_success() {
 async fn test_consume_key_package_not_found() {
     let db = get_test_db().await;
     let (admin_user_id, admin_device_id, _) = create_test_device(&db).await;
-    let empty_user_id = Uuid::new_v4();
 
     let service = GroupServiceImpl {
         db,
@@ -194,7 +189,6 @@ async fn test_consume_key_package_not_found() {
             meta,
             tonic::Extensions::default(),
             proto::ConsumeKeyPackageRequest {
-                user_id: empty_user_id.to_string(),
                 preferred_device_id: None,
             },
         ))
@@ -289,62 +283,6 @@ async fn test_get_key_package_count_after_publish() {
     );
 }
 
-#[tokio::test]
-#[ignore = "requires Postgres and Redis"]
-async fn test_get_pending_invites_cross_device_rejected() {
-    let db = get_test_db().await;
-    let (attacker_user_id, attacker_device_id, _) = create_test_device(&db).await;
-    let (_victim_user_id, victim_device_id, _) = create_test_device(&db).await;
-
-    let group_id = create_test_group_in_db(&db, &attacker_device_id).await;
-
-    let now = chrono::Utc::now();
-    sqlx::query(
-        r#"INSERT INTO group_invites
-               (invite_id, group_id, target_device_id, mls_welcome, key_package_ref, epoch, expires_at, invited_at)
-           VALUES (gen_random_uuid(), $1, $2, $3, $4, 0, $5, $5)"#,
-    )
-    .bind(group_id)
-    .bind(&victim_device_id)
-    .bind(b"welcome-blob".to_vec())
-    .bind(vec![0u8; 32])
-    .bind(now + chrono::Duration::hours(1))
-    .execute(db.as_ref())
-    .await
-    .expect("Failed to create invite for victim");
-
-    let service = GroupServiceImpl {
-        db,
-        hub: GroupHub::new(),
-        notification_client: None,
-        redis: get_test_redis().await,
-        auth: super::test_helpers::TEST_AUTH.clone(),
-    };
-    let meta = create_metadata(&attacker_user_id, &attacker_device_id);
-
-    let result = service
-        .get_pending_invites(Request::from_parts(
-            meta,
-            tonic::Extensions::default(),
-            proto::GetPendingInvitesRequest {
-                device_id: victim_device_id.clone(),
-                cursor: None,
-                limit: 10,
-            },
-        ))
-        .await;
-
-    assert!(
-        result.is_err(),
-        "B3: cross-device invite fetch must be rejected"
-    );
-    let code = result.unwrap_err().code();
-    assert!(
-        code == tonic::Code::PermissionDenied || code == tonic::Code::NotFound,
-        "Expected PermissionDenied or NotFound, got {code:?}"
-    );
-}
-
 /// Without a token nothing is taken: the KeyPackage is still there for the next caller.
 ///
 /// Mutation: drop the `extract_user_id` check from `consume_key_package` — the anonymous call
@@ -391,7 +329,6 @@ async fn test_consume_key_package_requires_a_token() {
             tonic::metadata::MetadataMap::new(),
             tonic::Extensions::default(),
             proto::ConsumeKeyPackageRequest {
-                user_id: target_user_id.to_string(),
                 preferred_device_id: None,
             },
         ))

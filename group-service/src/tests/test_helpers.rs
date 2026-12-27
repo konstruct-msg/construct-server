@@ -284,35 +284,6 @@ pub(crate) fn create_metadata_header_only(
     meta
 }
 
-pub(crate) async fn publish_test_key_package(
-    db: &sqlx::PgPool,
-    user_id: Uuid,
-    device_id: &str,
-) -> Vec<u8> {
-    let kp = format!("test-kp:{user_id}:{device_id}:{}", Uuid::new_v4()).into_bytes();
-    let kp_ref = sha256_bytes(&kp);
-    let now = Utc::now();
-
-    sqlx::query(
-        r#"
-        INSERT INTO group_key_packages
-            (user_id, device_id, key_package, key_package_ref, published_at, expires_at)
-        VALUES ($1, $2, $3, $4, $5, $6)
-        "#,
-    )
-    .bind(user_id)
-    .bind(device_id)
-    .bind(&kp)
-    .bind(&kp_ref)
-    .bind(now)
-    .bind(now + chrono::Duration::days(30))
-    .execute(db)
-    .await
-    .expect("Failed to publish test KeyPackage");
-
-    kp_ref
-}
-
 pub(crate) fn sha256_bytes(data: &[u8]) -> Vec<u8> {
     let mut hasher = Sha256::new();
     hasher.update(data);

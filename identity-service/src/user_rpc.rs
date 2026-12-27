@@ -929,27 +929,6 @@ impl UserService for IdentityGrpcService {
             } as i32,
         }))
     }
-
-    async fn set_group_invite_policy(
-        &self,
-        request: Request<proto::SetGroupInvitePolicyRequest>,
-    ) -> Result<Response<proto::SetGroupInvitePolicyResponse>, Status> {
-        let user_id =
-            extract_user_id_from_metadata(&self.context.auth_manager, request.metadata())?;
-        let allow = request.into_inner().allow_contact_invites;
-
-        construct_server_shared::db::set_user_group_invite_policy(
-            &self.context.db_pool,
-            &user_id,
-            allow,
-        )
-        .await
-        .map_err(|e| Status::internal(e.to_string()))?;
-
-        Ok(Response::new(proto::SetGroupInvitePolicyResponse {
-            allow_contact_invites: allow,
-        }))
-    }
 }
 
 #[cfg(test)]

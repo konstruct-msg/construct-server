@@ -32,7 +32,8 @@ async fn test_submit_commit_success() {
             group_id: group_id.to_string(),
             epoch: 0,
             mls_commit: vec![1, 2, 3, 4],
-            welcome_deliveries: vec![],
+            mls_welcome: vec![],
+            added: vec![],
             new_ratchet_tree: vec![5, 6, 7, 8],
         },
     );
@@ -92,7 +93,8 @@ async fn test_submit_commit_epoch_mismatch() {
             group_id: group_id.to_string(),
             epoch: 1,
             mls_commit: vec![1, 2, 3],
-            welcome_deliveries: vec![],
+            mls_welcome: vec![],
+            added: vec![],
             new_ratchet_tree: vec![4, 5, 6],
         },
     );
@@ -127,7 +129,8 @@ async fn test_submit_commit_non_member() {
             group_id: group_id.to_string(),
             epoch: 0,
             mls_commit: vec![1, 2, 3],
-            welcome_deliveries: vec![],
+            mls_welcome: vec![],
+            added: vec![],
             new_ratchet_tree: vec![4, 5, 6],
         },
     );

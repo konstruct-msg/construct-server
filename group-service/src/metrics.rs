@@ -9,14 +9,12 @@ lazy_static! {
         register_int_counter!("mls_groups_dissolved_total", "Total groups dissolved").unwrap();
     static ref GROUP_MESSAGES_SENT: IntCounter =
         register_int_counter!("mls_group_messages_sent_total", "Successful group message submissions, including idempotent retries").unwrap();
-    static ref GROUP_INVITES_SENT: IntCounter =
-        register_int_counter!("mls_group_invites_sent_total", "Total group invites sent").unwrap();
+    static ref GROUP_DEVICES_ADDED: IntCounter =
+        register_int_counter!("mls_group_devices_added_total", "Devices added to groups by a commit").unwrap();
     static ref COMMITS_SUBMITTED: IntCounter =
         register_int_counter!("mls_commits_submitted_total", "Total commits submitted").unwrap();
     static ref CLEANUP_DELETED: IntCounter =
         register_int_counter!("mls_cleanup_deleted_total", "Total items deleted by cleanup").unwrap();
-    static ref RATE_LIMIT_VIOLATIONS: IntCounter =
-        register_int_counter!("mls_rate_limit_violations_total", "Rate limit violations").unwrap();
     static ref EPOCH_MISMATCHES: IntCounter =
         register_int_counter!("mls_epoch_mismatches_total", "Epoch mismatch errors").unwrap();
     static ref GROUP_SIZE: Histogram =
@@ -52,17 +50,14 @@ pub fn inc_groups_dissolved() {
 pub fn inc_group_messages_sent(count: u64) {
     GROUP_MESSAGES_SENT.inc_by(count);
 }
-pub fn inc_group_invites_sent(count: u64) {
-    GROUP_INVITES_SENT.inc_by(count);
+pub fn inc_group_devices_added(count: u64) {
+    GROUP_DEVICES_ADDED.inc_by(count);
 }
 pub fn inc_commits_submitted() {
     COMMITS_SUBMITTED.inc();
 }
 pub fn inc_cleanup_operations(deleted_count: u64) {
     CLEANUP_DELETED.inc_by(deleted_count);
-}
-pub fn inc_rate_limit_violations() {
-    RATE_LIMIT_VIOLATIONS.inc();
 }
 pub fn inc_epoch_mismatches() {
     EPOCH_MISMATCHES.inc();

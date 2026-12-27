@@ -1,6 +1,5 @@
 use construct_db::mls::{
-    archive_topic_record, count_active_topics, create_invite_link_record, create_topic_record,
-    list_topic_records, resolve_invite_link_record, revoke_invite_link_record,
+    archive_topic_record, count_active_topics, create_topic_record, list_topic_records,
 };
 use construct_server_shared::shared::proto::services::v1::{self as proto};
 use tonic::{Request, Response, Status};
@@ -8,7 +7,7 @@ use uuid::Uuid;
 
 use crate::helpers::{
     check_group_admin, check_group_member, extract_device_id, extract_user_id,
-    get_group_dissolved_at, get_group_member_count, verify_admin_proof,
+    get_group_dissolved_at, verify_admin_proof,
 };
 use crate::service::GroupServiceImpl;
 
@@ -180,165 +179,5 @@ pub(crate) async fn archive_topic(
     Ok(Response::new(proto::ArchiveTopicResponse {
         success: true,
         archived_at: archived_at.timestamp(),
-    }))
-}
-
-pub(crate) async fn create_invite_link(
-    svc: &GroupServiceImpl,
-    request: Request<proto::CreateInviteLinkRequest>,
-) -> Result<Response<proto::CreateInviteLinkResponse>, Status> {
-    let meta = request.metadata();
-    let _user_id = extract_user_id(svc, meta)?;
-    let device_id = extract_device_id(svc, meta)?;
-    let req = request.into_inner();
-
-    let group_id = req
-        .group_id
-        .parse::<Uuid>()
-        .map_err(|_| Status::invalid_argument("Invalid group_id"))?;
-
-    if get_group_dissolved_at(&svc.db, group_id).await?.is_some() {
-        return Err(Status::failed_precondition("Group has been dissolved"));
-    }
-
-    let (is_creator, is_admin) = check_group_admin(svc.db.as_ref(), group_id, &device_id).await?;
-    if !is_creator && !is_admin {
-        return Err(Status::permission_denied(
-            "Only group admins can create invite links",
-        ));
-    }
-
-    let message = format!(
-        "CONSTRUCT_CREATE_INVITE_LINK:{}:{}",
-        group_id, req.signature_timestamp
-    );
-    verify_admin_proof(
-        &svc.db,
-        &device_id,
-        "CONSTRUCT_CREATE_INVITE_LINK",
-        &req.admin_proof,
-        req.signature_timestamp,
-        &message,
-    )
-    .await?;
-
-    let max_uses = if req.max_uses == 0 {
-        None
-    } else {
-        Some(req.max_uses as i32)
-    };
-
-    let expires_at = if req.expires_in_seconds == 0 {
-        None
-    } else {
-        Some(chrono::Utc::now() + chrono::Duration::seconds(req.expires_in_seconds as i64))
-    };
-
-    let row = {
-        use rand::RngCore;
-        let mut bytes = [0u8; 16];
-        rand::thread_rng().fill_bytes(&mut bytes);
-        let token = hex::encode(bytes);
-
-        create_invite_link_record(&svc.db, &token, group_id, &device_id, max_uses, expires_at)
-            .await
-            .map_err(|e| Status::internal(format!("Failed to create invite link: {e}")))?
-    };
-
-    Ok(Response::new(proto::CreateInviteLinkResponse {
-        token: row.token,
-        created_at: row.created_at.timestamp(),
-        expires_at: row.expires_at.map(|t| t.timestamp()),
-    }))
-}
-
-pub(crate) async fn revoke_invite_link(
-    svc: &GroupServiceImpl,
-    request: Request<proto::RevokeInviteLinkRequest>,
-) -> Result<Response<proto::RevokeInviteLinkResponse>, Status> {
-    let meta = request.metadata();
-    let _user_id = extract_user_id(svc, meta)?;
-    let device_id = extract_device_id(svc, meta)?;
-    let req = request.into_inner();
-
-    let group_id = req
-        .group_id
-        .parse::<Uuid>()
-        .map_err(|_| Status::invalid_argument("Invalid group_id"))?;
-
-    if req.token.len() != 32 {
-        return Err(Status::invalid_argument("Token must be 32 hex characters"));
-    }
-
-    let (is_creator, is_admin) = check_group_admin(svc.db.as_ref(), group_id, &device_id).await?;
-    if !is_creator && !is_admin {
-        return Err(Status::permission_denied(
-            "Only group admins can revoke invite links",
-        ));
-    }
-
-    let message = format!(
-        "CONSTRUCT_REVOKE_INVITE_LINK:{}:{}:{}",
-        group_id, req.token, req.signature_timestamp
-    );
-    verify_admin_proof(
-        &svc.db,
-        &device_id,
-        "CONSTRUCT_REVOKE_INVITE_LINK",
-        &req.admin_proof,
-        req.signature_timestamp,
-        &message,
-    )
-    .await?;
-
-    let revoked_at = revoke_invite_link_record(&svc.db, group_id, &req.token)
-        .await
-        .map_err(|e| {
-            if e.to_string().contains("not found")
-                || e.to_string().contains("wrong group")
-                || e.to_string().contains("already revoked")
-            {
-                Status::not_found("Invite link not found or already revoked")
-            } else {
-                Status::internal(format!("Failed to revoke invite link: {e}"))
-            }
-        })?;
-
-    Ok(Response::new(proto::RevokeInviteLinkResponse {
-        success: true,
-        revoked_at: revoked_at.timestamp(),
-    }))
-}
-
-pub(crate) async fn resolve_invite_link(
-    svc: &GroupServiceImpl,
-    request: Request<proto::ResolveInviteLinkRequest>,
-) -> Result<Response<proto::ResolveInviteLinkResponse>, Status> {
-    let req = request.into_inner();
-
-    if req.token.len() != 32 {
-        return Err(Status::invalid_argument("Token must be 32 hex characters"));
-    }
-
-    let row = resolve_invite_link_record(&svc.db, &req.token)
-        .await
-        .map_err(|e| Status::internal(format!("Failed to resolve invite link: {e}")))?
-        .ok_or_else(|| Status::not_found("Invite link not found"))?;
-
-    let now = chrono::Utc::now();
-
-    let valid = row.revoked_at.is_none()
-        && row.expires_at.is_none_or(|exp| exp > now)
-        && row.max_uses.is_none_or(|max| row.use_count < max);
-
-    let member_count = get_group_member_count(&svc.db, row.group_id)
-        .await
-        .map_err(|e| Status::internal(format!("Member count lookup failed: {e}")))?;
-
-    Ok(Response::new(proto::ResolveInviteLinkResponse {
-        group_id: row.group_id.to_string(),
-        member_count: member_count as u32,
-        valid,
-        expires_at: row.expires_at.map(|t| t.timestamp()),
     }))
 }
