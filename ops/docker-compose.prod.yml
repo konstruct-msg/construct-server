@@ -338,6 +338,11 @@ services:
       # string, breaking token-encryption seal/open and VOPRF redemption. See identity above.
     volumes:
       - /opt/construct/secrets:/secrets:ro
+    ports:
+      # Loopback of the HOST only, for the operator's tunnel (`ssh -N -L 50053:localhost:50053`):
+      # Sentinel's admin methods are refused at the public edge. Not a new exposure: like
+      # postgres above, the port was already reachable from the host over the docker bridge.
+      - "127.0.0.1:50053:50053"
     networks:
       - internal
 

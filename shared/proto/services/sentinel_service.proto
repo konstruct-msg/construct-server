@@ -49,10 +49,17 @@ service SentinelService {
   rpc CheckSendPermission(CheckSendPermissionRequest) returns (CheckSendPermissionResponse);
 
   // ── Admin endpoints ─────────────────────────────────────────────────────
+  //
+  // For the operator, never for an app: they need `x-admin-token`, and the server refuses a call
+  // that came through its public edge.
 
   // Aggregate protection statistics — admin/internal use only.
   // Returns no individual user data; aggregate counts only.
   rpc GetProtectionStats(GetProtectionStatsRequest) returns (GetProtectionStatsResponse);
+
+  // Devices with reports against them, and every device flagged or banned, newest report first
+  // (admin only). Counts only: the reply never says who reported whom.
+  rpc AdminListReportedDevices(AdminListReportedDevicesRequest) returns (AdminListReportedDevicesResponse);
 
   // Manually ban a device (admin only).
   rpc AdminBanDevice(AdminBanDeviceRequest) returns (AdminBanDeviceResponse);
@@ -178,6 +185,37 @@ message GetProtectionStatsResponse {
   int64 devices_banned_7d = 3;
   int64 rate_limit_violations_24h = 4;
   int64 blocks_created_24h = 5;
+}
+
+message AdminListReportedDevicesRequest {
+  int32 page = 1; // from 0
+  int32 page_size = 2; // 1 to 100
+}
+
+message AdminListReportedDevicesResponse {
+  repeated ReportedDevice devices = 1;
+  bool has_more = 2;
+}
+
+message ReportedDevice {
+  string device_id = 1;
+  // Every stored report. A report on a contact request counts once for each device the reported
+  // account had. The server's own ban and flag thresholds count the last 7 days, and restart when
+  // a ban or a flag is lifted.
+  int64 reports = 2;
+  int64 reporters = 3; // different devices that reported it
+  repeated SpamCategoryCount categories = 4; // most frequent first
+  optional google.protobuf.Timestamp last_reported_at = 5; // absent: banned or flagged, never reported
+  bool is_flagged = 6;
+  bool is_banned = 7;
+  // Set only while the device is banned.
+  optional google.protobuf.Timestamp banned_at = 8;
+  optional string ban_reason = 9;
+}
+
+message SpamCategoryCount {
+  SpamCategory category = 1;
+  int64 count = 2;
 }
 
 message AdminBanDeviceRequest {

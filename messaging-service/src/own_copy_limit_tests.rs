@@ -20,7 +20,7 @@ fn absent(what: &str, error: impl std::fmt::Display) {
     eprintln!("own_copy_limit: {what} unavailable ({error}) — skipping");
 }
 
-async fn sentinel() -> Option<(SentinelCore, redis::aio::ConnectionManager)> {
+pub(crate) async fn sentinel() -> Option<(SentinelCore, redis::aio::ConnectionManager)> {
     let redis_url =
         std::env::var("REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".to_string());
     let database_url = std::env::var("DATABASE_URL").unwrap_or_else(|_| {

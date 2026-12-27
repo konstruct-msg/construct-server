@@ -176,6 +176,14 @@ ams.konstruct.cc {
 	handle /shared.proto.services.v1.ChannelService/* {
 		reverse_proxy h2c://group:50058
 	}
+	# For the operator, from the host only (127.0.0.1:50053 through an SSH tunnel). Messaging
+	# refuses them too when X-Forwarded-For is present.
+	handle /shared.proto.sentinel.v1.SentinelService/Admin* {
+		respond 404
+	}
+	handle /shared.proto.sentinel.v1.SentinelService/GetProtectionStats {
+		respond 404
+	}
 	handle /shared.proto.sentinel.v1.SentinelService/* {
 		reverse_proxy h2c://messaging:50053
 	}
@@ -264,6 +272,14 @@ ams.konstruct.cc {
 	}
 	handle /shared.proto.services.v1.ChannelService/* {
 		reverse_proxy h2c://group:50058
+	}
+	# For the operator, from the host only (127.0.0.1:50053 through an SSH tunnel). Messaging
+	# refuses them too when X-Forwarded-For is present.
+	handle /shared.proto.sentinel.v1.SentinelService/Admin* {
+		respond 404
+	}
+	handle /shared.proto.sentinel.v1.SentinelService/GetProtectionStats {
+		respond 404
 	}
 	handle /shared.proto.sentinel.v1.SentinelService/* {
 		reverse_proxy h2c://messaging:50053

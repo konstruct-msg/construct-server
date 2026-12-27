@@ -7,6 +7,8 @@
 
 pub(crate) mod core;
 mod grpc;
+#[cfg(test)]
+mod moderation_tests;
 
 pub use self::core::{SendPermission, SentinelCore};
 pub use grpc::SentinelGrpcService;

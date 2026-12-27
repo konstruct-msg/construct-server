@@ -2308,6 +2308,7 @@ dependencies = [
  "hex",
  "hkdf 0.13.0",
  "prost",
+ "prost-types",
  "rand 0.10.1",
  "redis",
  "rmp-serde",

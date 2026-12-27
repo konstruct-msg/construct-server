@@ -116,7 +116,7 @@ fi
 echo "[2/5] quote check"
 for k in SERVER_SIGNING_KEY TOKEN_ISSUER_KEY BUNDLE_SIGNING_KEY BUNDLE_SIGNING_PUBLIC_KEY \
          APNS_DEVICE_TOKEN_ENCRYPTION_KEY USERNAME_HMAC_SECRET CONTACT_HMAC_SECRET \
-         MEDIA_HMAC_SECRET LOG_HASH_SALT TURN_SECRET; do
+         MEDIA_HMAC_SECRET LOG_HASH_SALT TURN_SECRET ADMIN_TOKEN; do
   check_no_quotes "$k"
 done
 
@@ -127,11 +127,13 @@ check_base64_len BUNDLE_SIGNING_KEY 32
 check_base64_len BUNDLE_SIGNING_PUBLIC_KEY 32
 check_hex_len    TOKEN_ISSUER_KEY 32
 check_hex_len    APNS_DEVICE_TOKEN_ENCRYPTION_KEY 32
+check_hex_len    ADMIN_TOKEN 32
 
 # --- 4. presence + known-bad values -----------------------------------------
 echo "[4/5] presence + known-insecure checks"
 present SERVER_SIGNING_KEY || warn "SERVER_SIGNING_KEY absent — federation + token-encryption (sealed sender) disabled."
 present TOKEN_ISSUER_KEY   || warn "TOKEN_ISSUER_KEY absent — Privacy Pass issuance + redemption disabled."
+present ADMIN_TOKEN        || warn "ADMIN_TOKEN absent — reports can be neither listed nor answered by hand (ban, unban, clear a flag)."
 present BUNDLE_SIGNING_KEY || warn "BUNDLE_SIGNING_KEY absent — sender certs fall back to the federation signer."
 
 # Privacy HMAC/envelope secrets: required for production boots (runtime fails without
