@@ -789,6 +789,46 @@ pub fn record_abuse_fail_open(control: &'static str) {
         .inc();
 }
 
+/// Reports one person made about another. The operator has to act on them in time, so each
+/// one raises an alert (`UserReported`). `source` is where the report was made, never who.
+pub static USER_REPORTS_TOTAL: Lazy<IntCounterVec> = Lazy::new(|| {
+    register_int_counter_vec!(
+        opts!(
+            "construct_user_reports_total",
+            "Accepted reports about a user, by the place the report was made"
+        ),
+        &["source"]
+    )
+    .expect("Failed to register USER_REPORTS_TOTAL metric")
+});
+
+/// Where a report was made. Closed set: `init_registry` creates every child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ReportSource {
+    /// A contact's profile (`SentinelService.ReportSpam`); leaves a row in `spam_reports`.
+    Profile,
+    /// "Report spam" on a contact request (`SPAM_BLOCK`); leaves only the block.
+    ContactRequest,
+}
+
+impl ReportSource {
+    pub const ALL: [Self; 2] = [Self::Profile, Self::ContactRequest];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Profile => "profile",
+            Self::ContactRequest => "contact_request",
+        }
+    }
+}
+
+/// Count a report the server accepted. Call it once the report has taken effect.
+pub fn record_user_report(source: ReportSource) {
+    USER_REPORTS_TOTAL
+        .with_label_values(&[source.label()])
+        .inc();
+}
+
 // ============================================================================
 // VEIL bootstrap vouchers (veil-service only)
 // ============================================================================
@@ -981,6 +1021,11 @@ pub fn init_registry() {
     Lazy::force(&STEALTH_TOKEN_CHECK_TOTAL);
     Lazy::force(&GRPC_STREAMS_CLOSED_TOTAL);
     Lazy::force(&MSG_ABUSE_FAIL_OPEN_TOTAL);
+    // `increase()` does not see a series that is born at 1, so without the zero the first
+    // report after every restart would raise no alert.
+    for source in ReportSource::ALL {
+        USER_REPORTS_TOTAL.with_label_values(&[source.label()]);
+    }
     Lazy::force(&MSG_SEALED_DELIVERY_TAG_MISSING_TOTAL);
 }
 
@@ -1126,6 +1171,20 @@ mod tests {
                     .filter(|l| l.contains("sealed_ingress"))
                     .collect::<Vec<_>>()
                     .join("\n")
+            );
+        }
+    }
+
+    /// `UserReported` is `increase() > 0`: the first report counts only from an exported zero.
+    #[test]
+    fn test_user_reports_are_exported_before_the_first_report() {
+        init_registry();
+        let text = gather_metrics().unwrap();
+        for source in ["profile", "contact_request"] {
+            let series = format!("construct_user_reports_total{{source=\"{source}\"}} 0");
+            assert!(
+                text.lines().any(|line| line == series),
+                "missing `{series}`"
             );
         }
     }
