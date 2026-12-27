@@ -1,0 +1,69 @@
+# =============================================================================
+# Monitor host — tells the operator, and notices when the main server cannot
+# =============================================================================
+# Runs on a machine of its own, never beside the server it watches: until 2026-12-27 the
+# alerts were sent by the server they are about, so its death was the one event nobody heard of.
+#
+#   ntfy   delivers to the operator's phone
+#   gatus  asks the main server from outside, and raises an alert when its heartbeat stops
+#   caddy  TLS; the only thing with a public port
+#
+# Setup and what each party can see: ops/monitor/README.md. Nothing here names a host: this
+# repository is public, the addresses live in ops/monitor/.env.
+# =============================================================================
+
+x-logging: &logging
+  driver: json-file
+  options:
+    max-size: "10m"
+    max-file: "3"
+
+name: construct-monitor
+
+services:
+  caddy:
+    logging: *logging
+    image: caddy:2.11.9-alpine
+    restart: unless-stopped
+    environment:
+      MONITOR_HOST: ${MONITOR_HOST:?set MONITOR_HOST in ops/monitor/.env}
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./monitor/caddy:/etc/caddy:ro
+      - caddy-data:/data
+
+  ntfy:
+    logging: *logging
+    image: binwiederhier/ntfy:v2.39.0
+    restart: unless-stopped
+    command: serve
+    environment:
+      NTFY_BASE_URL: https://${MONITOR_HOST:?set MONITOR_HOST in ops/monitor/.env}
+    volumes:
+      - ./monitor/ntfy:/etc/ntfy:ro
+      - ntfy-data:/var/lib/ntfy
+
+  gatus:
+    logging: *logging
+    image: twinproduction/gatus:v5.38.0
+    restart: unless-stopped
+    environment:
+      GATUS_CONFIG_PATH: /config/config.yaml
+      MAIN_HOST: ${MAIN_HOST:?set MAIN_HOST in ops/monitor/.env}
+      SITE_HOST: ${SITE_HOST:?set SITE_HOST in ops/monitor/.env}
+      NTFY_TOPIC: ${NTFY_TOPIC:?run scripts/monitor-setup.sh}
+      NTFY_GATUS_TOKEN: ${NTFY_GATUS_TOKEN:?run scripts/monitor-setup.sh}
+      HEARTBEAT_TOKEN: ${HEARTBEAT_TOKEN:?run scripts/monitor-setup.sh}
+    ports:
+      # The status page, over an SSH tunnel.
+      - "127.0.0.1:8081:8080"
+    volumes:
+      - ./monitor/gatus:/config:ro
+      - gatus-data:/data
+
+volumes:
+  caddy-data:
+  ntfy-data:
+  gatus-data:

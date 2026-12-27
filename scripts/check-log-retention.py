@@ -29,6 +29,7 @@ DEPLOYED = [
     "ops/docker-compose.relay.yml",
     "ops/docker-compose.data.yml",
     "ops/docker-compose.observability.yml",
+    "ops/docker-compose.monitor.yml",
 ]
 LOCAL_ONLY = {"ops/docker-compose.dev.yml", "ops/docker-compose.smoke.yml", "ops/docker-compose.quicprobe.yml"}
 
