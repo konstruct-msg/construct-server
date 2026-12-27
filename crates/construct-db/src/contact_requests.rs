@@ -346,7 +346,7 @@ pub async fn accept_contact_request(
 ///
 /// `actor_user_id` must be the recipient (to_hmac must match) — enforced DB-side.
 pub async fn decline_contact_request(
-    pool: &DbPool,
+    executor: impl sqlx::PgExecutor<'_>,
     request_id: Uuid,
     actor_user_id: Uuid,
     hmac_secret: &[u8],
@@ -363,7 +363,7 @@ pub async fn decline_contact_request(
     )
     .bind(request_id)
     .bind(&actor_to_hmac[..])
-    .execute(pool)
+    .execute(executor)
     .await
     .context("Failed to delete contact request")?
     .rows_affected();
@@ -375,6 +375,36 @@ pub async fn decline_contact_request(
         );
     }
     Ok(())
+}
+
+/// Store "report spam" on a contact request in `spam_reports`, beside the reports made from a
+/// profile. Run it in the transaction that deletes the request: if it fails, the request stays
+/// and the person can report again.
+///
+/// A request names the sender's account and not the device it came from, so every active device
+/// of the account gets a row; one report is the rows with one `created_at`. Returns their number:
+/// 0 when the reporter's device or every device of the reported account is gone.
+pub async fn report_contact_request_sender(
+    executor: impl sqlx::PgExecutor<'_>,
+    reporter_device_id: Option<&str>,
+    reported_user_id: Uuid,
+) -> Result<u64> {
+    // "unwanted" is `SPAM_CATEGORY_UNWANTED`; the request screen offers no other reason.
+    let result = sqlx::query(
+        r#"
+        INSERT INTO spam_reports (reporter_device_id, reported_device_id, category)
+        SELECT reporter.device_id, reported.device_id, 'unwanted'
+        FROM devices reporter, devices reported
+        WHERE reporter.device_id = $1
+          AND reported.user_id = $2 AND reported.is_active = TRUE
+        "#,
+    )
+    .bind(reporter_device_id)
+    .bind(reported_user_id)
+    .execute(executor)
+    .await
+    .context("Failed to store the report on a contact request")?;
+    Ok(result.rows_affected())
 }
 
 /// The sender has seen these requests ACCEPTED and made its contacts from them, so their rows

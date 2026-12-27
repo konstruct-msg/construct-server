@@ -817,8 +817,11 @@ impl UserService for IdentityGrpcService {
         &self,
         request: Request<proto::RespondToContactRequestRequest>,
     ) -> Result<Response<proto::RespondToContactRequestResponse>, Status> {
-        let caller_id =
-            extract_user_id_from_metadata(&self.context.auth_manager, request.metadata())?;
+        let caller = construct_server_shared::auth_utils::extract_authed_caller(
+            &self.context.auth_manager,
+            request.metadata(),
+        )?;
+        let caller_id = caller.user_id;
         let req = request.into_inner();
         let request_id = uuid::Uuid::parse_str(&req.request_id)
             .map_err(|_| Status::invalid_argument("Invalid request_id"))?;
@@ -908,16 +911,38 @@ impl UserService for IdentityGrpcService {
             .await
             .map_err(|e| Status::internal(e.to_string()))?;
 
+            let mut tx = self
+                .context
+                .db_pool
+                .begin()
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
             construct_db::decline_contact_request(
-                &self.context.db_pool,
+                &mut *tx,
                 request_id,
                 caller_id,
                 &sec.contact_hmac_secret,
             )
             .await
             .map_err(|e| Status::not_found(e.to_string()))?;
+            let report = action == proto::ContactRequestAction::SpamBlock;
+            if report {
+                let rows = construct_db::report_contact_request_sender(
+                    &mut *tx,
+                    caller.device_id.as_deref(),
+                    sender_id,
+                )
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
+                if rows == 0 {
+                    tracing::warn!("A report on a contact request left no row: a device is gone");
+                }
+            }
+            tx.commit()
+                .await
+                .map_err(|e| Status::internal(e.to_string()))?;
 
-            if action == proto::ContactRequestAction::SpamBlock {
+            if report {
                 construct_server_shared::metrics::record_user_report(
                     construct_server_shared::metrics::ReportSource::ContactRequest,
                 );
