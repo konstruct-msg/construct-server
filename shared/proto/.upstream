@@ -4,4 +4,4 @@
 # truth. Editing one here is the drift this file exists to make visible: CI re-vendors this commit
 # and fails on any difference.
 repo=https://github.com/konstruct-msg/construct-protos.git
-commit=31cadc901d5ca5d86f8107fd9e7d8228e52988d8
+commit=79eedbd649d5acba98a542b2afcdec32cc20a086

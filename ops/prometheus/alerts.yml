@@ -15,7 +15,7 @@
 # =============================================================================
 
 groups:
-  # Fires always. Alertmanager posts it to the monitor host every minute, and the monitor raises
+  # Fires always. Alertmanager posts it to the monitor host every two minutes, and the monitor raises
   # an alert when the posts stop: that Prometheus evaluates, that Alertmanager sends and that this
   # server is up is proved by the one alert that never goes out.
   - name: heartbeat

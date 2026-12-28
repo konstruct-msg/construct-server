@@ -34,7 +34,8 @@ CASES = {
                         Messaging/RemoveReaction User/UpdateProfilePicture""",
     "NOT_FOUND": "Channel/ResolveInviteLink",
     "PERMISSION_DENIED": """Sentinel/GetProtectionStats Sentinel/AdminBanDevice
-                            Sentinel/AdminUnbanDevice Sentinel/AdminClearFlag""",
+                            Sentinel/AdminUnbanDevice Sentinel/AdminClearFlag
+                            Sentinel/AdminListReportedDevices""",
 }
 STATUS = {name: code for code, names in CASES.items() for name in names.split()}
 
