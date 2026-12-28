@@ -234,18 +234,19 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             return Err(Status::invalid_argument("pending_device_id is required"));
         }
 
-        let approved = {
+        let approval = {
             let mut queue = self.context.queue.lock().await;
             queue
-                .is_join_approved(&req.pending_device_id)
+                .join_approval(&req.pending_device_id)
                 .await
                 .map_err(|e| Status::internal(format!("Redis error: {e}")))?
         };
         // No tokens: the joined device signs in with its own key.
-        if approved {
+        if let Some(approver_proof) = approval {
             return Ok(Response::new(proto::CheckJoinRequestStatusResponse {
                 status: proto::check_join_request_status_response::Status::Approved as i32,
                 tokens: None,
+                approver_proof,
             }));
         }
 
@@ -267,6 +268,7 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
         Ok(Response::new(proto::CheckJoinRequestStatusResponse {
             status: status as i32,
             tokens: None,
+            approver_proof: Vec::new(),
         }))
     }
 }

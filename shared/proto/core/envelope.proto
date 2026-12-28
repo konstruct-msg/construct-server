@@ -291,6 +291,20 @@ enum ContentType {
   // decisions/read-state-syncs-between-own-devices.md
   CONTENT_TYPE_READ_SYNC = 30;
 
+  // ACCOUNT_KEY — the account's key, from one of its devices to another that asked for it. The
+  // first types of the silent range: an app that does not know them drops them.
+  //
+  // Framed side channel inside the ciphertext: knst_byte5 = true. OUTSIDE it is SENDER_SYNC (23),
+  // like every copy to an own device: the relay cannot tell that a key passed. The body is made and
+  // read by construct-core alone (CFE 0x06). Never sent unasked, and refused from a device the
+  // receiver does not believe.
+  // decisions/the-account-key-is-made-passed-and-replaced.md
+  CONTENT_TYPE_ACCOUNT_KEY = 128;
+
+  // ACCOUNT_KEY_REQUEST — a device of the account asks another for the key. The body is the
+  // fingerprint (32) of the key it means: the one the server lists. Otherwise as ACCOUNT_KEY.
+  CONTENT_TYPE_ACCOUNT_KEY_REQUEST = 129;
+
   reserved "CONTENT_TYPE_INTAKE_KEY";
 
   // Reserved for future types

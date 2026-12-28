@@ -253,15 +253,19 @@ impl MessageQueue {
             .await
     }
 
-    pub async fn store_join_approved(&mut self, pending_device_id: &str) -> Result<()> {
+    pub async fn store_join_approved(
+        &mut self,
+        pending_device_id: &str,
+        approver_proof: &[u8],
+    ) -> Result<()> {
         tokens::TokenManager::new(&mut self.client)
-            .store_join_approved(pending_device_id)
+            .store_join_approved(pending_device_id, approver_proof)
             .await
     }
 
-    pub async fn is_join_approved(&mut self, pending_device_id: &str) -> Result<bool> {
+    pub async fn join_approval(&mut self, pending_device_id: &str) -> Result<Option<Vec<u8>>> {
         tokens::TokenManager::new(&mut self.client)
-            .is_join_approved(pending_device_id)
+            .join_approval(pending_device_id)
             .await
     }
 

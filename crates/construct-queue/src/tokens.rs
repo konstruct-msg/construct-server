@@ -295,18 +295,26 @@ impl<'a> TokenManager<'a> {
             .await?)
     }
 
-    /// Marks a join request approved for 2 minutes. Only the mark: the joined device signs in
-    /// with its own key, so nothing here may be collected by whoever knows the id.
-    pub(crate) async fn store_join_approved(&mut self, pending_device_id: &str) -> Result<()> {
+    /// Marks a join request approved for 2 minutes, with what the approver answered to the secret in
+    /// the new device's code; empty when it answered nothing. No more than that: the joined device
+    /// signs in with its own key, so nothing here may be collected by whoever knows the id.
+    pub(crate) async fn store_join_approved(
+        &mut self,
+        pending_device_id: &str,
+        approver_proof: &[u8],
+    ) -> Result<()> {
         let key = format!("join_approved:{}", pending_device_id);
-        let _: () = self.client.set_ex(&key, 1, 2 * 60).await?;
+        let _: () = self.client.set_ex(&key, approver_proof, 2 * 60).await?;
         Ok(())
     }
 
-    /// Whether a join request was approved in the last 2 minutes.
-    pub(crate) async fn is_join_approved(&mut self, pending_device_id: &str) -> Result<bool> {
+    /// The approver's proof, if the join request was approved in the last 2 minutes.
+    pub(crate) async fn join_approval(
+        &mut self,
+        pending_device_id: &str,
+    ) -> Result<Option<Vec<u8>>> {
         let key = format!("join_approved:{}", pending_device_id);
-        Ok(self.client.exists(&key).await?)
+        Ok(self.client.get(&key).await?)
     }
 }
 

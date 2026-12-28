@@ -1055,3 +1055,53 @@ async fn every_change_of_a_delivery_route_is_announced_and_nothing_else() {
     drop(heard);
     db.cleanup().await;
 }
+
+/// The account goes, and its key with it. A device in the key transparency log keeps its row, not
+/// what the account's key said about it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_deleted_account_leaves_no_key_and_no_signatures() {
+    let db = Database::new(&MIGRATIONS).await;
+    let u = user(&db.pool).await;
+    let d = device(&db.pool, u).await;
+    sqlx::query("INSERT INTO kt_leaves (device_id, leaf_hash, tree_index) VALUES ($1, $2, 0)")
+        .bind(&d)
+        .bind(vec![0u8; 32])
+        .execute(&db.pool)
+        .await
+        .unwrap();
+    let mut tx = db.pool.begin().await.unwrap();
+    let key = construct_db::AccountKey {
+        generation: 1,
+        public_key: vec![1; 1984],
+        root_signature: None,
+    };
+    construct_db::put_account_key(&mut tx, &u, &key)
+        .await
+        .unwrap();
+    construct_db::set_signed_by_account(&mut tx, &d, &[2; 3373])
+        .await
+        .unwrap();
+    construct_db::set_signs_account(&mut tx, &d, &[3; 3373])
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let left = || async {
+        sqlx::query_as::<_, (i64, i64, i64)>(
+            "SELECT (SELECT count(*) FROM account_keys), \
+                    (SELECT count(*) FROM devices), \
+                    (SELECT count(*) FROM devices \
+                     WHERE signed_by_account IS NOT NULL OR signs_account IS NOT NULL)",
+        )
+        .fetch_one(&db.pool)
+        .await
+        .unwrap()
+    };
+    let before = left().await;
+    construct_db::delete_user_account(&db.pool, &u, b"secret")
+        .await
+        .unwrap();
+    let after = left().await;
+    db.cleanup().await;
+    assert_eq!((before, after), ((1, 1, 1), (0, 1, 0)));
+}

@@ -2,6 +2,7 @@ use sqlx::{Pool, Postgres};
 
 pub type DbPool = Pool<Postgres>;
 
+mod account_keys;
 mod blocks;
 mod capabilities;
 pub mod channel;
@@ -14,6 +15,7 @@ pub mod mls;
 mod test_db;
 mod users;
 
+pub use account_keys::*;
 pub use blocks::*;
 pub use capabilities::*;
 pub use contact_links::*;

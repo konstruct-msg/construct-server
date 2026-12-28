@@ -4,6 +4,7 @@ use super::*;
 use crate::auth_rpc::{build_sender_cert_sign_payload, effective_issuance_cap};
 use crate::join_request::JoinRequestData;
 use axum::{extract::State, http::StatusCode, response::IntoResponse};
+use construct_server_shared::auth_service::core as auth_core;
 use construct_server_shared::revocation::{RevocationCheck, RevocationLayer};
 use construct_server_shared::shared::proto::services::v1::{
     self as proto, auth_service_server::AuthService, device_link_service_server::DeviceLinkService,
@@ -19,6 +20,7 @@ use tonic::{Request, Response, Status};
 use tower::Layer;
 use uuid::Uuid;
 
+mod account_key_contracts;
 mod device_auth;
 mod device_keys_contracts;
 #[path = "../../shared/test_support/faulty_redis.rs"]
@@ -187,6 +189,17 @@ impl Fixture {
         self.keys
             .extend([format!("join_req:{id}"), format!("join_approved:{id}")]);
         id
+    }
+
+    /// Take a device out of service as `RevokeDevice` and `logout` do.
+    async fn take_off(&mut self, user: Uuid, device: &str) {
+        self.keys.push(format!("revoked_device:{device}"));
+        let context = Arc::new(self.service.context.to_app_context());
+        let outcome =
+            auth_core::deactivate_device_unless_primary(&context, &user, device, "contract test")
+                .await
+                .unwrap();
+        assert_eq!(outcome, auth_core::DeviceDeactivation::Deactivated);
     }
 
     async fn cleanup(mut self) {
@@ -774,6 +787,7 @@ async fn approval_refuses_header_spoof_without_consuming_join_and_accepts_once()
     let body = proto::ApproveJoinRequestRequest {
         pending_device_id: pending.clone(),
         crypto_suite: String::new(),
+        approver_proof: Vec::new(),
     };
     let mut spoof = f.request(user, Some(&device), body.clone());
     spoof
@@ -1288,12 +1302,19 @@ struct Phrase {
 }
 
 impl Phrase {
-    /// A phrase whose key is the account's.
-    async fn of(f: &Fixture, user: Uuid) -> Self {
-        use construct_crypto::pqc::hybrid::{hybrid_sign, hybrid_signature_keypair_from_seeds};
-        use construct_crypto::server_trust::recovery as claim_bytes;
+    /// A phrase of no account.
+    fn unset() -> Self {
+        use construct_crypto::pqc::hybrid::hybrid_signature_keypair_from_seeds;
         let (private, public) =
             hybrid_signature_keypair_from_seeds(&rand::random(), &rand::random());
+        Self { private, public }
+    }
+
+    /// A phrase whose key is the account's.
+    async fn of(f: &Fixture, user: Uuid) -> Self {
+        use construct_crypto::pqc::hybrid::hybrid_sign;
+        use construct_crypto::server_trust::recovery as claim_bytes;
+        let Self { private, public } = Self::unset();
         let now = chrono::Utc::now().timestamp();
         let setup = claim_bytes::setup_signable(&user.to_string(), now, &public).unwrap();
         recovery::set_recovery_key(

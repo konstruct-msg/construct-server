@@ -33,6 +33,18 @@ impl Fixture {
         device: &str,
         pending: &str,
     ) -> proto::ApproveJoinRequestResponse {
+        self.approve_with(user, device, pending, Vec::new())
+            .await
+            .unwrap()
+    }
+
+    async fn approve_with(
+        &self,
+        user: Uuid,
+        device: &str,
+        pending: &str,
+        approver_proof: Vec<u8>,
+    ) -> Result<proto::ApproveJoinRequestResponse, Status> {
         self.service
             .approve_join_request(self.request(
                 user,
@@ -40,11 +52,11 @@ impl Fixture {
                 proto::ApproveJoinRequestRequest {
                     pending_device_id: pending.to_string(),
                     crypto_suite: String::new(),
+                    approver_proof,
                 },
             ))
             .await
-            .unwrap()
-            .into_inner()
+            .map(Response::into_inner)
     }
 }
 
@@ -177,4 +189,27 @@ async fn the_join_status_says_approved_and_hands_out_no_tokens() {
         before, after,
         "the approval minted a refresh token nobody may collect"
     );
+}
+
+/// The secret is between the two devices: the server hands the answer on and nobody waits for one
+/// that was not given.
+#[tokio::test]
+#[ignore = "requires Redis and migrated PostgreSQL"]
+async fn the_joined_device_gets_what_the_approver_answered_to_its_code() {
+    let mut f = Fixture::new().await;
+    let user = f.user().await;
+    let (device, _, _) = f.device(user).await;
+    let mut seen = Vec::new();
+    for proof in [vec![53; 32], Vec::new()] {
+        let (pending, _, _) = f.offered().await;
+        seen.push(join_status(&f, &pending).await.approver_proof);
+        let short = f.approve_with(user, &device, &pending, vec![53; 31]).await;
+        assert_eq!(short.unwrap_err().code(), Code::InvalidArgument);
+        f.approve_with(user, &device, &pending, proof)
+            .await
+            .expect("a refused proof does not use the request up");
+        seen.push(join_status(&f, &pending).await.approver_proof);
+    }
+    f.cleanup().await;
+    assert_eq!(seen, [vec![], vec![53; 32], vec![], vec![]]);
 }

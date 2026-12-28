@@ -211,7 +211,7 @@ pub async fn delete_user_account(
 
         sqlx::query(
             r#"
-            UPDATE devices SET is_active = false
+            UPDATE devices SET is_active = false, signed_by_account = NULL, signs_account = NULL
             WHERE device_id = ANY($1)
               AND EXISTS (SELECT 1 FROM kt_leaves k WHERE k.device_id = devices.device_id)
             "#,
