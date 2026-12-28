@@ -1582,6 +1582,88 @@ async fn a_revoked_devices_token_can_no_longer_act_on_the_account() {
     f.cleanup().await;
 }
 
+/// Banned through one device, the account's other one gets nothing a stranger can be written to
+/// with, keeps its session, and can still delete everything. Mutations: open
+/// `GetSenderCertificate`; answer `VerifyToken` with the refusal.
+#[tokio::test]
+#[ignore = "requires Redis and migrated PostgreSQL"]
+async fn a_banned_account_reaches_nobody_new_and_can_still_leave() {
+    let mut f = Fixture::new().await;
+    let user = f.user().await;
+    let (banned, _, _) = f.device(user).await;
+    let (sibling, _, _) = f.device(user).await;
+    let token = f
+        .service
+        .context
+        .auth_manager
+        .create_token_for_device(&user, Some(&sibling))
+        .unwrap()
+        .0;
+    sqlx::query("INSERT INTO device_flags (device_id, is_banned) VALUES ($1, TRUE)")
+        .bind(&banned)
+        .execute(f.service.context.db_pool.as_ref())
+        .await
+        .unwrap();
+    let guard = guard(&f);
+    let auth = guard.layer(proto::auth_service_server::AuthServiceServer::new(
+        f.service.clone(),
+    ));
+    let users = guard.layer(UserServiceServer::new(f.service.clone()));
+
+    let certificate = grpc_support::call(
+        auth.clone(),
+        &format!("{AUTH}/GetSenderCertificate"),
+        Some(&token),
+        &proto::GetSenderCertificateRequest::default(),
+    )
+    .await;
+    let request = grpc_support::call(
+        users.clone(),
+        &format!("{USER}/SendContactRequest"),
+        Some(&token),
+        &proto::SendContactRequestRequest::default(),
+    )
+    .await;
+    let verified = f
+        .service
+        .verify_token(Request::new(proto::VerifyTokenRequest {
+            access_token: token.clone(),
+        }))
+        .await
+        .map(|answer| answer.into_inner().valid);
+    let export = grpc_support::call(
+        users.clone(),
+        &format!("{USER}/GetBlockedUsers"),
+        Some(&token),
+        &proto::GetBlockedUsersRequest::default(),
+    )
+    .await;
+    let delete = grpc_support::call(
+        users,
+        &format!("{USER}/DeleteAccount"),
+        Some(&token),
+        &proto::DeleteAccountRequest {
+            confirmation: "DELETE".into(),
+            reason: None,
+        },
+    )
+    .await;
+    f.cleanup().await;
+
+    for (code, headers) in [certificate, request] {
+        assert_eq!(code, Code::FailedPrecondition);
+        assert_eq!(
+            headers
+                .get("construct-account-refusal")
+                .and_then(|v| v.to_str().ok()),
+            Some("1")
+        );
+    }
+    assert!(verified.unwrap(), "nothing is wrong with its token");
+    assert_eq!(export.0, Code::Ok);
+    assert_eq!(delete.0, Code::Ok);
+}
+
 /// The sign-out-wipes-the-device signal: a dead token must still reach the handler that gives it.
 #[tokio::test]
 #[ignore = "requires Redis and migrated PostgreSQL"]

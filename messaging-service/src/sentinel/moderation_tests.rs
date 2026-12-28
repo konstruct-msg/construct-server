@@ -47,8 +47,26 @@ async fn level(s: &SentinelCore, device: &str) -> TrustLevel {
     s.trust_level(device).await.unwrap()
 }
 
-/// What was counted before the operator's decision does not help a report made after it. One
-/// person reports as often as they like: alone they reach neither threshold.
+/// However many report a device, it is flagged and not banned: only the operator bans.
+/// Mutation: ban on a count of reports again.
+#[tokio::test]
+#[serial]
+async fn no_number_of_reports_bans() {
+    let Some((s, _)) = sentinel().await else {
+        return;
+    };
+    let people = People::new(&s, 5).await;
+    let device = &people.devices[0];
+    for _ in 0..3 {
+        report(&s, &people.devices[2..], device, "scam").await;
+    }
+    let after = level(&s, device).await;
+    people.forget(&s).await;
+    assert_eq!(after, TrustLevel::Flagged);
+}
+
+/// What was counted before the flag was lifted does not help a report made after it. One person
+/// reports as often as they like: alone they do not reach the threshold.
 /// Mutation: keep `sentinel:reporters` — one person does it alone, counted with everyone who
 /// reported before.
 #[tokio::test]
@@ -57,56 +75,90 @@ async fn one_person_does_not_bring_back_what_was_lifted() {
     let Some((s, _)) = sentinel().await else {
         return;
     };
-    let people = People::new(&s, 4).await;
-    let (banned, flagged) = (&people.devices[0], &people.devices[1]);
+    let people = People::new(&s, 3).await;
+    let device = &people.devices[0];
     let reporters = &people.devices[2..];
 
-    report(&s, &reporters[..5], banned, "scam").await;
-    let before = level(&s, banned).await;
-    s.clear_ban(banned).await.unwrap();
+    report(&s, &reporters[..3], device, "scam").await;
+    let before = level(&s, device).await;
+    s.clear_flag(device).await.unwrap();
     for _ in 0..5 {
-        report(&s, &reporters[..1], banned, "scam").await;
+        report(&s, &reporters[1..2], device, "scam").await;
     }
-    let after = level(&s, banned).await;
-
-    report(&s, &reporters[..3], flagged, "scam").await;
-    let flag_before = level(&s, flagged).await;
-    s.clear_flag(flagged).await.unwrap();
-    for _ in 0..5 {
-        report(&s, &reporters[1..2], flagged, "scam").await;
-    }
-    let flag_after = level(&s, flagged).await;
+    let after = level(&s, device).await;
 
     people.forget(&s).await;
-    // The flag of the third report is its own verdict, lifted by its own action.
-    assert_eq!((before, after), (TrustLevel::Banned, TrustLevel::Flagged));
-    assert_eq!(
-        (flag_before, flag_after),
-        (TrustLevel::Flagged, TrustLevel::New)
-    );
+    assert_eq!((before, after), (TrustLevel::Flagged, TrustLevel::New));
 }
 
-/// The threshold starts over and is not switched off: four reports are not enough, the fifth is.
-/// Mutation: keep `sentinel:reports` — three people are enough, one report each.
+/// The threshold starts over and is not switched off: two reports are not enough, the third is.
+/// Mutation: keep `sentinel:reports` — two people are enough, one report each.
 #[tokio::test]
 #[serial]
-async fn a_lifted_ban_can_be_earned_again() {
+async fn a_lifted_flag_can_be_earned_again() {
+    let Some((s, _)) = sentinel().await else {
+        return;
+    };
+    let people = People::new(&s, 3).await;
+    let device = &people.devices[0];
+    let reporters = &people.devices[2..5];
+
+    report(&s, reporters, device, "scam").await;
+    s.clear_flag(device).await.unwrap();
+    report(&s, &reporters[..2], device, "scam").await;
+    let two = level(&s, device).await;
+    report(&s, &reporters[2..], device, "scam").await;
+    let three = level(&s, device).await;
+
+    people.forget(&s).await;
+    assert_eq!((two, three), (TrustLevel::New, TrustLevel::Flagged));
+}
+
+/// The ban names one device, and the account's other one is as banned, also where it was already
+/// remembered as flagged. So is a device linked after the ban, which no cache has heard of. Lifting
+/// it through any of them frees all. Mutations: write the cache for the named device only; ask the
+/// cache only; lift the named device's row only; clear its cache only.
+#[tokio::test]
+#[serial]
+async fn a_ban_and_its_lifting_cover_the_account() {
     let Some((s, _)) = sentinel().await else {
         return;
     };
     let people = People::new(&s, 4).await;
-    let device = &people.devices[0];
-    let reporters = &people.devices[2..7];
+    let (named, sibling, linked) = (&people.devices[0], &people.devices[1], &people.devices[6]);
 
-    report(&s, reporters, device, "scam").await;
-    s.clear_ban(device).await.unwrap();
-    report(&s, &reporters[..4], device, "scam").await;
-    let four = level(&s, device).await;
-    report(&s, &reporters[4..], device, "scam").await;
-    let five = level(&s, device).await;
+    report(&s, &people.devices[2..5], sibling, "scam").await;
+    let flagged = level(&s, sibling).await;
+    s.set_banned(named, "threats").await.unwrap();
+    let banned = (level(&s, named).await, level(&s, sibling).await);
+    let row = listed(&s, sibling).await;
+    sqlx::query("UPDATE devices SET user_id = $1 WHERE device_id = $2")
+        .bind(people.accounts[0])
+        .bind(linked)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let linked_later = level(&s, linked).await;
+
+    s.clear_ban(sibling).await.unwrap();
+    let lifted = (level(&s, named).await, level(&s, sibling).await);
+    let linked_after = level(&s, linked).await;
+    let named_after = listed(&s, named).await;
 
     people.forget(&s).await;
-    assert_eq!((four, five), (TrustLevel::Flagged, TrustLevel::Banned));
+    assert_eq!(flagged, TrustLevel::Flagged);
+    assert_eq!(banned, (TrustLevel::Banned, TrustLevel::Banned));
+    assert_eq!(linked_later, TrustLevel::Banned);
+    assert_eq!(linked_after, TrustLevel::New);
+    let row = row.expect("the sibling has reports of its own");
+    assert!(row.is_banned && row.banned_at.is_some());
+    assert_eq!(row.ban_reason.as_deref(), Some("threats"));
+    assert_eq!(
+        lifted,
+        (TrustLevel::New, TrustLevel::Flagged),
+        "the flag is a verdict of its own"
+    );
+    assert!(named_after.is_none(), "no ban left to lift");
 }
 
 /// Mutation: write the cache before Postgres — the ban of a device that does not exist is refused
@@ -144,10 +196,10 @@ async fn the_list_says_what_was_reported_and_what_was_done() {
     let Some((s, _)) = sentinel().await else {
         return;
     };
-    let people = People::new(&s, 3).await;
-    let [reported, by_hand, expired, quiet, a, b] = &people.devices[..] else {
-        unreachable!()
-    };
+    // Each on an account of its own: a ban covers the account.
+    let people = People::new(&s, 6).await;
+    let [reported, by_hand, expired, quiet, a, b] =
+        std::array::from_fn(|account| &people.devices[2 * account]);
     let (a, b) = (std::slice::from_ref(a), std::slice::from_ref(b));
 
     report(&s, a, reported, "harassment").await;

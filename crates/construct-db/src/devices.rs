@@ -459,6 +459,55 @@ pub async fn device_is_active(pool: &DbPool, device_id: &str) -> Result<Option<b
         .context("Failed to read device state")
 }
 
+/// What the server thinks of a device: its own row, and the operator's verdicts.
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct DeviceStanding {
+    pub is_active: bool,
+    pub is_flagged: bool,
+    /// A ban names one device and covers its account: every device the account has, links or
+    /// recovers with. A device taken out of service still carries its ban.
+    pub is_banned: bool,
+    /// When the ban ends by itself; `None` for one that does not, or for no ban.
+    pub ban_expires_at: Option<DateTime<Utc>>,
+}
+
+/// `None` = no such device.
+pub async fn device_standing(pool: &DbPool, device_id: &str) -> Result<Option<DeviceStanding>> {
+    sqlx::query_as(
+        "SELECT d.is_active,
+                COALESCE((SELECT is_flagged FROM device_flags WHERE device_id = d.device_id), FALSE)
+                    AS is_flagged,
+                ban.device_id IS NOT NULL AS is_banned,
+                ban.ban_expires_at
+         FROM devices d
+         LEFT JOIN LATERAL (
+             SELECT f.device_id, f.ban_expires_at
+             FROM devices s JOIN device_flags f ON f.device_id = s.device_id
+             WHERE s.user_id = d.user_id
+               AND f.is_banned AND (f.ban_expires_at IS NULL OR f.ban_expires_at > NOW())
+             ORDER BY f.ban_expires_at DESC NULLS FIRST
+             LIMIT 1
+         ) ban ON TRUE
+         WHERE d.device_id = $1",
+    )
+    .bind(device_id)
+    .fetch_optional(pool)
+    .await
+    .context("Failed to read device standing")
+}
+
+/// Every device of the account this device belongs to, itself included, active or not.
+pub async fn device_ids_of_same_account(pool: &DbPool, device_id: &str) -> Result<Vec<String>> {
+    sqlx::query_scalar(
+        "SELECT s.device_id FROM devices s JOIN devices d ON d.user_id = s.user_id
+         WHERE d.device_id = $1",
+    )
+    .bind(device_id)
+    .fetch_all(pool)
+    .await
+    .context("Failed to read the account's devices")
+}
+
 /// Every device of the account, active or not. For marking them revoked: one deactivated earlier
 /// may have lost its marker.
 pub async fn all_device_ids_of_user<'a>(

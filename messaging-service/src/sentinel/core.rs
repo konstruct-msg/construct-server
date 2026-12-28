@@ -9,7 +9,7 @@
 //   WARMING  (48 h–7 d) — moderate limits
 //   TRUSTED  (7 d+)     — normal limits
 //   FLAGGED             — suspicious patterns; minimal limits + review
-//   BANNED              — no sends permitted
+//   BANNED              — no sends permitted; the operator's decision, and the whole account's
 //
 // Redis key schema:
 //   sentinel:ban:{device_id}              → "1" (TTL matches ban_expires_at)
@@ -78,12 +78,12 @@ fn now_secs() -> i64 {
     chrono::Utc::now().timestamp()
 }
 
-/// Thresholds for automatic escalation.
+/// Reports that flag a device, and how many different devices they must come from.
+///
+/// Nothing bans by itself. A report needs no proof that its writer was ever written to, so any
+/// count of them is within reach of a few accounts, and a ban closes the whole account.
 const AUTO_FLAG_REPORTS: i64 = 3;
-const AUTO_BAN_REPORTS: i64 = 5;
-/// Minimum unique reporters before auto-escalation (botnet protection).
 const MIN_UNIQUE_REPORTERS_FOR_FLAG: usize = 2;
-const MIN_UNIQUE_REPORTERS_FOR_BAN: usize = 3;
 
 // ─── Rate limits per trust level ──────────────────────────────────────────────
 
@@ -177,8 +177,9 @@ pub struct ReportedDevice {
     pub category_counts: Vec<i64>,
     pub last_reported_at: Option<chrono::DateTime<chrono::Utc>>,
     pub is_flagged: bool,
+    /// Its account is banned, through this device or another one.
     pub is_banned: bool,
-    /// Set only while the device is banned, like `ban_reason`.
+    /// Set only while it is banned, like `ban_reason`.
     pub banned_at: Option<chrono::DateTime<chrono::Utc>>,
     pub ban_reason: Option<String>,
 }
@@ -247,38 +248,21 @@ impl SentinelCore {
             }
         }
 
-        // Check DB for permanent bans/flags (with ban_expires_at support)
-        let flag_row = sqlx::query!(
-            r#"SELECT is_banned, ban_expires_at AS "ban_expires_at: chrono::DateTime<chrono::Utc>",
-                      is_flagged, flagged_at AS "flagged_at: chrono::DateTime<chrono::Utc>"
-               FROM device_flags WHERE device_id = $1"#,
-            device_id
-        )
-        .fetch_optional(&self.db)
-        .await?;
-
-        if let Some(row) = flag_row {
-            if row.is_banned {
-                // Check if temporary ban has expired
-                if let Some(expires_at) = row.ban_expires_at {
-                    if chrono::Utc::now() > expires_at {
-                        // Ban expired — clear it
-                        self.clear_ban(device_id).await?;
-                        return self.age_based_level(device_id).await;
-                    }
-                    // Temp ban still active — refresh the cache if we have one. Best-effort:
-                    // failing to *write* the cache must not change the verdict we already know.
-                    let remaining = (expires_at - chrono::Utc::now()).num_seconds().max(1);
-                    if let Some(conn) = cache.as_mut() {
-                        let _: Result<(), _> = conn.set_ex(&ban_key, "1", remaining as u64).await;
-                    }
-                } else if let Some(conn) = cache.as_mut() {
-                    // Permanent ban — set without TTL (re-check in 7d)
-                    let _: Result<(), _> = conn.set_ex(&ban_key, "1", BAN_FLAG_TTL).await;
+        // A ban names one device and covers the account, so it is not this device's row alone that
+        // is asked. One that has run out is no ban.
+        if let Some(standing) = construct_db::device_standing(&self.db, device_id).await? {
+            // Best-effort: failing to *write* the cache must not change the verdict we know.
+            if standing.is_banned {
+                // A ban without an end is looked up again when the cache forgets it.
+                let ttl = standing.ban_expires_at.map_or(BAN_FLAG_TTL, |end| {
+                    (end - chrono::Utc::now()).num_seconds().max(1) as u64
+                });
+                if let Some(conn) = cache.as_mut() {
+                    let _: Result<(), _> = conn.set_ex(&ban_key, "1", ttl).await;
                 }
                 return Ok(TrustLevel::Banned);
             }
-            if row.is_flagged {
+            if standing.is_flagged {
                 if let Some(conn) = cache.as_mut() {
                     let _: Result<(), _> = conn.set_ex(&flag_key, "1", BAN_FLAG_TTL).await;
                 }
@@ -743,15 +727,7 @@ impl SentinelCore {
         }
         let unique_count: usize = conn.scard(&unique_key).await?;
 
-        // Auto-escalation with botnet protection
-        if total >= AUTO_BAN_REPORTS && unique_count >= MIN_UNIQUE_REPORTERS_FOR_BAN {
-            self.set_banned(
-                reported,
-                "Automatic ban: 5+ spam reports from unique reporters",
-            )
-            .await?;
-            warn!(reported, total, unique_count, "device auto-banned");
-        } else if total >= AUTO_FLAG_REPORTS && unique_count >= MIN_UNIQUE_REPORTERS_FOR_FLAG {
+        if total >= AUTO_FLAG_REPORTS && unique_count >= MIN_UNIQUE_REPORTERS_FOR_FLAG {
             self.set_flagged(reported).await?;
             warn!(reported, total, unique_count, "device auto-flagged");
         }
@@ -778,8 +754,11 @@ impl SentinelCore {
         Ok(())
     }
 
+    /// Bans the account of this device.
+    ///
     /// Postgres first: it refuses a device that does not exist, and a mistyped id must not leave a
-    /// ban in the cache.
+    /// ban in the cache. The cache is written for every device of the account: one that is
+    /// remembered as flagged would otherwise stay merely flagged for up to a week.
     pub async fn set_banned(&self, device_id: &str, reason: &str) -> Result<()> {
         sqlx::query!(
             "INSERT INTO device_flags (device_id, is_banned, ban_reason, banned_at)
@@ -792,23 +771,45 @@ impl SentinelCore {
         .execute(&self.db)
         .await?;
 
+        let mut pipe = redis::pipe();
+        for device in construct_db::device_ids_of_same_account(&self.db, device_id).await? {
+            pipe.set_ex(format!("sentinel:ban:{device}"), "1", BAN_FLAG_TTL)
+                .ignore();
+        }
         let mut conn = self.redis().await?;
-        let ban_key = format!("sentinel:ban:{}", device_id);
-        let _: () = conn.set_ex(&ban_key, "1", BAN_FLAG_TTL).await?;
+        pipe.exec_async(&mut conn).await?;
         Ok(())
     }
 
+    /// Lifts the ban of the account of this device, whichever of its devices was named in it.
+    ///
+    /// Postgres before the cache, as in [`Self::clear_flag`].
     pub async fn clear_ban(&self, device_id: &str) -> Result<()> {
-        sqlx::query!(
-            "UPDATE device_flags SET is_banned = FALSE, ban_reason = NULL, ban_expires_at = NULL, updated_at = NOW()
-             WHERE device_id = $1",
-            device_id
+        let devices = construct_db::device_ids_of_same_account(&self.db, device_id).await?;
+        sqlx::query(
+            "UPDATE device_flags SET is_banned = FALSE, ban_reason = NULL, ban_expires_at = NULL,
+                                     updated_at = NOW()
+             WHERE device_id = ANY($1) AND is_banned",
         )
+        .bind(&devices)
         .execute(&self.db)
         .await?;
-        self.forget_verdict(device_id, "ban").await
+
+        let keys: Vec<_> = devices
+            .iter()
+            .map(|device| format!("sentinel:ban:{device}"))
+            .collect();
+        if !keys.is_empty() {
+            let mut conn = self.redis().await?;
+            let _: () = conn.del(&keys).await?;
+        }
+        Ok(())
     }
 
+    /// The reports counted so far go with the flag: one more must not bring it back.
+    ///
+    /// The cache is cleared after Postgres is written. The other way round, a send between the two
+    /// steps reads the old row and caches it again for a week.
     pub async fn clear_flag(&self, device_id: &str) -> Result<()> {
         sqlx::query!(
             "UPDATE device_flags SET is_flagged = FALSE, updated_at = NOW()
@@ -817,19 +818,11 @@ impl SentinelCore {
         )
         .execute(&self.db)
         .await?;
-        self.forget_verdict(device_id, "flag").await
-    }
 
-    /// Drop a lifted verdict from the cache, with the reports that led to it: counted on, they
-    /// would let the very next report bring the verdict back.
-    ///
-    /// Called after Postgres is written. The other way round, a send between the two steps reads
-    /// the old row and caches it again for a week.
-    async fn forget_verdict(&self, device_id: &str, verdict: &str) -> Result<()> {
         let mut conn = self.redis().await?;
         let _: () = conn
             .del(&[
-                format!("sentinel:{verdict}:{device_id}"),
+                format!("sentinel:flag:{device_id}"),
                 reports_key(device_id),
                 reporters_key(device_id),
             ])
@@ -864,6 +857,10 @@ impl SentinelCore {
                         is_banned AND (ban_expires_at IS NULL OR ban_expires_at > NOW())
                             AS is_banned
                  FROM device_flags WHERE is_flagged OR is_banned
+             ), banned AS (
+                 SELECT DISTINCT ON (d.user_id) d.user_id, f.banned_at, f.ban_reason
+                 FROM restricted f JOIN devices d USING (device_id)
+                 WHERE f.is_banned ORDER BY d.user_id, f.banned_at DESC
              )
              SELECT device_id,
                     COALESCE(r.reports, 0) AS reports,
@@ -873,10 +870,12 @@ impl SentinelCore {
                     COALESCE(r.category_counts, '{}') AS category_counts,
                     r.last_reported_at,
                     COALESCE(f.is_flagged, FALSE) AS is_flagged,
-                    COALESCE(f.is_banned, FALSE) AS is_banned,
-                    CASE WHEN f.is_banned THEN f.banned_at END AS banned_at,
-                    CASE WHEN f.is_banned THEN f.ban_reason END AS ban_reason
+                    b.user_id IS NOT NULL AS is_banned,
+                    b.banned_at,
+                    b.ban_reason
              FROM reported r FULL JOIN restricted f USING (device_id)
+             JOIN devices d USING (device_id)
+             LEFT JOIN banned b USING (user_id)
              WHERE r.device_id IS NOT NULL OR f.is_flagged OR f.is_banned
              ORDER BY COALESCE(r.last_reported_at, f.banned_at, f.flagged_at) DESC, device_id
              LIMIT $1 OFFSET $2",
@@ -1017,27 +1016,13 @@ mod tests {
     }
 
     #[test]
-    fn test_auto_flag_threshold_lower_than_auto_ban() {
-        const { assert!(AUTO_FLAG_REPORTS < AUTO_BAN_REPORTS) }
-    }
-
-    #[test]
     fn test_auto_flag_threshold_is_reasonable() {
         const { assert!(AUTO_FLAG_REPORTS > 1) }
         const { assert!(AUTO_FLAG_REPORTS <= 5) }
     }
 
     #[test]
-    fn test_auto_ban_threshold_is_reasonable() {
-        const { assert!(AUTO_BAN_REPORTS > AUTO_FLAG_REPORTS) }
-        const { assert!(AUTO_BAN_REPORTS <= 10) }
-    }
-
-    #[test]
-    fn test_botnet_protection_thresholds() {
-        // Must require more unique reporters for ban than for flag
-        const { assert!(MIN_UNIQUE_REPORTERS_FOR_BAN > MIN_UNIQUE_REPORTERS_FOR_FLAG) };
-        // At least 2 unique reporters needed for flag
+    fn one_device_cannot_flag_another() {
         const { assert!(MIN_UNIQUE_REPORTERS_FOR_FLAG >= 2) };
     }
 

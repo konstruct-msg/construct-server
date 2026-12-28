@@ -139,6 +139,26 @@ impl DeviceRefusal {
     }
 }
 
+/// Why the server refuses what an account asks while its session is good: `AccountRefusal` in
+/// construct-protos `services/auth_service.proto`, whose numbers these are
+/// (`construct-server-shared` asserts they agree). It travels as that number in the trailing
+/// metadata key [`AccountRefusal::METADATA_KEY`] of a FAILED_PRECONDITION status.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountRefusal {
+    /// The operator banned the account, and can lift it.
+    Suspended = 1,
+}
+
+impl AccountRefusal {
+    pub const METADATA_KEY: &'static str = "construct-account-refusal";
+
+    pub fn message(self) -> &'static str {
+        match self {
+            AccountRefusal::Suspended => "Account is suspended",
+        }
+    }
+}
+
 impl AppError {
     /// Get the HTTP status code for this error
     pub fn status_code(&self) -> StatusCode {

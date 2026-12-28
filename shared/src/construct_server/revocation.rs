@@ -6,13 +6,15 @@
 //!
 //! The layer never decides that a request is authenticated. A request without a token, or with one
 //! that does not verify, goes on to its handler, which answers as it always did. The layer only
-//! refuses a token that verifies and is no longer worth anything.
+//! refuses a token that verifies and is no longer worth anything, or one whose account the operator
+//! banned: that one only for what reaches other people ([`crate::suspension`]).
 
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use construct_auth::AuthManager;
-use construct_db::DbPool;
+use construct_db::{DbPool, DeviceStanding};
+use construct_error::AccountRefusal;
 use construct_metrics::AUTH_FAILURES_TOTAL;
 use redis::aio::ConnectionManager;
 use tonic::Status;
@@ -27,6 +29,8 @@ pub enum Standing {
     Good,
     /// Its device is gone or inactive, or the token itself was invalidated.
     Revoked,
+    /// The token is good and its account is banned. What that closes: [`crate::suspension`].
+    Suspended,
     /// A store that would know could not be asked.
     Unknown,
 }
@@ -47,6 +51,14 @@ impl Standing {
                     .inc();
                 Err(Status::unauthenticated("Invalid or expired token"))
             }
+            Standing::Suspended => {
+                AUTH_FAILURES_TOTAL
+                    .with_label_values(&["account_suspended"])
+                    .inc();
+                Err(crate::auth_utils::account_refusal_status(
+                    AccountRefusal::Suspended,
+                ))
+            }
             Standing::Unknown => {
                 AUTH_FAILURES_TOTAL
                     .with_label_values(&["revocation_unavailable"])
@@ -59,16 +71,35 @@ impl Standing {
 
 /// The decision, from what the stores answered (`Err` = could not be asked).
 ///
-/// `device_active` is the device's row: `None` when there is none. Any store saying revoked wins
-/// over the other being down: the client should act on what is known.
-fn decide(invalidated: Result<bool, ()>, device_active: Result<Option<bool>, ()>) -> Standing {
-    if matches!(invalidated, Ok(true)) || matches!(device_active, Ok(None) | Ok(Some(false))) {
-        return Standing::Revoked;
+/// Any store saying revoked wins over the other being down: the client should act on what is
+/// known. Revoked wins over banned too: a device that is gone is told so, and erases itself.
+fn decide(invalidated: Result<bool, ()>, device: Result<Device, ()>) -> Standing {
+    match (invalidated, device) {
+        (Ok(true), _) | (_, Ok(Device::Gone)) => Standing::Revoked,
+        (Err(()), _) | (_, Err(())) => Standing::Unknown,
+        (Ok(false), Ok(Device::Banned)) => Standing::Suspended,
+        (Ok(false), Ok(Device::Fine)) => Standing::Good,
     }
-    if invalidated.is_err() || device_active.is_err() {
-        return Standing::Unknown;
+}
+
+/// What the device's row says.
+#[derive(Debug, Clone, Copy)]
+enum Device {
+    /// No row, or an inactive one.
+    Gone,
+    /// Active, and its account is banned.
+    Banned,
+    Fine,
+}
+
+impl From<Option<DeviceStanding>> for Device {
+    fn from(row: Option<DeviceStanding>) -> Self {
+        match row {
+            Some(row) if row.is_active && row.is_banned => Self::Banned,
+            Some(row) if row.is_active => Self::Fine,
+            _ => Self::Gone,
+        }
     }
-    Standing::Good
 }
 
 /// The stores a service can ask. Cheap to clone: both hold shared handles.
@@ -102,14 +133,15 @@ impl RevocationCheck {
                     tracing::warn!(error = %e, "Token blocklist check failed — closing");
                 }),
         };
-        let device_active = match (device, self.db.as_deref()) {
-            (None, _) => Ok(Some(true)),
+        let device = match (device, self.db.as_deref()) {
+            (None, _) => Ok(Device::Fine),
             (Some(_), None) => Err(()),
-            (Some(id), Some(db)) => construct_db::device_is_active(db, id).await.map_err(|e| {
-                tracing::warn!(error = %e, "Device check failed — closing");
-            }),
+            (Some(id), Some(db)) => construct_db::device_standing(db, id)
+                .await
+                .map(Device::from)
+                .map_err(|e| tracing::warn!(error = %e, "Device check failed — closing")),
         };
-        decide(invalidated, device_active)
+        decide(invalidated, device)
     }
 }
 
@@ -196,13 +228,15 @@ where
         let clone = self.inner.clone();
         let mut inner = std::mem::replace(&mut self.inner, clone);
         let claims = self.claims_to_check(&request);
+        let open_to_suspended = crate::suspension::is_open(request.uri().path());
         let check = self.layer.check.clone();
         Box::pin(async move {
             if let Some(claims) = claims {
                 let standing = check
                     .standing(&claims.jti, claims.device_id.as_deref())
                     .await;
-                if let Err(status) = standing.into_result() {
+                let passes = standing == Standing::Suspended && open_to_suspended;
+                if !passes && let Err(status) = standing.into_result() {
                     return Ok(status.into_http());
                 }
             }
@@ -235,28 +269,25 @@ mod tests {
 
     #[test]
     fn the_decision_table() {
+        use super::Device::*;
         use Standing::*;
-        let fine = Ok(Some(true));
+        let fine = Ok(Fine);
         for (invalidated, device, expected, why) in [
             (Ok(false), fine, Good, "both stores vouch"),
             (Ok(true), fine, Revoked, "signed out: the row stays active"),
+            (Ok(false), Ok(Gone), Revoked, "no such device any more"),
+            (Ok(false), Ok(Banned), Suspended, "the account was banned"),
+            (Ok(true), Ok(Banned), Revoked, "signed out beats banned"),
             (
-                Ok(false),
-                Ok(Some(false)),
-                Revoked,
-                "the device was revoked",
+                Err(()),
+                Ok(Banned),
+                Unknown,
+                "a ban says nothing of the token",
             ),
-            (Ok(false), Ok(None), Revoked, "no such device any more"),
             (Err(()), fine, Unknown, "the blocklist is down"),
             (Ok(false), Err(()), Unknown, "the database is down"),
             (Err(()), Err(()), Unknown, "both are down"),
-            (
-                Err(()),
-                Ok(Some(false)),
-                Revoked,
-                "known revoked beats down",
-            ),
-            (Err(()), Ok(None), Revoked, "known missing beats down"),
+            (Err(()), Ok(Gone), Revoked, "known gone beats down"),
             (Ok(true), Err(()), Revoked, "known invalidated beats down"),
         ] {
             assert_eq!(decide(invalidated, device), expected, "{why}");
@@ -286,6 +317,43 @@ mod tests {
                 .get(construct_error::DeviceRefusal::METADATA_KEY)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn a_row_is_gone_before_it_is_banned() {
+        let row = |is_active, is_banned| {
+            Device::from(Some(DeviceStanding {
+                is_active,
+                is_flagged: false,
+                is_banned,
+                ban_expires_at: None,
+            }))
+        };
+        assert!(matches!(Device::from(None), Device::Gone));
+        assert!(matches!(row(false, false), Device::Gone));
+        assert!(matches!(row(false, true), Device::Gone));
+        assert!(matches!(row(true, true), Device::Banned));
+        assert!(matches!(row(true, false), Device::Fine));
+    }
+
+    /// Neither of the auth codes: the client would renew a good token, over and over.
+    #[test]
+    fn a_suspended_account_is_told_so_by_number() {
+        let status = Standing::Suspended.into_result().unwrap_err();
+        assert_eq!(status.code(), Code::FailedPrecondition);
+        assert_eq!(
+            status.metadata().get(AccountRefusal::METADATA_KEY).unwrap(),
+            "1"
+        );
+        assert!(
+            status
+                .metadata()
+                .get(construct_error::DeviceRefusal::METADATA_KEY)
+                .is_none(),
+            "a ban erases nothing"
+        );
+        use crate::shared::proto::services::v1::AccountRefusal as Wire;
+        assert_eq!(AccountRefusal::Suspended as i32, Wire::Suspended as i32);
     }
 
     /// The service mains build through the guarded server; only messaging does not. This is what
@@ -392,6 +460,39 @@ mod tests {
             (token, jti)
         }
 
+        /// Another device of the same account.
+        async fn sibling(&self) -> String {
+            let device = Uuid::new_v4().simple().to_string();
+            sqlx::query(
+                "INSERT INTO devices (device_id, user_id, server_hostname, verifying_key,
+                                      identity_public, signed_prekey_public, crypto_suites)
+                 VALUES ($1, $2, 'test.local', $3, $4, $5, '[]'::jsonb)",
+            )
+            .bind(&device)
+            .bind(self.user)
+            .bind(random_bytes())
+            .bind(random_bytes())
+            .bind(random_bytes())
+            .execute(self.db.as_ref())
+            .await
+            .unwrap();
+            device
+        }
+
+        /// `ends` is SQL for the end of the ban, `NULL` for none.
+        async fn ban(&self, device: &str, ends: &str) {
+            let ban = format!(
+                "INSERT INTO device_flags (device_id, is_banned, ban_expires_at)
+                 VALUES ($1, TRUE, {ends})
+                 ON CONFLICT (device_id) DO UPDATE SET is_banned = TRUE, ban_expires_at = {ends}"
+            );
+            sqlx::query(&ban)
+                .bind(device)
+                .execute(self.db.as_ref())
+                .await
+                .unwrap();
+        }
+
         async fn deactivate(&self) {
             sqlx::query("UPDATE devices SET is_active = FALSE WHERE device_id = $1")
                 .bind(&self.device)
@@ -401,8 +502,8 @@ mod tests {
         }
 
         async fn cleanup(self) {
-            let _ = sqlx::query("DELETE FROM devices WHERE device_id = $1")
-                .bind(&self.device)
+            let _ = sqlx::query("DELETE FROM devices WHERE user_id = $1")
+                .bind(self.user)
                 .execute(self.db.as_ref())
                 .await;
             let _ = sqlx::query("DELETE FROM users WHERE id = $1")
@@ -443,7 +544,11 @@ mod tests {
     ) -> (bool, Option<String>) {
         let handler = Handler::default();
         let mut service = layer.layer(handler.clone());
-        let mut request = http::Request::builder().uri(format!("/pkg.Svc/{method}"));
+        let path = match method.contains('/') {
+            true => format!("/shared.proto.services.v1.{method}"),
+            false => format!("/pkg.Svc/{method}"),
+        };
+        let mut request = http::Request::builder().uri(path);
         if let Some(token) = token {
             request = request.header("authorization", format!("Bearer {token}"));
         }
@@ -455,6 +560,7 @@ mod tests {
         (handler.0.load(Ordering::SeqCst) == 1, status)
     }
 
+    const FAILED_PRECONDITION: &str = "9";
     const UNAUTHENTICATED: &str = "16";
     const UNAVAILABLE: &str = "14";
 
@@ -473,6 +579,52 @@ mod tests {
             (false, Some(UNAUTHENTICATED.into()))
         );
         stand.cleanup().await;
+    }
+
+    /// The ban names another device of the account, and holds after that device is gone: adding a
+    /// device, or removing the banned one, is no way around it. Mutations: read the ban of the
+    /// device alone; count only active devices; ignore the end of a ban.
+    #[tokio::test]
+    #[ignore = "requires Redis and migrated PostgreSQL"]
+    async fn a_ban_covers_every_device_of_the_account_and_leaves_the_way_out() {
+        const SEND: &str = "MLSService/SendGroupMessage";
+        const LEAVE: &str = "UserService/DeleteAccount";
+        let refused = (false, Some(FAILED_PRECONDITION.to_string()));
+        let passed = (true, None);
+        let (stand, stranger) = (Stand::new().await, Stand::new().await);
+        let layer = stand.layer();
+        let (token, _) = stand.token();
+        let banned = stand.sibling().await;
+
+        let before = send(&layer, SEND, Some(&token)).await;
+        stand.ban(&banned, "NULL").await;
+        let after = send(&layer, SEND, Some(&token)).await;
+        let way_out = send(&layer, LEAVE, Some(&token)).await;
+        let unknown = send(&layer, "Any", Some(&token)).await;
+        let other_account = send(&stranger.layer(), SEND, Some(&stranger.token().0)).await;
+
+        sqlx::query("UPDATE devices SET is_active = FALSE WHERE device_id = $1")
+            .bind(&banned)
+            .execute(stand.db.as_ref())
+            .await
+            .unwrap();
+        let banned_device_removed = send(&layer, SEND, Some(&token)).await;
+
+        stand.ban(&banned, "NOW() + INTERVAL '1 hour'").await;
+        let for_an_hour = send(&layer, SEND, Some(&token)).await;
+        stand.ban(&banned, "NOW() - INTERVAL '1 minute'").await;
+        let run_out = send(&layer, SEND, Some(&token)).await;
+        stand.cleanup().await;
+        stranger.cleanup().await;
+
+        assert_eq!(before, passed);
+        assert_eq!(after, refused);
+        assert_eq!(way_out, passed, "a banned account can still leave");
+        assert_eq!(unknown, refused, "an RPC nobody listed is closed");
+        assert_eq!(other_account, passed);
+        assert_eq!(banned_device_removed, refused);
+        assert_eq!(for_an_hour, refused);
+        assert_eq!(run_out, passed);
     }
 
     #[tokio::test]

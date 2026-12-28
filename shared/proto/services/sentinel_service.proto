@@ -61,10 +61,11 @@ service SentinelService {
   // (admin only). Counts only: the reply never says who reported whom.
   rpc AdminListReportedDevices(AdminListReportedDevicesRequest) returns (AdminListReportedDevicesResponse);
 
-  // Manually ban a device (admin only).
+  // Ban the account of a device: every device it has or adds (admin only). See AccountRefusal in
+  // auth_service.proto for what a banned account is refused.
   rpc AdminBanDevice(AdminBanDeviceRequest) returns (AdminBanDeviceResponse);
 
-  // Manually unban a device (admin only).
+  // Lift the ban of the account of a device, whichever of its devices was banned (admin only).
   rpc AdminUnbanDevice(AdminUnbanDeviceRequest) returns (AdminUnbanDeviceResponse);
 
   // Clear flag from a device (admin only).
@@ -80,7 +81,7 @@ enum TrustLevel {
   TRUST_LEVEL_TRUSTED = 3; // 7 d+: normal limits
   TRUST_LEVEL_VERIFIED = 4; // reserved: elevated trust via future verification mechanism
   TRUST_LEVEL_FLAGGED = 5; // suspicious patterns detected: minimal limits + under review
-  TRUST_LEVEL_BANNED = 6; // device banned: no sends permitted
+  TRUST_LEVEL_BANNED = 6; // account banned: no sends permitted
 }
 
 enum SpamCategory {
@@ -200,15 +201,15 @@ message AdminListReportedDevicesResponse {
 message ReportedDevice {
   string device_id = 1;
   // Every stored report. A report on a contact request counts once for each device the reported
-  // account had. The server's own ban and flag thresholds count the last 7 days, and restart when
-  // a ban or a flag is lifted.
+  // account had. Enough of them flag the device: that threshold counts the last 7 days and
+  // restarts when the flag is lifted. Only the operator bans.
   int64 reports = 2;
   int64 reporters = 3; // different devices that reported it
   repeated SpamCategoryCount categories = 4; // most frequent first
   optional google.protobuf.Timestamp last_reported_at = 5; // absent: banned or flagged, never reported
   bool is_flagged = 6;
-  bool is_banned = 7;
-  // Set only while the device is banned.
+  bool is_banned = 7; // its account is banned, through this device or another
+  // Set only while it is banned.
   optional google.protobuf.Timestamp banned_at = 8;
   optional string ban_reason = 9;
 }

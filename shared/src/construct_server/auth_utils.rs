@@ -154,6 +154,18 @@ pub fn device_refusal_status(refusal: construct_error::DeviceRefusal) -> Status 
     status
 }
 
+/// The status the server refuses an account with while its token is good: FAILED_PRECONDITION and
+/// the reason's number in the trailing metadata key `construct-account-refusal`. The two auth
+/// codes would send the client to renew a token that has nothing wrong with it.
+pub fn account_refusal_status(refusal: construct_error::AccountRefusal) -> Status {
+    let mut status = Status::failed_precondition(refusal.message());
+    status.metadata_mut().insert(
+        construct_error::AccountRefusal::METADATA_KEY,
+        tonic::metadata::MetadataValue::from(refusal as i32),
+    );
+    status
+}
+
 // ============================================================================
 // Tests
 // ============================================================================
