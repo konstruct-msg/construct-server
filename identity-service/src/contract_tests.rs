@@ -5,6 +5,7 @@ use crate::auth_rpc::{build_sender_cert_sign_payload, effective_issuance_cap};
 use crate::join_request::JoinRequestData;
 use axum::{extract::State, http::StatusCode, response::IntoResponse};
 use construct_server_shared::auth_service::core as auth_core;
+use construct_server_shared::queue::LinkIssuer;
 use construct_server_shared::revocation::{RevocationCheck, RevocationLayer};
 use construct_server_shared::shared::proto::services::v1::{
     self as proto, auth_service_server::AuthService, device_link_service_server::DeviceLinkService,
@@ -28,6 +29,7 @@ mod faulty_redis;
 #[path = "../../shared/test_support/grpc.rs"]
 mod grpc_support;
 mod join_contracts;
+mod link_issuer_contracts;
 mod recovery_contracts;
 mod report_contracts;
 mod verify_token;
@@ -151,12 +153,16 @@ impl Fixture {
 
     async fn link_token(&mut self, user: Uuid) -> String {
         let token = Uuid::new_v4().to_string();
+        let issuer = LinkIssuer {
+            user_id: user.to_string(),
+            device_id: self.device(user).await.0,
+        };
         self.service
             .context
             .queue
             .lock()
             .await
-            .store_device_link_token(&token, &user.to_string())
+            .store_device_link_token(&token, &issuer)
             .await
             .unwrap();
         self.keys.extend([
@@ -748,7 +754,8 @@ async fn confirm_link_rejects_expired_tokens_and_invalid_key_proofs() {
             .await
             .peek_device_link_token(&token)
             .await
-            .unwrap(),
+            .unwrap()
+            .map(|issuer| issuer.user_id),
         Some(user.to_string())
     );
     // An expired Redis entry is absent; no wall-clock sleep or production TTL changes.

@@ -77,6 +77,37 @@ pub async fn create_device_in(
     insert_device_impl(conn, data, user_id).await
 }
 
+/// Add a device to the account of `by`, the device that lets it in. `None`, and nothing is written,
+/// when `by` is no longer an active device of that account.
+///
+/// Asked under the account's row, which whatever takes devices off in bulk holds too, and under
+/// `by`'s own: the device a phone lets in cannot slip past the removal of the phone.
+pub async fn add_device_let_in_by(
+    pool: &DbPool,
+    data: CreateDeviceData,
+    user_id: &Uuid,
+    by: &str,
+) -> Result<Option<Device>> {
+    let mut tx = pool.begin().await?;
+    if !crate::lock_account(&mut tx, user_id).await? {
+        return Ok(None);
+    }
+    let active: Option<bool> = sqlx::query_scalar(
+        "SELECT is_active FROM devices WHERE device_id = $1 AND user_id = $2 FOR SHARE",
+    )
+    .bind(by)
+    .bind(user_id)
+    .fetch_optional(&mut *tx)
+    .await
+    .context("Failed to read the device that lets another in")?;
+    if active != Some(true) {
+        return Ok(None);
+    }
+    let device = create_device_in(&mut tx, data, Some(*user_id)).await?;
+    tx.commit().await?;
+    Ok(Some(device))
+}
+
 /// What the caller is told when a new device was refused because its id or its identity key
 /// already belongs to one.
 pub fn device_conflict(e: &anyhow::Error) -> Option<&'static str> {

@@ -180,36 +180,42 @@ impl<'a> TokenManager<'a> {
     // =========================================================================
 
     /// Store a device link token with 15-minute TTL.
-    /// Value: "{user_id}" — the user who initiated the link.
+    /// Value: "{user_id}:{device_id}", the device that shows it: the token is worth what that device
+    /// is worth when it is used.
     pub(crate) async fn store_device_link_token(
         &mut self,
         token: &str,
-        user_id: &str,
+        issuer: &LinkIssuer,
     ) -> Result<()> {
         let key = format!("device_link:{}", token);
-        let _: () = self.client.set_ex(&key, user_id, 15 * 60).await?;
+        let value = format!("{}:{}", issuer.user_id, issuer.device_id);
+        let _: () = self.client.set_ex(&key, value, 15 * 60).await?;
         Ok(())
     }
 
-    /// Consume a device link token (one-time use): returns the user_id if valid.
+    /// Consume a device link token (one-time use): returns who issued it if valid.
     /// Deletes the token atomically so it cannot be reused.
     pub(crate) async fn consume_device_link_token(
         &mut self,
         token: &str,
-    ) -> Result<Option<String>> {
+    ) -> Result<Option<LinkIssuer>> {
         let key = format!("device_link:{}", token);
         // A process-local mutex does not serialize consumers on other replicas.
-        Ok(redis::cmd("GETDEL")
+        let value: Option<String> = redis::cmd("GETDEL")
             .arg(&key)
             .query_async(self.client.connection_mut())
-            .await?)
+            .await?;
+        Ok(value.as_deref().and_then(LinkIssuer::read))
     }
 
-    /// Whether a device link token is still unused, and for whom: the user_id, without
-    /// consuming it.
-    pub(crate) async fn peek_device_link_token(&mut self, token: &str) -> Result<Option<String>> {
+    /// Whether a device link token is still unused, and whose it is, without consuming it.
+    pub(crate) async fn peek_device_link_token(
+        &mut self,
+        token: &str,
+    ) -> Result<Option<LinkIssuer>> {
         let key = format!("device_link:{}", token);
-        Ok(self.client.get(&key).await?)
+        let value: Option<String> = self.client.get(&key).await?;
+        Ok(value.as_deref().and_then(LinkIssuer::read))
     }
 
     /// Record which device used a link token and the proof of keys it presented, for the
@@ -315,6 +321,25 @@ impl<'a> TokenManager<'a> {
     ) -> Result<Option<Vec<u8>>> {
         let key = format!("join_approved:{}", pending_device_id);
         Ok(self.client.get(&key).await?)
+    }
+}
+
+/// The device that issued a link token, and its account.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkIssuer {
+    pub user_id: String,
+    pub device_id: String,
+}
+
+impl LinkIssuer {
+    /// A value without a device, from a server before this, is no token: it lives fifteen minutes,
+    /// and the person shows a new code.
+    fn read(value: &str) -> Option<Self> {
+        let (user_id, device_id) = value.split_once(':')?;
+        Some(Self {
+            user_id: user_id.into(),
+            device_id: device_id.into(),
+        })
     }
 }
 
