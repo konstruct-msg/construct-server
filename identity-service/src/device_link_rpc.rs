@@ -42,7 +42,7 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
         })
         .map_err(app_error_to_status)?;
 
-        let user_id_str = {
+        let issuer = {
             let mut queue = self.context.queue.lock().await;
             queue
                 .consume_device_link_token(&req.link_token)
@@ -51,6 +51,7 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
         }
         .ok_or_else(|| Status::unauthenticated("invalid or expired link token"))?;
 
+        let user_id_str = issuer.user_id;
         let user_id = uuid::Uuid::parse_str(&user_id_str)
             .map_err(|_| Status::internal("invalid user id in link token"))?;
 
@@ -72,16 +73,9 @@ impl proto::device_link_service_server::DeviceLinkService for IdentityGrpcServic
             supports_pq_ratchet: false,
         };
 
-        construct_db::create_device(self.context.db_pool.as_ref(), device_data, Some(user_id))
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("IDENTITY_KEY_CONFLICT") {
-                    Status::already_exists("Identity key already registered by another device")
-                } else {
-                    Status::internal(format!("Failed to create device: {msg}"))
-                }
-            })?;
+        self.let_in(device_data, &user_id, &issuer.device_id)
+            .await?
+            .ok_or_else(|| Status::unauthenticated("invalid or expired link token"))?;
 
         let (access_token, _, exp_timestamp) = self
             .context

@@ -802,6 +802,9 @@ impl AuthService for IdentityGrpcService {
 
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
+        let approver = claims
+            .device_id
+            .ok_or_else(|| Status::failed_precondition("token names no device"))?;
 
         let stored_payload = {
             let mut queue = self.context.queue.lock().await;
@@ -856,19 +859,13 @@ impl AuthService for IdentityGrpcService {
             supports_pq_ratchet: false,
         };
 
-        construct_db::create_device(self.context.db_pool.as_ref(), device_data, Some(user_id))
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if msg.contains("IDENTITY_KEY_CONFLICT") {
-                    Status::already_exists("Identity key already registered by another device")
-                } else {
-                    Status::internal(format!("Failed to create device: {msg}"))
-                }
-            })?;
+        self.let_in(device_data, &user_id, &approver)
+            .await?
+            .ok_or_else(|| Status::permission_denied("not a device of this account any more"))?;
 
-        // Only "approved" is kept: the new device signs in with its own key (`AuthenticateDevice`),
-        // and the status is asked by id, which the QR and the bundle directory show to anyone.
+        // "Approved" and the approver's proof are kept, no tokens: the new device signs in with its
+        // own key (`AuthenticateDevice`), and the status is asked by id, which the QR and the bundle
+        // directory show to anyone.
         {
             let mut queue = self.context.queue.lock().await;
             queue

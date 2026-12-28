@@ -431,7 +431,8 @@ Issued by `AuthService::GetSenderCertificate` (via identity-service):
   must be active and belong to the token's account. `BUNDLE_SIGNING_KEY` is required.
 
 Device link/join tokens are consumed atomically with Redis `GETDEL` (Redis 6.2+, production
-uses Redis 7). Approval and Privacy Pass issuance use the common token/header consistency
+uses Redis 7). A link token names the device that issued it and is refused once that device is
+taken off the account; an approval is checked the same way. Approval and Privacy Pass issuance use the common token/header consistency
 check. Invite signatures require an active issuing device belonging to the signed account;
 rejected invites do not burn their jti. The wire formats, key bytes and TTLs are unchanged.
 

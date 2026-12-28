@@ -47,6 +47,24 @@ pub(crate) struct IdentityGrpcService {
         Option<std::sync::Arc<construct_crypto::server_trust::DelegatedSigner>>,
 }
 
+impl IdentityGrpcService {
+    /// Add a device to the account of `by`, the device whose code or whose approval lets it in.
+    /// `None`: `by` was taken off the account since.
+    pub(crate) async fn let_in(
+        &self,
+        device: construct_db::CreateDeviceData,
+        user_id: &uuid::Uuid,
+        by: &str,
+    ) -> Result<Option<construct_db::Device>, Status> {
+        construct_db::add_device_let_in_by(self.context.db_pool.as_ref(), device, user_id, by)
+            .await
+            .map_err(|e| match construct_db::device_conflict(&e) {
+                Some(taken) => Status::already_exists(taken),
+                None => Status::internal(format!("Failed to create device: {e}")),
+            })
+    }
+}
+
 pub(crate) fn app_error_to_status(e: construct_error::AppError) -> Status {
     use construct_error::AppError;
     match &e {

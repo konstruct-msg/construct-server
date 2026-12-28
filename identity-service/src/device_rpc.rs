@@ -441,6 +441,12 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
             .verify_access(&token)
             .map_err(|_| Status::unauthenticated("invalid access token"))?;
 
+        let issuer = construct_server_shared::queue::LinkIssuer {
+            user_id: claims.sub,
+            device_id: claims
+                .device_id
+                .ok_or_else(|| Status::failed_precondition("token names no device"))?,
+        };
         use base64::Engine;
         let raw: [u8; 32] = rand::random();
         let link_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw);
@@ -448,12 +454,12 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
 
         let mut queue = self.context.queue.lock().await;
         queue
-            .store_device_link_token(&link_token, &claims.sub)
+            .store_device_link_token(&link_token, &issuer)
             .await
             .map_err(|e| Status::internal(format!("Failed to store link token: {e}")))?;
 
         tracing::info!(
-            user_hash = %construct_config::log_id(&claims.sub),
+            user_hash = %construct_config::log_id(&issuer.user_id),
             "Device link initiated (15 min TTL)",
         );
 
@@ -509,10 +515,12 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
                     link_key_proof,
                 }
             }
-            (None, Some(user_id)) if user_id == claims.sub => proto::GetDeviceLinkResultResponse {
-                status: LinkStatus::Pending as i32,
-                ..Default::default()
-            },
+            (None, Some(issuer)) if issuer.user_id == claims.sub => {
+                proto::GetDeviceLinkResultResponse {
+                    status: LinkStatus::Pending as i32,
+                    ..Default::default()
+                }
+            }
             _ => proto::GetDeviceLinkResultResponse {
                 status: LinkStatus::Expired as i32,
                 ..Default::default()
