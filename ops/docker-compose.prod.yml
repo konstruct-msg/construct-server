@@ -70,7 +70,7 @@ services:
 
   postgres:
     logging: *logging
-    image: postgres:16.14-alpine@sha256:e013e867e712fec275706a6c51c966f0bb0c93cfa8f51000f85a15f9865a28cb
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: construct-postgres
     restart: unless-stopped
     command: >
@@ -129,7 +129,7 @@ services:
   # any eviction or sustained memory pressure is a signal, not routine.
   redis:
     logging: *logging
-    image: redis:7.4.9-alpine@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: construct-redis
     restart: unless-stopped
     # ── Memory fence under `maxmemory` ────────────────────────────────────────

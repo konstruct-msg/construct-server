@@ -43,7 +43,7 @@ echo "дамп расшифрован: $(wc -l < "$WORK/dump.sql") строк SQ
 
 docker run -d --rm --name construct-restore-test \
   -e POSTGRES_PASSWORD=restoretest -e POSTGRES_USER=construct -e POSTGRES_DB=construct \
-  postgres:16.14-alpine@sha256:e013e867e712fec275706a6c51c966f0bb0c93cfa8f51000f85a15f9865a28cb >/dev/null
+  postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93 >/dev/null
 for _ in $(seq 1 40); do
   docker exec construct-restore-test pg_isready -U construct >/dev/null 2>&1 && break
   sleep 1
