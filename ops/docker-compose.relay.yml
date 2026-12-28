@@ -68,7 +68,7 @@ services:
 
   postgres:
     logging: *logging
-    image: postgres:16-alpine
+    image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     container_name: construct-relay-postgres
     restart: unless-stopped
     command: >
@@ -98,7 +98,7 @@ services:
 
   redis:
     logging: *logging
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine@sha256:7f7d30b7fdd09467bac58198a1f166dd69789d348d4fe859cccb20e0cf287fbe
     container_name: construct-relay-redis
     restart: unless-stopped
     # 2x `maxmemory` — a fence under Redis's own accounting, which excludes allocator
