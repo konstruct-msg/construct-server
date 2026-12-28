@@ -371,17 +371,70 @@ pub async fn verify_recovery_signature_at(
     // An account recovered with the hybrid key keeps its ML-DSA half: from now on it
     // takes hybrid claims only.
     if row.recovery_mldsa_public_key.is_none() {
-        sqlx::query(
-            "UPDATE users SET recovery_mldsa_public_key = $1 \
-             WHERE id = $2 AND recovery_mldsa_public_key IS NULL",
-        )
-        .bind(mldsa)
-        .bind(row.id)
-        .execute(db)
-        .await?;
+        complete_recovery_key(db, row.id, mldsa).await?;
     }
 
     Ok(row.id)
+}
+
+/// Keep the ML-DSA half of an account's recovery key that a signature of both halves has proved.
+async fn complete_recovery_key<'a>(
+    db: impl sqlx::Executor<'a, Database = sqlx::Postgres>,
+    user_id: Uuid,
+    mldsa: &[u8],
+) -> Result<()> {
+    sqlx::query(
+        "UPDATE users SET recovery_mldsa_public_key = $1 \
+         WHERE id = $2 AND recovery_mldsa_public_key IS NULL",
+    )
+    .bind(mldsa)
+    .bind(user_id)
+    .execute(db)
+    .await?;
+    Ok(())
+}
+
+/// Whether the phrase of an account signed something other than a recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PhraseSigned {
+    Yes,
+    /// Another phrase, or a signature that does not hold.
+    No,
+    /// The account has no recovery key.
+    NotSetUp,
+}
+
+/// Whether the account's phrase, whose key is said to be `public_key`, signed `message`. Of an
+/// account that has the Ed25519 half only, the other half is kept, as after a recovery.
+pub async fn phrase_signed(
+    conn: &mut sqlx::PgConnection,
+    user_id: Uuid,
+    public_key: &[u8],
+    message: &[u8],
+    signature: &[u8],
+) -> Result<PhraseSigned> {
+    let (stored, stored_mldsa): StoredRecoveryKey = sqlx::query_as(
+        "SELECT recovery_public_key, recovery_mldsa_public_key FROM users WHERE id = $1",
+    )
+    .bind(user_id)
+    .fetch_one(&mut *conn)
+    .await?;
+    let Some(stored) = stored else {
+        return Ok(PhraseSigned::NotSetUp);
+    };
+    let Some((ed25519, mldsa)) = public_key.split_at_checked(32) else {
+        return Ok(PhraseSigned::No);
+    };
+    if ed25519 != stored
+        || stored_mldsa.as_deref().is_some_and(|m| m != mldsa)
+        || verify_hybrid_signature(public_key, message, signature).is_err()
+    {
+        return Ok(PhraseSigned::No);
+    }
+    if stored_mldsa.is_none() {
+        complete_recovery_key(conn, user_id, mldsa).await?;
+    }
+    Ok(PhraseSigned::Yes)
 }
 
 /// What taking an account over did, inside the caller's transaction.

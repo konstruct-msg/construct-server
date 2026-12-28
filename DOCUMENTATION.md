@@ -439,7 +439,7 @@ rejected invites do not burn their jti. The wire formats, key bytes and TTLs are
 
 ## Database Schema
 
-Migrations live in `shared/migrations/`. Current latest: `071_pqxdh_v2_kyber_1024.sql`.
+Migrations live in `shared/migrations/`. Current latest: `083_account_keys.sql`.
 
 Key tables:
 
@@ -447,6 +447,7 @@ Key tables:
 |-------|---------|
 | `users` | User records: `id`, `username_hash`, `identity_public_key`, `identity_key_type`, `route_id`, recovery keys |
 | `devices` | Device records: `user_id`, `identity_public`, `signed_prekey`, `verifying_key`, `crypto_suites`, `supports_pq_ratchet`, `kyber_signed_pre_key*` |
+| `account_keys` | The key of an account: `generation`, `public_key`, `root_signature`. The signatures between it and the devices are `devices.signed_by_account` and `devices.signs_account` |
 | `device_tokens` | Push notification tokens (APNs/FCM), per-device |
 | `one_time_prekeys` | X25519 OTPKs; hard-deleted when a bundle consumes one; `is_expired` / `expired_at` mark keys superseded by a `replace_existing` upload |
 | `kyber_one_time_pre_keys` | ML-KEM-1024 one-time prekeys, with `created_at` and `hybrid_signature` |

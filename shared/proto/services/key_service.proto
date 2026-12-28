@@ -33,6 +33,11 @@ service KeyService {
   // Called when: Multi-device recipient, need session with each device
   rpc GetPreKeyBundles(GetPreKeyBundlesRequest) returns (GetPreKeyBundlesResponse);
 
+  // GetAccountKey - An account's key with everything signed for it
+  // Called when: AccountKeyHint names a key the caller does not hold, or the account has a device the
+  // caller has not seen. About 7 KB for each device, so it is not in every bundle answer.
+  rpc GetAccountKey(GetAccountKeyRequest) returns (GetAccountKeyResponse);
+
   // =========================================================================
   // Pre-Key Upload Operations
   // =========================================================================
@@ -367,6 +372,42 @@ message GetPreKeyBundlesResponse {
   // fetch returns bundles for, and it is the server's own registry. See
   // construct-docs/client/specs/MULTIDEVICE_PROTOCOL_PLAN.md §A.3.
   repeated string active_devices = 3;
+
+  // The account's key, by name. Absent: the account has none, or the server is older than this
+  // field. Read before the devices above, so a key replaced in between shows as a hint that differs
+  // from what GetAccountKey answers: ask for the bundles again then, before judging anything.
+  optional AccountKeyHint account_key = 4;
+}
+
+message AccountKeyHint {
+  uint32 generation = 1;
+
+  // construct-server-trust `account_key::fingerprint`, 32 bytes
+  bytes fingerprint = 2;
+}
+
+message GetAccountKeyRequest {
+  string user_id = 1;
+}
+
+// GetAccountKeyResponse - One state of the account: key and signatures are read together.
+message GetAccountKeyResponse {
+  // Absent: the account has no key. An answer, unlike an error.
+  optional shared.proto.core.v1.AccountKey key = 1;
+
+  // The active devices that have a signature of theirs or over them.
+  repeated AccountKeyMember devices = 2;
+}
+
+message AccountKeyMember {
+  string device_id = 1;
+
+  // By the account key, over the device. Hybrid, 3373 bytes.
+  optional bytes signed_by_account = 2;
+
+  // By the device, over the account key. Hybrid, 3373 bytes. A device linked by an older app has
+  // none until it is updated.
+  optional bytes signs_account = 3;
 }
 
 message DevicePreKeyBundle {

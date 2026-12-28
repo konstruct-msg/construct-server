@@ -797,6 +797,11 @@ impl AuthService for IdentityGrpcService {
         if req.pending_device_id.is_empty() {
             return Err(Status::invalid_argument("pending_device_id is required"));
         }
+        // Empty from an app that found no secret in the code; otherwise an HMAC-SHA256, for the new
+        // device to check: this server never sees the secret.
+        if !req.approver_proof.is_empty() && req.approver_proof.len() != 32 {
+            return Err(Status::invalid_argument("approver_proof must be 32 bytes"));
+        }
 
         let user_id = uuid::Uuid::parse_str(&claims.sub)
             .map_err(|_| Status::internal("invalid user id in token"))?;
@@ -870,7 +875,7 @@ impl AuthService for IdentityGrpcService {
         {
             let mut queue = self.context.queue.lock().await;
             queue
-                .store_join_approved(&req.pending_device_id)
+                .store_join_approved(&req.pending_device_id, &req.approver_proof)
                 .await
                 .map_err(|e| Status::internal(format!("Failed to store approval: {e}")))?;
         }

@@ -7,6 +7,7 @@ use tonic::{Request, Response, Status};
 use construct_server_shared::auth_service::core as auth_core;
 use construct_server_shared::shared::proto::services::v1::{self as proto};
 
+use crate::account_key;
 use crate::service::{IdentityGrpcService, app_error_to_status, request_token};
 
 /// Build the wire view of a device row.
@@ -576,6 +577,82 @@ impl proto::device_service_server::DeviceService for IdentityGrpcService {
         Ok(Response::new(proto::PublishDeviceCertificateResponse {
             success: true,
         }))
+    }
+
+    /// The account's first key, or a signature that was missing from the one it has.
+    async fn publish_account_key(
+        &self,
+        request: Request<proto::PublishAccountKeyRequest>,
+    ) -> Result<Response<proto::PublishAccountKeyResponse>, Status> {
+        let token = request_token(request.metadata())?;
+        let (user_id, caller) = self.account_and_device(&token)?;
+        let upload = request
+            .into_inner()
+            .upload
+            .ok_or_else(|| Status::invalid_argument("upload is required"))?;
+
+        let mut tx = self.begin().await?;
+        account_key::publish(&mut tx, user_id, &caller, &upload).await?;
+        tx.commit()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(proto::PublishAccountKeyResponse {}))
+    }
+
+    /// The account's next key, by its phrase, and with it the devices that stay.
+    async fn replace_account_key(
+        &self,
+        request: Request<proto::ReplaceAccountKeyRequest>,
+    ) -> Result<Response<proto::ReplaceAccountKeyResponse>, Status> {
+        let token = request_token(request.metadata())?;
+        let (user_id, caller) = self.account_and_device(&token)?;
+        let upload = request
+            .into_inner()
+            .upload
+            .ok_or_else(|| Status::invalid_argument("upload is required"))?;
+
+        let mut tx = self.begin().await?;
+        let removed = account_key::replace(&mut tx, user_id, &caller, &upload).await?;
+        // Messaging knows a removed device by its marker alone. Before the commit, as in
+        // `recover_account`: if the store fails, the rows stay and the words work again at once.
+        auth_core::mark_account_devices_revoked(&self.context.to_app_context(), &removed)
+            .await
+            .map_err(app_error_to_status)?;
+        tx.commit()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+
+        tracing::info!(
+            caller_hash = %construct_config::log_id(user_id),
+            removed = removed.len(),
+            "Account key replaced",
+        );
+        Ok(Response::new(proto::ReplaceAccountKeyResponse {}))
+    }
+}
+
+impl IdentityGrpcService {
+    /// Whose token it is: the account and the device.
+    fn account_and_device(&self, token: &str) -> Result<(uuid::Uuid, String), Status> {
+        let claims = self
+            .context
+            .auth_manager
+            .verify_access(token)
+            .map_err(|_| Status::unauthenticated("invalid access token"))?;
+        let user_id = uuid::Uuid::parse_str(&claims.sub)
+            .map_err(|_| Status::internal("invalid user id in token"))?;
+        let device_id = claims
+            .device_id
+            .ok_or_else(|| Status::failed_precondition("token names no device"))?;
+        Ok((user_id, device_id))
+    }
+
+    async fn begin(&self) -> Result<sqlx::Transaction<'_, sqlx::Postgres>, Status> {
+        self.context
+            .db_pool
+            .begin()
+            .await
+            .map_err(|e| Status::internal(e.to_string()))
     }
 }
 

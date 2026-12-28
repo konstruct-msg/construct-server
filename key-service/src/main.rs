@@ -34,7 +34,7 @@ use tracing::{info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use construct_server_shared::clients::notification::NotificationClient;
-use construct_server_shared::shared::proto::core::v1::CryptoSuite;
+use construct_server_shared::shared::proto::core::v1::{AccountKey, AccountKeyRoot, CryptoSuite};
 use construct_server_shared::shared::proto::services::v1::{
     self as proto, SendBlindNotificationRequest, SendKeyRotationWakeRequest,
     key_service_server::{KeyService, KeyServiceServer},
@@ -433,6 +433,37 @@ struct KeyGrpcService {
     context: Arc<KeyServiceContext>,
 }
 
+impl KeyGrpcService {
+    /// One more read in this bucket, or a refusal. Fails closed: with Redis away nobody is counted,
+    /// and what this protects, the one-time keys first, does not come back.
+    async fn count_against(&self, bucket: &str) -> Result<(), Status> {
+        const LUA: &str = r#"
+            local count = redis.call('INCR', KEYS[1])
+            if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
+            return count
+        "#;
+        let mut redis = self.context.redis.clone();
+        let count: i64 = redis::Script::new(LUA)
+            .key(bucket)
+            .arg(60i64)
+            .invoke_async(&mut redis)
+            .await
+            .map_err(|e| {
+                tracing::warn!(
+                    error = %e,
+                    "Redis unavailable for bundle rate-limit — failing closed",
+                );
+                Status::unavailable("Service temporarily unavailable")
+            })?;
+        if count > BUNDLE_RATE_LIMIT_PER_MIN {
+            return Err(Status::resource_exhausted(
+                "Too many bundle requests — try again later",
+            ));
+        }
+        Ok(())
+    }
+}
+
 #[tonic::async_trait]
 impl KeyService for KeyGrpcService {
     // =========================================================================
@@ -469,32 +500,7 @@ impl KeyService for KeyGrpcService {
         // device where the token names one and per client IP otherwise. Prevents OTPK exhaustion.
         // See `bundle_rate_key` for why the device claim — and only the claim — is safe here.
         // Fails closed: Redis unavailable → deny (OTPK exhaustion safety).
-        {
-            const LUA: &str = r#"
-                local count = redis.call('INCR', KEYS[1])
-                if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-                return count
-            "#;
-            let mut redis = self.context.redis.clone();
-            let rate_key = &rate_bucket;
-            let count: i64 = redis::Script::new(LUA)
-                .key(rate_key)
-                .arg(60i64)
-                .invoke_async(&mut redis)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(
-                        error = %e,
-                        "Redis unavailable for bundle rate-limit — failing closed",
-                    );
-                    Status::unavailable("Service temporarily unavailable")
-                })?;
-            if count > BUNDLE_RATE_LIMIT_PER_MIN {
-                return Err(Status::resource_exhausted(
-                    "Too many bundle requests — try again later",
-                ));
-            }
-        }
+        self.count_against(&rate_bucket).await?;
 
         // `consume_otpk` was resolved above (caller opt-out / self-fetch / hourly drain
         // throttle — see `resolve_otpk_consumption`). Above the drain threshold we DEGRADE
@@ -1133,32 +1139,7 @@ impl KeyService for KeyGrpcService {
         }
 
         // Per-target rate limit (same bucketing as the single-bundle path).
-        {
-            const LUA: &str = r#"
-                local count = redis.call('INCR', KEYS[1])
-                if count == 1 then redis.call('EXPIRE', KEYS[1], ARGV[1]) end
-                return count
-            "#;
-            let mut redis = self.context.redis.clone();
-            let rate_key = &rate_bucket;
-            let count: i64 = redis::Script::new(LUA)
-                .key(rate_key)
-                .arg(60i64)
-                .invoke_async(&mut redis)
-                .await
-                .map_err(|e| {
-                    tracing::warn!(
-                        error = %e,
-                        "Redis unavailable for bundle rate-limit — failing closed",
-                    );
-                    Status::unavailable("Service temporarily unavailable")
-                })?;
-            if count > BUNDLE_RATE_LIMIT_PER_MIN {
-                return Err(Status::resource_exhausted(
-                    "Too many bundle requests — try again later",
-                ));
-            }
-        }
+        self.count_against(&rate_bucket).await?;
 
         // `consume_otpk` was resolved above (same rules as the single-bundle path); above
         // the drain threshold we degrade to SPK-only instead of rejecting — see there for
@@ -1172,6 +1153,12 @@ impl KeyService for KeyGrpcService {
         } else {
             Some(req.device_ids.as_slice())
         };
+
+        // Before the devices: replaced in between, the key shows as a hint that differs from what
+        // `GetAccountKey` answers, and not as a device the new key did not sign.
+        let account_key = core::account_key_hint(&self.context.db, &req.user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
 
         let core::PreKeyBundleSet {
             bundles,
@@ -1301,7 +1288,60 @@ impl KeyService for KeyGrpcService {
             // The account's device set, not "the devices this call happened to build bundles
             // for". A caller prunes against this and only this — §A.3.
             active_devices,
+            account_key: account_key.map(|key| proto::AccountKeyHint {
+                generation: key.generation,
+                fingerprint: key.fingerprint.to_vec(),
+            }),
         }))
+    }
+
+    /// The account's key and every signature between it and the account's devices. For whoever may
+    /// read the devices' own keys, and counted like them, in a bucket of its own.
+    async fn get_account_key(
+        &self,
+        request: Request<proto::GetAccountKeyRequest>,
+    ) -> Result<Response<proto::GetAccountKeyResponse>, Status> {
+        let user_id = uuid::Uuid::parse_str(&request.get_ref().user_id)
+            .map_err(|_| Status::invalid_argument("user_id is not an account id"))?;
+        let bucket = bundle_rate_key(
+            &request,
+            &self.context.auth,
+            &extract_client_ip(request.metadata()),
+            &user_id.to_string(),
+        );
+        self.count_against(&format!("{bucket}:account_key")).await?;
+
+        let listing = core::account_key_listing(&self.context.db, user_id)
+            .await
+            .map_err(|e| Status::internal(e.to_string()))?;
+        Ok(Response::new(match listing {
+            Some(listing) => proto_account_key(listing),
+            None => proto::GetAccountKeyResponse::default(),
+        }))
+    }
+}
+
+fn proto_account_key(listing: core::AccountKeyListing) -> proto::GetAccountKeyResponse {
+    proto::GetAccountKeyResponse {
+        key: Some(AccountKey {
+            generation: listing.generation,
+            public_key: listing.public_key,
+            root: listing
+                .root
+                .map(|(recovery_public, signature)| AccountKeyRoot {
+                    recovery_public,
+                    signature,
+                }),
+        }),
+        devices: listing
+            .devices
+            .into_iter()
+            .map(|device| proto::AccountKeyMember {
+                device_id: device.device_id,
+                signed_by_account: device.signed_by_account,
+                signs_account: device.signs_account,
+            })
+            .collect(),
     }
 }
 
@@ -1821,5 +1861,43 @@ mod otpk_supply_decision_tests {
         assert!(prekeys_run_low(Some(0)));
         assert!(prekeys_run_low(Some(LOW_PREKEY_THRESHOLD - 1)));
         assert!(!prekeys_run_low(Some(LOW_PREKEY_THRESHOLD)));
+    }
+}
+
+#[cfg(test)]
+mod account_key_tests {
+    use super::*;
+
+    /// Swapped, the two signatures of a device would read as a device nobody signed.
+    #[test]
+    fn a_listing_is_answered_with_each_signature_in_its_place() {
+        let answer = proto_account_key(core::AccountKeyListing {
+            generation: 3,
+            public_key: vec![1],
+            root: Some((vec![2], vec![3])),
+            devices: vec![core::SignedDevice {
+                device_id: "a".into(),
+                signed_by_account: Some(vec![4]),
+                signs_account: Some(vec![5]),
+            }],
+        });
+        assert_eq!(
+            answer,
+            proto::GetAccountKeyResponse {
+                key: Some(AccountKey {
+                    generation: 3,
+                    public_key: vec![1],
+                    root: Some(AccountKeyRoot {
+                        recovery_public: vec![2],
+                        signature: vec![3],
+                    }),
+                }),
+                devices: vec![proto::AccountKeyMember {
+                    device_id: "a".into(),
+                    signed_by_account: Some(vec![4]),
+                    signs_account: Some(vec![5]),
+                }],
+            }
+        );
     }
 }
