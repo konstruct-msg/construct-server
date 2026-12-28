@@ -115,30 +115,41 @@ async fn a_lifted_flag_can_be_earned_again() {
 }
 
 /// The ban names one device, and the account's other one is as banned, also where it was already
-/// remembered as flagged. Lifting it through either device frees both. Mutations: write the cache
-/// for the named device only; lift the named device's row only; clear its cache only.
+/// remembered as flagged. So is a device linked after the ban, which no cache has heard of. Lifting
+/// it through any of them frees all. Mutations: write the cache for the named device only; ask the
+/// cache only; lift the named device's row only; clear its cache only.
 #[tokio::test]
 #[serial]
 async fn a_ban_and_its_lifting_cover_the_account() {
     let Some((s, _)) = sentinel().await else {
         return;
     };
-    let people = People::new(&s, 3).await;
-    let (named, sibling) = (&people.devices[0], &people.devices[1]);
+    let people = People::new(&s, 4).await;
+    let (named, sibling, linked) = (&people.devices[0], &people.devices[1], &people.devices[6]);
 
     report(&s, &people.devices[2..5], sibling, "scam").await;
     let flagged = level(&s, sibling).await;
     s.set_banned(named, "threats").await.unwrap();
     let banned = (level(&s, named).await, level(&s, sibling).await);
     let row = listed(&s, sibling).await;
+    sqlx::query("UPDATE devices SET user_id = $1 WHERE device_id = $2")
+        .bind(people.accounts[0])
+        .bind(linked)
+        .execute(&s.db)
+        .await
+        .unwrap();
+    let linked_later = level(&s, linked).await;
 
     s.clear_ban(sibling).await.unwrap();
     let lifted = (level(&s, named).await, level(&s, sibling).await);
+    let linked_after = level(&s, linked).await;
     let named_after = listed(&s, named).await;
 
     people.forget(&s).await;
     assert_eq!(flagged, TrustLevel::Flagged);
     assert_eq!(banned, (TrustLevel::Banned, TrustLevel::Banned));
+    assert_eq!(linked_later, TrustLevel::Banned);
+    assert_eq!(linked_after, TrustLevel::New);
     let row = row.expect("the sibling has reports of its own");
     assert!(row.is_banned && row.banned_at.is_some());
     assert_eq!(row.ban_reason.as_deref(), Some("threats"));
