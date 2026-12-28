@@ -163,6 +163,7 @@ async fn a_join_with_wrong_keys_is_neither_stored_nor_approved() {
                 proto::ApproveJoinRequestRequest {
                     pending_device_id: offer.id.clone(),
                     crypto_suite: String::new(),
+                    approver_proof: Vec::new(),
                 },
             ))
             .await
@@ -193,6 +194,7 @@ async fn a_join_with_wrong_keys_is_neither_stored_nor_approved() {
             proto::ApproveJoinRequestRequest {
                 pending_device_id: right.id.clone(),
                 crypto_suite: suite,
+                approver_proof: Vec::new(),
             },
         )
     };

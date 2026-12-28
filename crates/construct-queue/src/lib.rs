@@ -23,7 +23,7 @@ pub use pow::PowChallengeRecord;
 pub use push_outstanding::{PUSH_OUTSTANDING_TTL_SECONDS, push_outstanding_key};
 use scope::delivery_scope;
 pub use tokens::{
-    BlocklistStanding, blocklist_standing, invalidated_token_key, revoked_device_key,
+    BlocklistStanding, LinkIssuer, blocklist_standing, invalidated_token_key, revoked_device_key,
 };
 
 /// How long a message may sit in a mailbox: the hourly age sweep
@@ -185,19 +185,23 @@ impl MessageQueue {
     // Device Link Tokens
     // =========================================================================
 
-    pub async fn store_device_link_token(&mut self, token: &str, user_id: &str) -> Result<()> {
+    pub async fn store_device_link_token(
+        &mut self,
+        token: &str,
+        issuer: &LinkIssuer,
+    ) -> Result<()> {
         tokens::TokenManager::new(&mut self.client)
-            .store_device_link_token(token, user_id)
+            .store_device_link_token(token, issuer)
             .await
     }
 
-    pub async fn consume_device_link_token(&mut self, token: &str) -> Result<Option<String>> {
+    pub async fn consume_device_link_token(&mut self, token: &str) -> Result<Option<LinkIssuer>> {
         tokens::TokenManager::new(&mut self.client)
             .consume_device_link_token(token)
             .await
     }
 
-    pub async fn peek_device_link_token(&mut self, token: &str) -> Result<Option<String>> {
+    pub async fn peek_device_link_token(&mut self, token: &str) -> Result<Option<LinkIssuer>> {
         tokens::TokenManager::new(&mut self.client)
             .peek_device_link_token(token)
             .await
@@ -253,15 +257,19 @@ impl MessageQueue {
             .await
     }
 
-    pub async fn store_join_approved(&mut self, pending_device_id: &str) -> Result<()> {
+    pub async fn store_join_approved(
+        &mut self,
+        pending_device_id: &str,
+        approver_proof: &[u8],
+    ) -> Result<()> {
         tokens::TokenManager::new(&mut self.client)
-            .store_join_approved(pending_device_id)
+            .store_join_approved(pending_device_id, approver_proof)
             .await
     }
 
-    pub async fn is_join_approved(&mut self, pending_device_id: &str) -> Result<bool> {
+    pub async fn join_approval(&mut self, pending_device_id: &str) -> Result<Option<Vec<u8>>> {
         tokens::TokenManager::new(&mut self.client)
-            .is_join_approved(pending_device_id)
+            .join_approval(pending_device_id)
             .await
     }
 

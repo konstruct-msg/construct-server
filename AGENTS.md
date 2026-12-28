@@ -89,6 +89,14 @@ Send: `XADD delivery:offline:{user}:{device}` for each device (and `delivery:off
   `GETDEL`, never separate GET and DEL (a mutex covers one process only).
   A waiting join request is not replaced: the same bytes again, or `ALREADY_EXISTS`.
   `ApproveJoinRequest` returns no tokens; the joined device has its own key to sign in with.
+- A device joins an account only through `let_in`: the device whose code or whose approval lets it
+  in must be an active device of that account at that moment. A link token names its device.
+- An account's key (`account_key.rs`, migration 083): the first one is taken once
+  (`PublishAccountKey`), the next one by the phrase with the devices that stay
+  (`ReplaceAccountKey`), which takes the rest off, the primary one too. Every signature is checked
+  before it is stored; clients check them again. What changes the key or takes devices off in bulk
+  holds the account's row first (`construct_db::lock_account`).
+  `decisions/the-account-key-is-made-passed-and-replaced.md`.
 - Recovery setup and claims require the 1984-byte hybrid key and both signatures;
   no Ed25519-only setup, challenge verifier or calendar gate. Stored
   `recovery_public_key` stays 32 bytes and names the account address. A legacy row

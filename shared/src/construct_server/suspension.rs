@@ -30,7 +30,9 @@ const OPEN: &[&str] = &[
     "DeviceService/GetDeviceLinkResult",
     "DeviceService/InitiateDeviceLink",
     "DeviceService/ListDevices",
+    "DeviceService/PublishAccountKey",
     "DeviceService/PublishDeviceCertificate",
+    "DeviceService/ReplaceAccountKey",
     "DeviceService/RevokeDevice",
     "DeviceService/SetDeviceMetadata",
     "DeviceService/UnregisterPushToken",
@@ -51,6 +53,7 @@ const OPEN: &[&str] = &[
     "UserService/UnblockUser",
     "InviteService/RevokeInvite",
     // Keys others write to it with, and the check of a contact it has.
+    "KeyService/GetAccountKey",
     "KeyService/GetIdentityKey",
     "KeyService/GetPreKeyCount",
     "KeyService/GetSignedPreKeyAge",

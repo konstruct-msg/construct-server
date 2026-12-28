@@ -2,6 +2,7 @@ syntax = "proto3";
 
 package shared.proto.services.v1;
 
+import "core/crypto.proto";
 import "core/identity.proto";
 
 // AuthService - Authentication & session management
@@ -106,6 +107,27 @@ service DeviceService {
   // not verify the signature — the peers do, and a certificate the server drops or alters reads
   // to them as an unsigned device, the safe side.
   rpc PublishDeviceCertificate(PublishDeviceCertificateRequest) returns (PublishDeviceCertificateResponse);
+
+  // PublishAccountKey - The account's first key, or more of what belongs to the key it has: a
+  // signature over a device, the caller's own over the key, the phrase's over the key.
+  // Authenticated. Nothing here takes a device off or changes the key. The same request again is
+  // answered as the first one was.
+  //   ALREADY_EXISTS       the account has another key: read it (KeyService.GetAccountKey)
+  //   FAILED_PRECONDITION  a device named is not an active device of the account: list again
+  //   INVALID_ARGUMENT     a signature does not hold, or a first key came without the caller's two
+  //   PERMISSION_DENIED    the phrase is not this account's
+  rpc PublishAccountKey(PublishAccountKeyRequest) returns (PublishAccountKeyResponse);
+
+  // ReplaceAccountKey - A new key in place of the one there is, signed by the phrase, and with it
+  // the devices that stay: exactly those the upload signs. Every other one is taken off the
+  // account in the same transaction, the primary one too; the caller is then the primary device.
+  // Authenticated, for any device of the account: a person whose phone was stolen has another one.
+  // The same request again is answered as the first one was.
+  //   FAILED_PRECONDITION  not the next generation, or a device named is not an active one of the
+  //                        account, or the account has no recovery key: list again
+  //   INVALID_ARGUMENT     the phrase, the caller's membership or a signature is missing or wrong
+  //   PERMISSION_DENIED    the phrase is not this account's
+  rpc ReplaceAccountKey(ReplaceAccountKeyRequest) returns (ReplaceAccountKeyResponse);
 
   // =========================================================================
   // Device Linking
@@ -380,6 +402,36 @@ message PublishDeviceCertificateRequest {
 message PublishDeviceCertificateResponse {
   bool success = 1;
 }
+
+// AccountKeyUpload - What construct-core gives to upload (`AccountKeyUpload` there)
+message AccountKeyUpload {
+  shared.proto.core.v1.AccountKey key = 1;
+
+  // The account key over each device: "this device is mine"
+  repeated AccountKeySignature devices = 2;
+
+  // The calling device over the account key: "this is my account". Hybrid, 3373 bytes.
+  optional bytes membership = 3;
+}
+
+message AccountKeySignature {
+  string device_id = 1;
+
+  // Hybrid signature, 3373 bytes
+  bytes signature = 2;
+}
+
+message PublishAccountKeyRequest {
+  AccountKeyUpload upload = 1;
+}
+
+message PublishAccountKeyResponse {}
+
+message ReplaceAccountKeyRequest {
+  AccountKeyUpload upload = 1;
+}
+
+message ReplaceAccountKeyResponse {}
 
 // SetDeviceMetadataResponse - Stored
 message SetDeviceMetadataResponse {
@@ -928,6 +980,11 @@ message CheckJoinRequestStatusResponse {
 
   // Populated only when status == APPROVED
   optional AuthTokensResponse tokens = 2;
+
+  // What the approving device answered to the secret in this device's code
+  // (ApproveJoinRequestRequest.approver_proof). Empty when it answered nothing. The new device gives
+  // it to construct-core `check_approver` with its account's devices, and learns which one let it in.
+  bytes approver_proof = 3;
 }
 
 // ApproveJoinRequestRequest - Phone approves the TUI device
@@ -937,6 +994,12 @@ message ApproveJoinRequestRequest {
 
   // Crypto suite to assign (e.g., "Curve25519+Ed25519")
   string crypto_suite = 2;
+
+  // Proof that the approver read the new device's code: HMAC-SHA256 keyed by the secret in it over
+  // the fingerprint of the approver's keys, construct-core `device_link_key_proof`, 32 bytes. The
+  // server cannot check it, it never sees the secret: it hands it on for as long as the approval
+  // stands. Empty when the code had no secret.
+  bytes approver_proof = 3;
 }
 
 // ============================================================================

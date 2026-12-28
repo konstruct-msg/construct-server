@@ -168,3 +168,30 @@ enum KeyRotationReason {
   // Reserved for future reasons
   reserved 5 to 15;
 }
+
+// AccountKey - The one key of an account, on every device of it. Public half only.
+//
+// It signs the account's devices, and they sign it back: construct-server-trust `account_key` is
+// the format, conformance/knst_account_key.json the vectors, construct-docs
+// decisions/the-account-key-is-made-passed-and-replaced.md the reasons. The account id that is
+// signed is the id this server gives, letter for letter.
+message AccountKey {
+  // 1 for the account's first key, one more each time it is replaced. There is no 0.
+  uint32 generation = 1;
+
+  // Ed25519 ‖ ML-DSA-65, 1984 bytes
+  bytes public_key = 2;
+
+  // The recovery phrase over this key. Absent until a person had the words at hand; always there
+  // from generation 2 on.
+  optional AccountKeyRoot root = 3;
+}
+
+message AccountKeyRoot {
+  // The recovery public key, hybrid, 1984 bytes. Its Ed25519 half is the account's address: a
+  // reader compares it with the address it knows, and believes nothing if it knows none.
+  bytes recovery_public = 1;
+
+  // Hybrid signature, 3373 bytes
+  bytes signature = 2;
+}

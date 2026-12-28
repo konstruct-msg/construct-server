@@ -12,6 +12,7 @@
 // Client auth/user/invite are gRPC only (port 50051).
 // ============================================================================
 
+mod account_key;
 mod auth_rpc;
 mod context;
 mod device_link_rpc;

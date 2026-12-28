@@ -35,8 +35,8 @@ use base64::{Engine as _, engine::general_purpose::STANDARD as BASE64};
 use zeroize::Zeroizing;
 
 pub use construct_server_trust::{
-    Delegation, KID_LEN, Kid, Purpose, SENDER_CERT_MAX_LIFETIME_SECS, fingerprint, kid_of,
-    kt_head_body, recovery, sender_cert_body, server_signable,
+    Delegation, KID_LEN, Kid, Purpose, SENDER_CERT_MAX_LIFETIME_SECS, account_key, fingerprint,
+    kid_of, kt_head_body, recovery, sender_cert_body, server_signable,
 };
 
 use crate::pqc::hybrid::{
