@@ -70,7 +70,7 @@ services:
 
   postgres:
     logging: *logging
-    image: postgres:16-alpine
+    image: postgres:16.14-alpine@sha256:e013e867e712fec275706a6c51c966f0bb0c93cfa8f51000f85a15f9865a28cb
     container_name: construct-postgres
     restart: unless-stopped
     command: >
@@ -129,7 +129,7 @@ services:
   # any eviction or sustained memory pressure is a signal, not routine.
   redis:
     logging: *logging
-    image: redis:7-alpine
+    image: redis:7.4.9-alpine@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
     container_name: construct-redis
     restart: unless-stopped
     # ── Memory fence under `maxmemory` ────────────────────────────────────────
@@ -547,7 +547,7 @@ services:
   # UDP neither form gets through (construct-docs decisions/quic-plain-vs-obfuscated.md).
   quic:
     logging: *logging
-    image: ghcr.io/konstruct-msg/construct-transport:latest
+    image: ghcr.io/konstruct-msg/construct-transport:sha-8b0f18a@sha256:f325c3cda825d55f9d4f5c62f4766cbc48392578ee357d8596ae3ded01b041ea
     restart: unless-stopped
     # Host networking: quinn binds the host UDP/443 socket directly, bypassing Docker's UDP
     # port-publishing (docker-proxy + nf_conntrack). Docker's UDP NAT breaks long-lived QUIC —

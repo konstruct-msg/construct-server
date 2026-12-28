@@ -97,6 +97,8 @@ jobs:
       - run: python3 scripts/check-log-retention.py
       - run: python3 scripts/check-caddy-logs.py
       - run: python3 scripts/check-caddy-streams.py
+      - run: python3 -B scripts/test-image-pins.py
+      - run: python3 scripts/check-image-pins.py
       - run: bash scripts/test-wait-for-command.sh
       - run: GIT_DIR=.git GIT_WORK_TREE="$PWD" bash scripts/test-mutate-package.sh
       - name: Test Prometheus alert rules
@@ -195,7 +197,7 @@ jobs:
     # wait for both. Measured 2026-12-07: audit 150–210 s on the critical path of every run.
     services:
       postgres:
-        image: postgres:16
+        image: postgres:16.14-alpine@sha256:e013e867e712fec275706a6c51c966f0bb0c93cfa8f51000f85a15f9865a28cb
         env:
           POSTGRES_USER: postgres
           POSTGRES_PASSWORD: postgres
@@ -209,7 +211,7 @@ jobs:
           --health-retries 5
 
       redis:
-        image: redis:7
+        image: redis:7.4.9-alpine@sha256:6ab0b6e7381779332f97b8ca76193e45b0756f38d4c0dcda72dbb3c32061ab99
         ports:
           # A non-default host port catches fixtures that ignore the test URL.
           - 16379:6379

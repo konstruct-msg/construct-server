@@ -54,7 +54,7 @@
 
 services:
   quic-probe:
-    image: ghcr.io/konstruct-msg/construct-transport:latest
+    image: ghcr.io/konstruct-msg/construct-transport:sha-8b0f18a@sha256:f325c3cda825d55f9d4f5c62f4766cbc48392578ee357d8596ae3ded01b041ea
     container_name: construct-quic-probe
     # Not `unless-stopped`. An experiment that survives a reboot is a second public QUIC endpoint
     # nobody remembers deploying.
