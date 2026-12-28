@@ -143,7 +143,8 @@ groups:
           summary: "A user was reported ({{ $labels.source }})"
           description: >
             source=profile: the report is the newest row of `spam_reports`; three reports
-            from two devices flag the reported device, five from three ban it.
+            from two devices flag the reported device. Nothing bans by itself: a ban is the
+            operator's, in construct-admin, and covers the whole account.
             source=contact_request: the newest rows, one for each device of the reported
             account; nothing is flagged or banned automatically.
 

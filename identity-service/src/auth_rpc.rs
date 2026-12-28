@@ -338,7 +338,10 @@ impl AuthService for IdentityGrpcService {
         if standing == Standing::Revoked {
             return Ok(Response::new(proto::VerifyTokenResponse::default()));
         }
-        standing.into_result()?;
+        // A banned account's token is as valid as any: what the ban closes is not asked here.
+        if standing != Standing::Suspended {
+            standing.into_result()?;
+        }
 
         Ok(Response::new(proto::VerifyTokenResponse {
             valid: true,

@@ -464,6 +464,22 @@ enum DeviceRefusal {
   DEVICE_REFUSAL_NOT_FOUND = 2;
 }
 
+// AccountRefusal - why the server refused what this account asked, while its session is good.
+//
+// Carried on a FAILED_PRECONDITION status, as the decimal number of the value in the trailing
+// metadata key `construct-account-refusal`. Not UNAUTHENTICATED and not PERMISSION_DENIED: nothing
+// is wrong with the token, and a client must neither renew it nor erase anything.
+enum AccountRefusal {
+  ACCOUNT_REFUSAL_UNSPECIFIED = 0;
+
+  // The operator banned the account. It still receives, and may leave, export and delete itself;
+  // whatever reaches another person is refused, on every device it has. A sealed send names no
+  // account, so the server cannot refuse one: a client that is told this closes sending itself,
+  // and says why. The operator can lift it. SentinelService.GetTrustStatus answers the same
+  // question (TRUST_LEVEL_BANNED) without a refused call.
+  ACCOUNT_REFUSAL_SUSPENDED = 1;
+}
+
 // UpdatePushTokenRequest - Update push token
 message UpdatePushTokenRequest {
   // Device ID
