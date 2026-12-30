@@ -169,6 +169,9 @@ impl KeyServiceContext {
                     not_after = signer.not_after(),
                     "delegated hybrid key loaded — KT tree heads carry the hybrid signature too"
                 );
+                construct_metrics::SERVER_KEY_DELEGATION_END_SECONDS
+                    .with_label_values(&[signer.purpose().name()])
+                    .set(signer.not_after() as f64);
                 Some(Arc::new(signer))
             }
             Ok(None) => {

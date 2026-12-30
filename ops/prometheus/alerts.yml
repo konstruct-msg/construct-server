@@ -422,6 +422,47 @@ groups:
             relay: its host's renewal script copies the cert for coturn and signals it.
             Check `certbot renew --dry-run` on the relay's host.
 
+  # ── Server keys ──────────────────────────────────────────────────────────────
+  #
+  # The keys that sign sender certificates and KT tree heads work for 90 days, on a delegation
+  # signed by hand with the offline root. Nothing fails when it ends: the services go on with the
+  # Ed25519 signature alone, so without these rules only an error in a log would say it. The
+  # summary is all the phone shows, so it says what to do. Vault todo 479.
+  - name: server_keys
+    rules:
+      # 14 days: the ceremony needs its operator, and a new delegation is served for two days
+      # before the first signature with its key.
+      - alert: ServerKeyDelegationEndsSoon
+        expr: construct_server_key_delegation_end_seconds - time() < 14 * 86400
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Server key {{ $labels.purpose }}: {{ $value | humanizeDuration }} left, renew it with the offline root"
+          description: >
+            Section 4 of the ceremony manual (vault, server-root-key-ceremony): a new key, a
+            delegation from the offline root, two days of serving it, then the new key in app.env and
+            `up -d --force-recreate identity key`. The alert ends when the service signs with
+            the renewed key, not when the file is in place.
+
+      # Without this the rule above would go quiet together with the key it watches. A deployment
+      # that never had a key has no series and hears nothing; after a deliberate removal it
+      # stops by itself in seven days.
+      - alert: ServerKeyDelegationGone
+        expr: >
+          last_over_time(construct_server_key_delegation_end_seconds[7d])
+            unless construct_server_key_delegation_end_seconds
+        for: 1h
+        labels:
+          severity: warning
+        annotations:
+          summary: "Server key {{ $labels.purpose }} is no longer loaded, {{ $labels.job }} signs with Ed25519 only"
+          description: >
+            {{ $labels.job }} had a delegated hybrid key within the last seven days and has none
+            now. `docker logs construct-{{ $labels.job }}-1 | grep -i "delegated"` says why: the
+            SERVER_TRUST_*_KEY line is missing from app.env, or the delegation of that key is
+            missing from /opt/construct/server-trust.
+
   # ── Cutover gates: the conditions the hardening ladder flips on ─────────────
   #
   # Each rung of decisions/harden-in-place-execution-plan.md is gated on a number,
