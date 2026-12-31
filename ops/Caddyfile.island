@@ -29,13 +29,8 @@
 	}
 }
 
-# See ops/Caddyfile: flush_interval -1 only on MessageStream, not unary.
+# See ops/Caddyfile: no flush_interval, streams included.
 (messaging_grpc) {
-	handle /shared.proto.services.v1.MessagingService/MessageStream {
-		reverse_proxy h2c://messaging:50053 {
-			flush_interval -1
-		}
-	}
 	handle /shared.proto.services.v1.MessagingService/* {
 		reverse_proxy h2c://messaging:50053
 	}

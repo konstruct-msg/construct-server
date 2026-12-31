@@ -2,7 +2,8 @@
 """Exercise both Caddy ingress paths against loopback gRPC responders.
 
 Requires caddy, openssl, protoc and Python with grpcio and protobuf.
-The default responders echo the destination and method. Use --handlers to test
+The default responders echo the destination and method, and refuse when asked to: every refusal
+must arrive with its status. Use --handlers to test
 the Rust binaries with generated clients against disposable local databases.
 Use --silent (about 70 s) to hold a MessageStream whose client says nothing: Caddy
 2.11.6 began to end such a request after a minute (vault task 390).
@@ -15,6 +16,7 @@ import socket
 import subprocess
 import threading
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
@@ -48,6 +50,7 @@ INTERNAL = {
 }
 STREAM = "/shared.proto.services.v1.MessagingService/MessageStream"
 HOLD = 68  # seconds: past the one-minute default
+REFUSALS = 500  # per service and port; `flush_interval -1` lost 1–2% of them
 OPTIONS = (("grpc.enable_http_proxy", 0),)
 
 
@@ -87,6 +90,8 @@ class Responder(grpc.GenericRpcHandler):
         _, method = self.routes[path]
 
         def echo(request, context):
+            if request == b"refuse":
+                context.abort(grpc.StatusCode.UNAUTHENTICATED, "refused")
             if method.client_streaming and list(request) != [b""]:
                 context.abort(grpc.StatusCode.INVALID_ARGUMENT, "expected one request")
             reply = (self.owner + path).encode()
@@ -217,6 +222,29 @@ def check_routes(name, port, channel, routes, direct, clients):
     print(f"{name} {port}: {len(routes) - blocked} forwarded, {blocked} rejected", flush=True)
 
 
+def check_refusals(name, port, channel, routes):
+    """A refusal is headers alone, and its status must survive the proxy every time."""
+    unary = {
+        owner: path
+        for path, (owner, method) in routes.items()
+        if kind(method) == "unary_unary" and route_status(name, owner, method) is None
+    }
+
+    def refusal(path):
+        try:
+            channel.unary_unary(path)(b"refuse", timeout=5)
+        except grpc.RpcError as error:
+            return error.code().name
+        return "OK"
+
+    with ThreadPoolExecutor(16) as pool:
+        for path in unary.values():
+            got = Counter(pool.map(refusal, [path] * REFUSALS))
+            if got != {"UNAUTHENTICATED": REFUSALS}:
+                raise AssertionError(f"{name} {port} {path}: {REFUSALS} refusals came as {dict(got)}")
+    print(f"{name} {port}: {len(unary)} x {REFUSALS} refusals kept their status", flush=True)
+
+
 class Silent(grpc.GenericRpcHandler):
     """Answers MessageStream at once, and again after HOLD without a word from the client."""
 
@@ -244,6 +272,8 @@ def held(channel):
     try:
         for reply in channel.stream_stream(STREAM)(requests(), timeout=HOLD + 15):
             replies.append(reply)
+            if len(replies) == 1 and time.monotonic() - start > 5:
+                return "first reply was held back"
     except grpc.RpcError as error:
         return f"{error.code().name} after {time.monotonic() - start:.0f} s, {len(replies)} replies"
     finally:
@@ -332,6 +362,8 @@ def main():
             with profile(tmp, name, targets) as channels:
                 for port, channel in channels.items():
                     check_routes(name, port, channel, routes, direct, clients)
+                    if not clients:
+                        check_refusals(name, port, channel, routes)
 
 
 if __name__ == "__main__":
