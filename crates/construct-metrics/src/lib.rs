@@ -103,6 +103,21 @@ pub static LOG_DEBUG_UNTIL_SECONDS: Lazy<prometheus::Gauge> = Lazy::new(|| {
     .expect("Failed to register LOG_DEBUG_UNTIL_SECONDS metric")
 });
 
+/// When the delegation of the hybrid key this process signs with ends (Unix seconds), by purpose.
+/// Set from the signer in memory, not from the files in `SERVER_TRUST_DIR`: a renewed delegation
+/// counts once the service signs with it. No series without a key. Read by
+/// `ServerKeyDelegationEndsSoon` and `ServerKeyDelegationGone` (ops/prometheus/alerts.yml), vault 479.
+pub static SERVER_KEY_DELEGATION_END_SECONDS: Lazy<GaugeVec> = Lazy::new(|| {
+    register_gauge_vec!(
+        opts!(
+            "construct_server_key_delegation_end_seconds",
+            "Unix time at which the delegation of the loaded hybrid signing key ends"
+        ),
+        &["purpose"]
+    )
+    .expect("Failed to register SERVER_KEY_DELEGATION_END_SECONDS metric")
+});
+
 pub static GATEWAY_SERVICE_HEALTH: Lazy<GaugeVec> = Lazy::new(|| {
     register_gauge_vec!(
         opts!(

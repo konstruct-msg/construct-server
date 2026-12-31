@@ -109,3 +109,92 @@ tests:
       - eval_time: 70m
         alertname: UserReported
         exp_alerts: []
+
+  # The test clock starts at 0, so the series is the end of the delegation counted from there:
+  # 1296000 is day 15, and the 14-day mark is crossed at 24h.
+  - name: A server key is announced 14 days before its delegation ends, until it is renewed
+    interval: 1m
+    input_series:
+      # Renewed at 27h: the service was recreated with a key delegated until day 105.
+      - series: 'construct_server_key_delegation_end_seconds{job="identity",instance="identity:8081",purpose="sender-cert"}'
+        values: '1296000x1619 9072000x200'
+      # Ends on day 90.
+      - series: 'construct_server_key_delegation_end_seconds{job="key",instance="key:8057",purpose="kt-head"}'
+        values: '7776000x1820'
+    alert_rule_test:
+      - eval_time: 24h
+        alertname: ServerKeyDelegationEndsSoon
+        exp_alerts: []
+      - eval_time: 26h
+        alertname: ServerKeyDelegationEndsSoon
+        exp_alerts:
+          - exp_labels:
+              job: identity
+              instance: identity:8081
+              purpose: sender-cert
+              severity: warning
+            exp_annotations:
+              summary: 'Server key sender-cert: 13d 22h 0m 0s left, renew it with the offline root'
+              description: >
+                Section 4 of the ceremony manual (vault, server-root-key-ceremony): a new key, a
+                delegation from the offline root, two days of serving it, then the new key in app.env and
+                `up -d --force-recreate identity key`. The alert ends when the service signs with
+                the renewed key, not when the file is in place.
+      - eval_time: 27h
+        alertname: ServerKeyDelegationEndsSoon
+        exp_alerts: []
+      - eval_time: 30h
+        alertname: ServerKeyDelegationGone
+        exp_alerts: []
+
+  - name: A server key that stops being loaded is reported, a key never configured is not
+    interval: 1m
+    input_series:
+      - series: 'up{job="identity",instance="identity:8081"}'
+        values: '1x11000'
+      # Loaded for the first hour, then the service came back without it.
+      - series: 'construct_server_key_delegation_end_seconds{job="key",instance="key:8057",purpose="kt-head"}'
+        values: '7776000x60 stale'
+    alert_rule_test:
+      - eval_time: 1h
+        alertname: ServerKeyDelegationGone
+        exp_alerts: []
+      # Not yet: a deploy recreates the containers.
+      - eval_time: 90m
+        alertname: ServerKeyDelegationGone
+        exp_alerts: []
+      - eval_time: 3h
+        alertname: ServerKeyDelegationGone
+        exp_alerts:
+          - exp_labels:
+              job: key
+              instance: key:8057
+              purpose: kt-head
+              severity: warning
+            exp_annotations:
+              summary: 'Server key kt-head is no longer loaded, key signs with Ed25519 only'
+              description: >
+                key had a delegated hybrid key within the last seven days and has none
+                now. `docker logs construct-key-1 | grep -i "delegated"` says why: the
+                SERVER_TRUST_*_KEY line is missing from app.env, or the delegation of that key is
+                missing from /opt/construct/server-trust.
+      # Still said on the seventh day.
+      - eval_time: 168h
+        alertname: ServerKeyDelegationGone
+        exp_alerts:
+          - exp_labels:
+              job: key
+              instance: key:8057
+              purpose: kt-head
+              severity: warning
+            exp_annotations:
+              summary: 'Server key kt-head is no longer loaded, key signs with Ed25519 only'
+              description: >
+                key had a delegated hybrid key within the last seven days and has none
+                now. `docker logs construct-key-1 | grep -i "delegated"` says why: the
+                SERVER_TRUST_*_KEY line is missing from app.env, or the delegation of that key is
+                missing from /opt/construct/server-trust.
+      # Seven days after the last sample.
+      - eval_time: 170h
+        alertname: ServerKeyDelegationGone
+        exp_alerts: []

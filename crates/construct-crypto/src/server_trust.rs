@@ -218,6 +218,11 @@ impl DelegatedSigner {
         Self::new(purpose, &seeds, &delegations, &roots_from_env()?).map(Some)
     }
 
+    /// What the key signs.
+    pub fn purpose(&self) -> Purpose {
+        self.purpose
+    }
+
     /// The id of the key, named in every signature it makes.
     pub fn kid(&self) -> Kid {
         self.kid
