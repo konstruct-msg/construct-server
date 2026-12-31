@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Caddy does not cut a stream because the client is silent.
+"""Caddy does not cut a stream because the client is silent, and does not lose a refusal.
 
 Since 2.11.6 Caddy ends a request whose body has brought nothing for a minute, unless
 `servers { timeouts { read_body_idle … } }` says otherwise. MessageStream is one long request in
@@ -9,6 +9,8 @@ which the client may say nothing for much longer: on 2026-12-22 both phones on a
 
 Reads the files (pre-push, CI):
   - every ops/Caddyfile* sets `read_body_idle` to at least an hour in its global options;
+  - no ops/Caddyfile* sets `flush_interval`: streams are forwarded at once without it, and with it
+    a refusal (headers only) sometimes reaches the client without its grpc-status;
   - every compose file, and the CI step that borrows the binary, names the same full Caddy release.
 
 What a silent stream really lives through is `scripts/test-rpc-routes.py --silent` (CI): run it
@@ -69,6 +71,8 @@ def static() -> list[str]:
         if seconds is None or seconds < LEAST:
             out.append(f"{path.relative_to(ROOT)}: `servers {{ timeouts {{ read_body_idle }} }}` is "
                        f"{'not set' if seconds is None else f'{seconds} s'}; a silent client is cut")
+        if re.search(r"\bflush_interval\b", caddy_logs.strip_comments(path.read_text(encoding="utf-8"))):
+            out.append(f"{path.relative_to(ROOT)}: `flush_interval` is set; refusals lose their grpc-status")
     tags = images()
     if not tags:
         out.append("no Caddy image found in the compose files or workflows")
@@ -83,12 +87,12 @@ def static() -> list[str]:
 def main() -> int:
     problems = static()
     if problems:
-        print("\n[caddy-streams] Caddy would cut a stream whose client is silent:\n")
+        print("\n[caddy-streams] Caddy would cut a silent stream or lose a refusal:\n")
         for p in problems:
             print("  " + p)
-        print("\n  See the `servers` block at the top of ops/Caddyfile.\n")
+        print("\n  See the `servers` block and the note above `(messaging_grpc)` in ops/Caddyfile.\n")
         return 1
-    print("[caddy-streams] silent clients keep their stream; Caddy release " + ", ".join(images()))
+    print("[caddy-streams] silent clients keep their stream, refusals their status; Caddy release " + ", ".join(images()))
     return 0
 
 

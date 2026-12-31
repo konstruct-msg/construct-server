@@ -51,22 +51,14 @@
 	}
 }
 
-# Unary gRPC must not use flush_interval -1. Immediate flush on a unary
-# response lets Caddy emit DATA with END_STREAM before tonic's trailers
-# (grpc-status). grpc-swift GRPCCore then reports "Server sent EOS alongside
-# a data frame, but server is only allowed to close by sending status and
-# trailers" and the real status is lost. Trailers-only errors (e.g. first
-# privacy_pass:missing_token) still parse; a retry that carries a body
-# (SendMessageResponse, or any unary OK) hits this.
-#
-# MessageStream is bidi and must flush immediately so HeartbeatAck is not
-# buffered. handle is first-match: MessageStream before the wildcard.
+# No `flush_interval` on any gRPC route. Caddy already forwards a response of unknown length at
+# once, which is every stream (MessageStream, Signal) and every unary answer with a body. What the
+# setting changes is an answer of length zero: a refusal, where tonic sends only headers with
+# grpc-status in them. Flushed early they leave without END_STREAM and the client loses the status:
+# 2% of refusals came as UNKNOWN "Stream removed" instead of UNAUTHENTICATED, none of 115k without
+# it (2026-12-31, Caddy 2.11.9). Checked by scripts/check-caddy-streams.py and, against a running
+# Caddy, scripts/test-rpc-routes.py.
 (messaging_grpc) {
-	handle /shared.proto.services.v1.MessagingService/MessageStream {
-		reverse_proxy h2c://messaging:50053 {
-			flush_interval -1
-		}
-	}
 	handle /shared.proto.services.v1.MessagingService/* {
 		reverse_proxy h2c://messaging:50053
 	}
@@ -188,9 +180,7 @@ ams.konstruct.cc {
 		reverse_proxy h2c://messaging:50053
 	}
 	handle /shared.proto.signaling.v1.SignalingService/* {
-		reverse_proxy h2c://signaling:50060 {
-			flush_interval -1
-		}
+		reverse_proxy h2c://signaling:50060
 	}
 
 	handle /federation/v1/* {
@@ -285,9 +275,7 @@ ams.konstruct.cc {
 		reverse_proxy h2c://messaging:50053
 	}
 	handle /shared.proto.signaling.v1.SignalingService/* {
-		reverse_proxy h2c://signaling:50060 {
-			flush_interval -1
-		}
+		reverse_proxy h2c://signaling:50060
 	}
 
 	handle /federation/v1/* {
