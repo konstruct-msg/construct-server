@@ -11,10 +11,10 @@ use construct_server_shared::metrics;
 use construct_server_shared::revocation::RevocationCheck;
 use construct_server_shared::shared::proto::services::v1 as services_proto;
 use construct_server_shared::shared::proto::signaling::v1::{
-    CallHangup, GetTurnCredentialsRequest, GetTurnCredentialsResponse, HangupReason,
-    IncomingCallNotification, InitiateCallRequest, InitiateCallResponse, RoutedWebRtcSignal,
-    SignalError, SignalErrorCode, SignalPong, SignalRequest, SignalResponse, WebRtcSignal,
-    signal_request, signal_response, signaling_service_server::SignalingService, web_rtc_signal,
+    GetTurnCredentialsRequest, GetTurnCredentialsResponse, HangupReason, IncomingCallNotification,
+    InitiateCallRequest, InitiateCallResponse, RoutedWebRtcSignal, SignalError, SignalErrorCode,
+    SignalPong, SignalRequest, SignalResponse, signal_request, signal_response,
+    signaling_service_server::SignalingService, web_rtc_signal,
 };
 
 use crate::forwarded::{ForwardedSignal, IncomingCall};
@@ -271,6 +271,49 @@ pub(crate) async fn forward_signals(
     }
 }
 
+/// One Signal stream from open to close. It is over when the app closes its side: a stream kept
+/// for its outbound half took the next ring as delivered, and no VoIP push woke the phone.
+///
+/// It takes back its own registration and no call. The app reopens the stream within a call when
+/// the network changes; a side that is really gone stops pinging, and `cleanup_pass` ends the call.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn run_stream<S>(
+    inbound: S,
+    registry: Arc<CallRegistry>,
+    rate_limiter: RateLimiter,
+    user_id: String,
+    device_id: String,
+    channel: tokio::sync::broadcast::Sender<ForwardedSignal>,
+    out_tx: tokio::sync::mpsc::Sender<Result<SignalResponse, Status>>,
+    signal_limiter: TokenBucket,
+    token: StreamToken,
+) where
+    S: tokio_stream::Stream<Item = Result<SignalRequest, Status>> + Unpin,
+{
+    // Ends with `channel`.
+    tokio::spawn(forward_signals(
+        channel.subscribe(),
+        out_tx.clone(),
+        token.clone(),
+    ));
+    serve_inbound(
+        inbound,
+        Arc::clone(&registry),
+        rate_limiter,
+        user_id.clone(),
+        device_id.clone(),
+        out_tx,
+        signal_limiter,
+        token,
+    )
+    .await;
+    registry
+        .unregister_user(&user_id, &device_id, &channel)
+        .await;
+
+    info!(user_hash = %construct_config::log_id(&user_id), "signal stream closed");
+}
+
 #[tonic::async_trait]
 impl SignalingService for SignalingServiceImpl {
     type SignalStream =
@@ -287,9 +330,8 @@ impl SignalingService for SignalingServiceImpl {
         let registry = Arc::clone(&self.registry);
         let rate_limiter = self.rate_limiter.clone();
 
-        let tx = registry.register_user(&user_id, &device_id).await;
+        let channel = registry.register_user(&user_id, &device_id).await;
         registry.touch_online(&user_id, &device_id).await;
-        let rx = tx.subscribe();
 
         info!(
             user_hash = %construct_config::log_id(&user_id),
@@ -310,63 +352,17 @@ impl SignalingService for SignalingServiceImpl {
             device_id: device_id.clone(),
         };
 
-        tokio::spawn(async move {
-            let user_id = user_id.clone();
-
-            let inbound_task = tokio::spawn(serve_inbound(
-                inbound,
-                Arc::clone(&registry),
-                rate_limiter,
-                user_id.clone(),
-                device_id.clone(),
-                out_tx.clone(),
-                signal_limiter,
-                token.clone(),
-            ));
-            let outbound_task = tokio::spawn(forward_signals(rx, out_tx.clone(), token));
-
-            let _ = tokio::join!(inbound_task, outbound_task);
-
-            registry.unregister_user(&user_id, &device_id).await;
-
-            if let Some(state) = registry
-                .call_ended_by_disconnect(&user_id, &device_id)
-                .await
-            {
-                info!(
-                    user_hash = %construct_config::log_id(&user_id),
-                    "ending call on stream close",
-                );
-                let hangup = WebRtcSignal {
-                    call_id: state.call_id.clone(),
-                    signal: Some(web_rtc_signal::Signal::Hangup(CallHangup {
-                        reason: HangupReason::ConnectionFailed as i32,
-                        device_id: "server".into(),
-                        hangup_at: unix_millis(),
-                        message: None,
-                    })),
-                    sender_device_id: "server".into(),
-                    timestamp: unix_millis(),
-                };
-                let _ = registry
-                    .send_to_user(
-                        &state.caller_user_id,
-                        Some(&state.caller_device_id),
-                        ForwardedSignal::Signal(hangup.clone()),
-                    )
-                    .await;
-                let _ = registry
-                    .send_to_user(
-                        &state.callee_user_id,
-                        state.accepted_callee_device_id.as_deref(),
-                        ForwardedSignal::Signal(hangup),
-                    )
-                    .await;
-                registry.remove_call(&state.call_id).await;
-            }
-
-            info!(user_hash = %construct_config::log_id(&user_id), "signal stream closed");
-        });
+        tokio::spawn(run_stream(
+            inbound,
+            registry,
+            rate_limiter,
+            user_id,
+            device_id,
+            channel,
+            out_tx,
+            signal_limiter,
+            token,
+        ));
 
         let output = tokio_stream::wrappers::ReceiverStream::new(out_rx);
         Ok(Response::new(Box::pin(output)))
@@ -983,7 +979,7 @@ mod call_refusal_tests {
 mod signal_gate_tests {
     use super::*;
     use construct_server_shared::shared::proto::signaling::v1::{
-        CallBusy, CallConnected, CallRinging,
+        CallBusy, CallConnected, CallHangup, CallRinging, WebRtcSignal,
     };
 
     struct Call {
@@ -1171,5 +1167,137 @@ mod signal_gate_tests {
         assert_eq!(state.role_of("b"), Some(CallRole::Callee));
         assert_eq!(state.role_of("c"), None);
         assert_eq!(state.role_of(""), None);
+    }
+}
+
+/// How a Signal stream ends (construct-docs todo 485): it takes back what it registered and nothing
+/// else. Needs Redis; every test has its own user.
+#[cfg(test)]
+mod stream_end_tests {
+    use super::*;
+    use std::time::Duration;
+    use tokio_stream::wrappers::ReceiverStream;
+
+    struct Stream {
+        up: tokio::sync::mpsc::Sender<Result<SignalRequest, Status>>,
+        _down: tokio::sync::mpsc::Receiver<Result<SignalResponse, Status>>,
+        task: tokio::task::JoinHandle<()>,
+    }
+
+    impl Stream {
+        /// What `signal` does for `user`'s device "phone".
+        async fn open(registry: &Arc<CallRegistry>, user: &str) -> Self {
+            let channel = registry.register_user(user, "phone").await;
+            registry.touch_online(user, "phone").await;
+            let (up, up_rx) = tokio::sync::mpsc::channel(8);
+            let (out_tx, down) = tokio::sync::mpsc::channel(8);
+            let token = StreamToken {
+                check: RevocationCheck::new(None, None),
+                jti: "jti".into(),
+                device_id: "phone".into(),
+            };
+            let task = tokio::spawn(run_stream(
+                ReceiverStream::new(up_rx),
+                Arc::clone(registry),
+                RateLimiter::new(registry.redis_client(), "salt".into(), Default::default()),
+                user.to_string(),
+                "phone".into(),
+                channel,
+                out_tx,
+                TokenBucket::new(10),
+                token,
+            ));
+            Self {
+                up,
+                _down: down,
+                task,
+            }
+        }
+
+        /// The app closes its side and goes on holding the other, as it does after a call.
+        async fn close(self) {
+            drop(self.up);
+            tokio::time::timeout(Duration::from_secs(2), self.task)
+                .await
+                .expect("the stream ends when the app closes its side")
+                .unwrap();
+        }
+    }
+
+    async fn registry() -> (Arc<CallRegistry>, String) {
+        let url =
+            std::env::var("TEST_REDIS_URL").unwrap_or_else(|_| "redis://127.0.0.1:6379".into());
+        let registry = CallRegistry::new(&url, format!("stream-end-{}", Uuid::new_v4()))
+            .await
+            .expect("registry needs Redis");
+        (Arc::new(registry), format!("user-{}", Uuid::new_v4()))
+    }
+
+    async fn call(registry: &CallRegistry, caller: &str) -> String {
+        let id = format!("call-{}", Uuid::new_v4());
+        let callee = format!("callee-{}", Uuid::new_v4());
+        registry
+            .create_call(&id, caller, "phone", &callee, unix_millis())
+            .await;
+        id
+    }
+
+    fn ring() -> ForwardedSignal {
+        ForwardedSignal::Error(crate::forwarded::SignalErrorInfo {
+            code: 1,
+            message: "a frame".into(),
+        })
+    }
+
+    /// 2027-01-01: three calls of four were dropped the moment they started, by the end of the
+    /// stream of the call before.
+    /// Mutation: unregister by (user, device) whoever holds the channel.
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn an_old_stream_does_not_take_the_new_one_or_its_call_with_it() {
+        let (registry, user) = registry().await;
+        let old = Stream::open(&registry, &user).await;
+        let new = Stream::open(&registry, &user).await;
+        let id = call(&registry, &user).await;
+
+        old.close().await;
+
+        assert!(
+            registry.load_call_state(&id).await.is_some(),
+            "the new call stands"
+        );
+        assert_eq!(registry.list_online_devices(&user).await.len(), 1);
+        assert_eq!(
+            registry.send_to_user(&user, Some("phone"), ring()).await,
+            1,
+            "the new stream still hears"
+        );
+        registry.remove_call(&id).await;
+        new.close().await;
+    }
+
+    /// A ring handed to a stream nobody reads counts as delivered, and then no VoIP push is sent.
+    /// Mutation: wait for the outbound half as well.
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn a_closed_stream_takes_no_ring() {
+        let (registry, user) = registry().await;
+        Stream::open(&registry, &user).await.close().await;
+        assert!(registry.list_online_devices(&user).await.is_empty());
+        assert_eq!(registry.send_to_user(&user, None, ring()).await, 0);
+    }
+
+    /// The app reopens its stream within a call when the network changes; silence ends a call
+    /// (`cleanup_pass`), a closed stream does not.
+    /// Mutation: remove the caller's call when its stream ends.
+    #[tokio::test]
+    #[ignore = "requires Redis"]
+    async fn a_call_outlives_the_callers_stream() {
+        let (registry, user) = registry().await;
+        let stream = Stream::open(&registry, &user).await;
+        let id = call(&registry, &user).await;
+        stream.close().await;
+        assert!(registry.load_call_state(&id).await.is_some());
+        registry.remove_call(&id).await;
     }
 }
