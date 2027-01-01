@@ -150,11 +150,24 @@ impl CallRegistry {
         tx
     }
 
-    pub(crate) async fn unregister_user(&self, user_id: &str, device_id: &str) {
+    /// Take back `channel`, what `register_user` returned. A newer stream of the same device has
+    /// put its own in the place, and that one and its presence stay.
+    pub(crate) async fn unregister_user(
+        &self,
+        user_id: &str,
+        device_id: &str,
+        channel: &broadcast::Sender<ForwardedSignal>,
+    ) {
         let mut users = self.user_channels.write().await;
         let Some(devices) = users.get_mut(user_id) else {
             return;
         };
+        if !devices
+            .get(device_id)
+            .is_some_and(|held| held.same_channel(channel))
+        {
+            return;
+        }
         devices.remove(device_id);
         if devices.is_empty() {
             users.remove(user_id);
@@ -657,30 +670,6 @@ impl CallRegistry {
         exists
     }
 
-    pub(crate) async fn call_ended_by_disconnect(
-        &self,
-        user_id: &str,
-        device_id: &str,
-    ) -> Option<CallState> {
-        let call_id = self.get_user_call(user_id).await?;
-        let state = self.load_call_state(&call_id).await?;
-        if state.caller_user_id == user_id && state.caller_device_id == device_id {
-            return Some(state.clone());
-        }
-        if state.callee_user_id == user_id
-            && state
-                .accepted_callee_device_id
-                .as_deref()
-                .is_some_and(|d| d == device_id)
-        {
-            let other_devices = self.list_online_devices(user_id).await;
-            if other_devices.is_empty() {
-                return Some(state.clone());
-            }
-        }
-        None
-    }
-
     pub(crate) async fn note_keepalive(&self, user_id: &str) {
         let Some(call_id) = self.get_user_call(user_id).await else {
             return;
@@ -1159,159 +1148,6 @@ mod tests {
             .await
             .expect("failed to create registry");
         (registry, Names(uuid::Uuid::new_v4().simple().to_string()))
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Redis"]
-    async fn test_call_ended_by_disconnect_caller() {
-        let (registry, t) = start_test_registry().await;
-
-        registry
-            .create_call(
-                &t.id("call-1"),
-                &t.id("caller-user"),
-                &t.id("caller-device"),
-                &t.id("callee-user"),
-                1000,
-            )
-            .await;
-
-        registry
-            .register_user(&t.id("caller-user"), &t.id("caller-device"))
-            .await;
-        registry
-            .touch_online(&t.id("caller-user"), &t.id("caller-device"))
-            .await;
-
-        registry
-            .unregister_user(&t.id("caller-user"), &t.id("caller-device"))
-            .await;
-
-        let state = registry
-            .call_ended_by_disconnect(&t.id("caller-user"), &t.id("caller-device"))
-            .await;
-        assert!(state.is_some(), "call should end when caller disconnects");
-        assert_eq!(state.unwrap().call_id, t.id("call-1"));
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Redis"]
-    async fn test_call_ended_by_disconnect_callee_single_device() {
-        let (registry, t) = start_test_registry().await;
-
-        registry
-            .create_call(
-                &t.id("call-1"),
-                &t.id("caller-user"),
-                &t.id("caller-device"),
-                &t.id("callee-user"),
-                1000,
-            )
-            .await;
-
-        registry
-            .note_connected(&t.id("call-1"), Some(&t.id("callee-device-1")))
-            .await;
-
-        registry
-            .register_user(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-        registry
-            .touch_online(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-
-        registry
-            .unregister_user(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-
-        let state = registry
-            .call_ended_by_disconnect(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-        assert_eq!(
-            state.map(|s| s.call_id),
-            Some(t.id("call-1")),
-            "call should end when callee's only device disconnects"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Redis"]
-    async fn test_call_ended_by_disconnect_callee_multi_device() {
-        let (registry, t) = start_test_registry().await;
-
-        registry
-            .create_call(
-                &t.id("call-1"),
-                &t.id("caller-user"),
-                &t.id("caller-device"),
-                &t.id("callee-user"),
-                1000,
-            )
-            .await;
-
-        registry
-            .note_connected(&t.id("call-1"), Some(&t.id("callee-device-1")))
-            .await;
-
-        registry
-            .register_user(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-        registry
-            .touch_online(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-        registry
-            .register_user(&t.id("callee-user"), &t.id("callee-device-2"))
-            .await;
-        registry
-            .touch_online(&t.id("callee-user"), &t.id("callee-device-2"))
-            .await;
-
-        registry
-            .unregister_user(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-
-        let state = registry
-            .call_ended_by_disconnect(&t.id("callee-user"), &t.id("callee-device-1"))
-            .await;
-        assert!(
-            state.is_none(),
-            "call should NOT end when callee has other devices online"
-        );
-    }
-
-    #[tokio::test]
-    #[ignore = "requires Redis"]
-    async fn test_call_ended_by_disconnect_non_participant() {
-        let (registry, t) = start_test_registry().await;
-
-        registry
-            .create_call(
-                &t.id("call-1"),
-                &t.id("caller-user"),
-                &t.id("caller-device"),
-                &t.id("callee-user"),
-                1000,
-            )
-            .await;
-
-        registry
-            .register_user(&t.id("other-user"), &t.id("other-device"))
-            .await;
-        registry
-            .touch_online(&t.id("other-user"), &t.id("other-device"))
-            .await;
-
-        registry
-            .unregister_user(&t.id("other-user"), &t.id("other-device"))
-            .await;
-
-        let state = registry
-            .call_ended_by_disconnect(&t.id("other-user"), &t.id("other-device"))
-            .await;
-        assert!(
-            state.is_none(),
-            "call should NOT end when non-participant disconnects"
-        );
     }
 
     #[tokio::test]
